@@ -10,7 +10,13 @@ import { RideDispatchRepository } from '../../repositories/ride-dispatch.reposit
 import { RidePinVerificationService } from '../pin/ride-pin-verification.service.js';
 import { RidePinThrottle } from '../pin/ride-pin-throttle.service.js';
 import { PricingService } from '@modules/pricing';
-import { PromotionService } from '@modules/promotions';
+import {
+  PromotionService,
+  PromoCodeInvalidError,
+  PromoCodeNotFoundError,
+  PromoLimitReachedError,
+  PromoNotEligibleError,
+} from '@modules/promotions';
 import { CancellationService } from '../cancellation/cancellation.service.js';
 import { RideFareRepository } from '../../repositories/ride-fare.repository.js';
 import { DriverStatusRepository } from '@modules/drivers/repositories/driver-status.repository.js';
@@ -184,6 +190,44 @@ export class LifecycleService {
       throw new DriverNotAtLocationError(target, distanceMeters, requiredMeters);
     }
   }
+  private async assertDriverNearDropOrRoundTrip(
+    driverId: string,
+    request: RideRequest | null,
+  ): Promise<void> {
+    const dropLat = request?.dropLat != null ? Number(request.dropLat) : null;
+    const dropLng = request?.dropLng != null ? Number(request.dropLng) : null;
+    try {
+      await this.assertDriverNear(
+        driverId,
+        'drop',
+        dropLat,
+        dropLng,
+        rideConfig.dropGeofenceMeters,
+      );
+    } catch (dropErr) {
+      if (
+        request?.serviceType === 'OUTSTATION' &&
+        request?.tripMode === 'ROUND_TRIP' &&
+        request.pickupLat != null &&
+        request.pickupLng != null
+      ) {
+        try {
+          await this.assertDriverNear(
+            driverId,
+            'drop',
+            Number(request.pickupLat),
+            Number(request.pickupLng),
+            rideConfig.dropGeofenceMeters,
+          );
+          return;
+        } catch {
+          throw dropErr;
+        }
+      }
+      throw dropErr;
+    }
+  }
+
   private async lockAndValidate(
     rideId: string,
     actor:
@@ -463,8 +507,9 @@ export class LifecycleService {
       let commissionSnapshot: unknown | null = null;
       let passengerGstSnapshot: unknown | null = null;
       let gstRecoverySnapshot: unknown | null = null;
-      let acceptPlan: Awaited<ReturnType<RideFinancialSettlementService['prepareAcceptFinancials']>> | null =
-        null;
+      let acceptPlan: Awaited<
+        ReturnType<RideFinancialSettlementService['prepareAcceptFinancials']>
+      > | null = null;
 
       if (this.rideFinancialSettlementService) {
         acceptPlan = await this.rideFinancialSettlementService.prepareAcceptFinancials(
@@ -478,6 +523,13 @@ export class LifecycleService {
                 estimatedDurationMin: request.estimatedDurationMin,
                 vehicleTypeId: request.vehicleTypeId,
                 pricingRuleId: request.pricingRuleId ?? null,
+                serviceType: request.serviceType,
+                rentalPackageId: request.rentalPackageId ?? null,
+                outstationRatePlanId: request.outstationRatePlanId ?? null,
+                tripMode: request.tripMode ?? null,
+                scheduledFor: request.scheduledFor ?? null,
+                returnAt: request.returnAt ?? null,
+                pricingSnapshot: request.pricingSnapshot,
               }),
           },
           tx,
@@ -513,6 +565,13 @@ export class LifecycleService {
               estimatedDurationMin: request.estimatedDurationMin,
               vehicleTypeId: request.vehicleTypeId,
               pricingRuleId: request.pricingRuleId ?? null,
+              serviceType: request.serviceType,
+              rentalPackageId: request.rentalPackageId ?? null,
+              outstationRatePlanId: request.outstationRatePlanId ?? null,
+              tripMode: request.tripMode ?? null,
+              scheduledFor: request.scheduledFor ?? null,
+              returnAt: request.returnAt ?? null,
+              pricingSnapshot: request.pricingSnapshot,
             }),
           );
           if (
@@ -542,6 +601,12 @@ export class LifecycleService {
           dropLat: request.dropLat,
           dropLng: request.dropLng,
           dropAddress: request.dropAddress,
+          isScheduled: request.scheduledFor != null,
+          serviceType: request.serviceType ?? 'INSTANT',
+          rentalPackageId: request.rentalPackageId ?? null,
+          outstationRatePlanId: request.outstationRatePlanId ?? null,
+          tripMode: request.tripMode ?? null,
+          returnAt: request.returnAt ?? null,
           mapProvider: request.mapProvider,
           mapConfigVersion: request.mapConfigVersion,
           driverPaymentModel,
@@ -817,13 +882,7 @@ export class LifecycleService {
         tx,
       );
       const request = await this.requestRepo.findById(ride.requestId, tx);
-      await this.assertDriverNear(
-        driverId,
-        'drop',
-        request?.dropLat != null ? Number(request.dropLat) : null,
-        request?.dropLng != null ? Number(request.dropLng) : null,
-        rideConfig.dropGeofenceMeters,
-      );
+      await this.assertDriverNearDropOrRoundTrip(driverId, request);
       const dropoffArrivedAt = new Date();
       if (
         !(await this.rideRepo.updateStatusIf(
@@ -922,13 +981,7 @@ export class LifecycleService {
       const request = await this.requestRepo.findById(ride.requestId, tx);
       // Early-end reasons skip the drop geofence; otherwise the driver must be nearby.
       if (!endReason?.endReasonCode && ride.status !== 'DRIVER_AT_DROPOFF') {
-        await this.assertDriverNear(
-          driverId,
-          'drop',
-          request?.dropLat != null ? Number(request.dropLat) : null,
-          request?.dropLng != null ? Number(request.dropLng) : null,
-          rideConfig.dropGeofenceMeters,
-        );
+        await this.assertDriverNearDropOrRoundTrip(driverId, request);
       }
       const completedAt = new Date();
       // C-3b. `actualDistanceKm` is still checked for plausibility below, but it
@@ -972,6 +1025,16 @@ export class LifecycleService {
       const activePricingSnapshot =
         snapshotReadEnabled && rawPricingSnapshot ? rawPricingSnapshot : null;
 
+      const surgeMultiplier = Number(request?.surgeMultiplier ?? 1);
+
+      const resolvedServiceType =
+        request?.serviceType ?? (request?.scheduledFor ? 'SCHEDULED' : 'INSTANT');
+      const rentalPackageId = request?.rentalPackageId ?? null;
+      const outstationRatePlanId = request?.outstationRatePlanId ?? null;
+      const outstationTripMode = request?.tripMode ?? null;
+      const departureAt = request?.scheduledFor ?? ride.startedAt ?? request?.createdAt ?? null;
+      const returnAt = request?.returnAt ?? null;
+
       let discountAmount = 0;
       let resolvedPromo: Awaited<ReturnType<PromotionService['validateAndResolve']>> | null = null;
       if (request?.promoCode) {
@@ -981,13 +1044,35 @@ export class LifecycleService {
         // card while billing on the zone card applied the discount to a number
         // the customer was never charged.
         const preview = await this.pricingService.calculateFinalFare({
-          actualDistanceKm,
-          actualDurationMin,
+          actualDistanceKm: billedDistanceKm,
+          actualDurationMin: billedDurationMin,
           vehicleTypeId: ride.vehicleTypeId,
+          serviceType: resolvedServiceType,
+          rentalPackageId,
+          outstationRatePlanId,
+          tripMode: outstationTripMode,
+          departureAt,
+          returnAt,
           pricingRuleId,
           ...(activePricingSnapshot ? { pricingSnapshot: activePricingSnapshot } : {}),
+          surgeMultiplier,
           waitingMinutes,
         });
+        const rawSnapCity = (rawPricingSnapshot as { cityCode?: unknown } | null | undefined)
+          ?.cityCode;
+        let snapshotCityCode =
+          typeof rawSnapCity === 'string' && rawSnapCity.trim() && rawSnapCity.trim() !== 'GLOBAL'
+            ? rawSnapCity.trim().toUpperCase()
+            : undefined;
+        if (!snapshotCityCode && request.quoteId) {
+          const quoteCityRow = await tx.rideQuote.findUnique({
+            where: { id: request.quoteId },
+            select: { cityCode: true },
+          });
+          if (quoteCityRow?.cityCode && quoteCityRow.cityCode !== 'GLOBAL') {
+            snapshotCityCode = quoteCityRow.cityCode.trim().toUpperCase();
+          }
+        }
         try {
           resolvedPromo = await this.promotionService.validateAndResolve(
             request.promoCode,
@@ -995,18 +1080,30 @@ export class LifecycleService {
               userId: ride.customerId,
               vehicleTypeId: ride.vehicleTypeId,
               subtotal: preview.subtotal,
+              ...(snapshotCityCode ? { cityCode: snapshotCityCode } : {}),
             },
             tx,
           );
           discountAmount = resolvedPromo.discountAmount;
-        } catch {
-          // Promo may have expired between request and completion — complete without discount.
-          discountAmount = 0;
-          resolvedPromo = null;
+        } catch (err) {
+          if (
+            err instanceof PromoCodeNotFoundError ||
+            err instanceof PromoCodeInvalidError ||
+            err instanceof PromoNotEligibleError ||
+            err instanceof PromoLimitReachedError
+          ) {
+            logger.warn(
+              { rideId, promoCode: request.promoCode, reason: err.message },
+              '[rides] promo skipped at completion after failing re-validation',
+            );
+            // Promo may have expired between request and completion — complete without discount.
+            discountAmount = 0;
+            resolvedPromo = null;
+          } else {
+            throw err;
+          }
         }
       }
-
-      const surgeMultiplier = Number(request?.surgeMultiplier ?? 1);
 
       // P-1. The accepted quote caps the bill.
       //
@@ -1020,7 +1117,11 @@ export class LifecycleService {
           ? Number(request.boostAmount)
           : 0;
       const fareCeiling =
-        quotedFare != null && Number.isFinite(quotedFare) && quotedFare > 0
+        resolvedServiceType !== 'RENTAL' &&
+        resolvedServiceType !== 'OUTSTATION' &&
+        quotedFare != null &&
+        Number.isFinite(quotedFare) &&
+        quotedFare > 0
           ? (quotedFare + boostAmount) * (1 + pricingConfig.maxFareIncreaseOverQuotePct / 100)
           : null;
 
@@ -1028,6 +1129,12 @@ export class LifecycleService {
         actualDistanceKm: billedDistanceKm,
         actualDurationMin: billedDurationMin,
         vehicleTypeId: ride.vehicleTypeId,
+        serviceType: resolvedServiceType,
+        rentalPackageId,
+        outstationRatePlanId,
+        tripMode: outstationTripMode,
+        departureAt,
+        returnAt,
         pricingRuleId,
         ...(activePricingSnapshot ? { pricingSnapshot: activePricingSnapshot } : {}),
         surgeMultiplier,
@@ -1080,11 +1187,15 @@ export class LifecycleService {
       // Phase 4 (Rev 5 §4.3): Execute Rev 5 Path A / Path B atomic completion settlement
       // when Rev 5 flags or snapshots are active; otherwise preserve 100% legacy behavior.
       const rev5Outcome = this.rideFinancialSettlementService
-        ? await this.rideFinancialSettlementService.settleCompletedRide(
-            { ride, itemizedFare },
-            tx,
-          )
+        ? await this.rideFinancialSettlementService.settleCompletedRide({ ride, itemizedFare }, tx)
         : { handledByRev5: false, skipLegacyTripLedger: false, adjustedTaxAmount: null };
+
+      const adjustedTaxAmount = rev5Outcome.adjustedTaxAmount;
+      const taxAmount = adjustedTaxAmount ?? new Decimal(itemizedFare.taxAmount);
+      const taxDelta = adjustedTaxAmount
+        ? new Decimal(itemizedFare.taxAmount).minus(adjustedTaxAmount)
+        : new Decimal(0);
+      const finalDriverEarning = new Decimal(driverEarningWithBoost).plus(taxDelta);
 
       await this.fareRepo.create(
         {
@@ -1097,11 +1208,11 @@ export class LifecycleService {
           surgeAmount: new Decimal(itemizedFare.surgeAmount),
           subtotal: new Decimal(itemizedFare.subtotal),
           discountAmount: new Decimal(itemizedFare.discountAmount),
-          taxAmount: rev5Outcome.adjustedTaxAmount ?? new Decimal(itemizedFare.taxAmount),
+          taxAmount,
           platformFee: new Decimal(itemizedFare.platformFee),
           tipAmount: new Decimal(boostAmount),
           totalFare: new Decimal(totalWithBoost),
-          driverEarning: new Decimal(driverEarningWithBoost),
+          driverEarning: finalDriverEarning,
           platformCommission: new Decimal(itemizedFare.platformCommission),
           ...(rawPricingSnapshot?.rateCard
             ? { ratesSnapshot: rawPricingSnapshot.rateCard as unknown as Prisma.InputJsonValue }
@@ -1185,9 +1296,10 @@ export class LifecycleService {
         // ALREADY_PROCESSED: idempotent no-op — a retried completion.
       }
 
-      if (resolvedPromo && resolvedPromo.discountAmount > 0) {
+      if (resolvedPromo && itemizedFare.discountAmount > 0) {
+        const appliedDiscount = Math.min(resolvedPromo.discountAmount, itemizedFare.discountAmount);
         await this.promotionService.redeem({
-          promo: resolvedPromo,
+          promo: { ...resolvedPromo, discountAmount: appliedDiscount },
           userId: ride.customerId,
           rideId,
           client: tx,

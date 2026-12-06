@@ -9,15 +9,22 @@ export interface GoogleMapsConfig {
 
 /// Places API (New) has its own host, and takes the key in a header rather than
 /// the query string, so the key never sits in a URL a proxy or log can record.
+const DEFAULT_BASE_URL = 'https://maps.googleapis.com/maps/api';
 const PLACES_BASE_URL = 'https://places.googleapis.com/v1';
+const ROUTES_BASE_URL = 'https://routes.googleapis.com';
 
 export class GoogleMapsClient {
   private readonly baseUrl: string;
+  private readonly customBaseUrl: boolean;
 
   constructor(protected readonly config: GoogleMapsConfig) {
-    const rawBaseUrl =
-      config.baseUrl ?? process.env.GOOGLE_MAPS_BASE_URL ?? 'https://maps.googleapis.com/maps/api';
+    const rawBaseUrl = config.baseUrl ?? process.env.GOOGLE_MAPS_BASE_URL ?? DEFAULT_BASE_URL;
     this.baseUrl = rawBaseUrl.replace(/\/+$/, '');
+    this.customBaseUrl = this.baseUrl !== DEFAULT_BASE_URL;
+  }
+
+  protected get isCustomBaseUrl(): boolean {
+    return this.customBaseUrl;
   }
 
   protected async get<T>(endpoint: string, params: Record<string, string> = {}): Promise<T> {
@@ -33,7 +40,8 @@ export class GoogleMapsClient {
   /// One Places API (New) call. The field mask decides which SKU Google bills,
   /// so each caller names exactly the fields it reads. `label` is what gets
   /// logged on failure — never the path itself, which can carry a place id.
-  protected async places<T>(
+  private async googJsonRequest<T>(
+    baseUrl: string,
     path: string,
     init: {
       method: 'GET' | 'POST';
@@ -43,7 +51,7 @@ export class GoogleMapsClient {
       params?: Record<string, string>;
     },
   ): Promise<T> {
-    const url = new URL(`${PLACES_BASE_URL}/${path.replace(/^\/+/, '')}`);
+    const url = new URL(`${baseUrl}/${path.replace(/^\/+/, '')}`);
     for (const [key, value] of Object.entries(init.params ?? {})) {
       url.searchParams.set(key, value);
     }
@@ -61,6 +69,35 @@ export class GoogleMapsClient {
       },
       init.label,
     );
+  }
+
+  protected async places<T>(
+    path: string,
+    init: {
+      method: 'GET' | 'POST';
+      fieldMask: string;
+      label: string;
+      body?: unknown;
+      params?: Record<string, string>;
+    },
+  ): Promise<T> {
+    return this.googJsonRequest<T>(PLACES_BASE_URL, path, init);
+  }
+
+  protected async routes<T>(
+    path: string,
+    init: {
+      fieldMask: string;
+      label: string;
+      body: unknown;
+    },
+  ): Promise<T> {
+    return this.googJsonRequest<T>(ROUTES_BASE_URL, path, {
+      method: 'POST',
+      fieldMask: init.fieldMask,
+      label: init.label,
+      body: init.body,
+    });
   }
 
   private async send<T>(url: URL, init: RequestInit, endpoint: string): Promise<T> {

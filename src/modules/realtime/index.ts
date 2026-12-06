@@ -6,6 +6,7 @@ import { LocationStreamService } from './location-stream.service.js';
 import { RealtimeRevocationConsumer } from './realtime-revocation.consumer.js';
 export * from './events.js';
 export * from './realtime.errors.js';
+export { emitPublicInvalidation } from './public-broadcast.js';
 export { RealtimeGateway } from './realtime.gateway.js';
 export { SocketAuthService, type SocketPrincipal } from './socket-auth.service.js';
 export { RoomAuthorizationService } from './room-authorization.service.js';

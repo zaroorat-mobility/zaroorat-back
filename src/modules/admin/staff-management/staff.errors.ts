@@ -30,3 +30,10 @@ export class StaffForbiddenError extends StaffError {
     this.name = 'StaffForbiddenError';
   }
 }
+
+export class StaffValidationError extends StaffError {
+  constructor(message: string) {
+    super(message, 'VALIDATION', 400);
+    this.name = 'StaffValidationError';
+  }
+}

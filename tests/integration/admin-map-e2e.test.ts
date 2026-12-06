@@ -58,7 +58,7 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
 
   // ─── 1. COMPLETE CONTRACT & HEALTH CHECK E2E FLOW ─────────────────────────
 
-  it('1.1 verifies full Admin UI contract flow: Health Test -> Save -> DB Encryption -> Redis Invalidation', async () => {
+  it('1.1 verifies full Admin UI contract flow: Health Test -> Save -> DB Encryption -> Masked Resubmission', async () => {
     const adminHeaders = await loginAdmin();
 
     // Step 1: Health test payload matching Frontend client contract
@@ -67,8 +67,8 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
       url: '/api/v1/admin/settings/maps/test',
       headers: adminHeaders,
       payload: {
-        providerName: 'ola',
-        apiKey: 'test_ola_key_live_999',
+        providerName: 'google',
+        apiKey: 'test_google_key_live_999',
       },
     });
     assert.equal(healthTestRes.statusCode, 200, healthTestRes.payload);
@@ -80,26 +80,25 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
-
+        primaryProvider: 'google',
         providers: {
-          ola: { apiKey: 'test_ola_key_live_999' },
+          google: { apiKey: 'test_google_key_live_999' },
         },
       },
     });
     assert.equal(updateRes.statusCode, 200, updateRes.payload);
     const updatedData = updateRes.json().data;
-    assert.equal(updatedData.primaryProvider, 'ola');
+    assert.equal(updatedData.primaryProvider, 'google');
     assert.equal(updatedData.fallbackProviders, undefined);
-    assert.equal(updatedData.providers.ola.apiKey, undefined); // Secrets never returned
-    assert.equal(updatedData.providers.ola.configured, true);
+    assert.equal(updatedData.providers.google.apiKey, undefined); // Secrets never returned
+    assert.equal(updatedData.providers.google.configured, true);
 
     // Step 3: Verify DB Encryption
     const dbKey = await db().client.systemSetting.findUnique({
-      where: { key: 'map.ola.api_key' },
+      where: { key: 'map.google.api_key' },
     });
     assert.ok(dbKey?.value?.startsWith('enc:'));
-    assert.equal(decryptSecret(dbKey!.value!), 'test_ola_key_live_999');
+    assert.equal(decryptSecret(dbKey!.value!), 'test_google_key_live_999');
 
     // Step 4: Verify Masked Secret Resubmission Protection (Frontend sends '********')
     const maskedResubmission = await app.inject({
@@ -107,10 +106,9 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
-
+        primaryProvider: 'google',
         providers: {
-          ola: { apiKey: '********' }, // Masked string sent back by UI!
+          google: { apiKey: '********' }, // Masked string sent back by UI!
         },
       },
     });
@@ -118,43 +116,26 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
 
     // Ensure real secret was NOT overwritten with '********'
     const dbKeyAfterMasked = await db().client.systemSetting.findUnique({
-      where: { key: 'map.ola.api_key' },
+      where: { key: 'map.google.api_key' },
     });
-    assert.equal(decryptSecret(dbKeyAfterMasked!.value!), 'test_ola_key_live_999');
+    assert.equal(decryptSecret(dbKeyAfterMasked!.value!), 'test_google_key_live_999');
   });
 
-  // ─── 2. NO-RESTART PROVIDER SWITCH & CUSTOMER RIDE ESTIMATE E2E ─────────
+  // ─── 2. GOOGLE MAPS ESTIMATE E2E ───────────────────────────────────────────
 
-  it('2.1 verifies Admin provider switch immediately changes active provider for customer ride estimates without backend restart', async () => {
+  it('2.1 verifies Google Maps key update takes effect for ride estimates without backend restart', async () => {
     const adminHeaders = await loginAdmin();
     const pricingService = container.resolve<PricingService>('pricingService');
 
     const pickup = { pickupLat: 28.6139, pickupLng: 77.209 };
     const drop = { dropLat: 28.5355, dropLng: 77.391 };
 
-    // 1. Admin configures Ola as Active Provider
-    await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'ola',
-
-        providers: { ola: { apiKey: 'test_ola_key_111' } },
-      },
-    });
-
-    const estOla = await pricingService.estimateTrip({ ...pickup, ...drop });
-    assert.equal(estOla.source, 'ola');
-
-    // 2. Admin switches Active Provider to Google (Zero Backend Restart)
     const switchRes = await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: { google: { apiKey: 'test_google_key_222' } },
       },
     });
@@ -162,21 +143,5 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
 
     const estGoogle = await pricingService.estimateTrip({ ...pickup, ...drop });
     assert.equal(estGoogle.source, 'google');
-
-    // 3. Admin switches Active Provider to Mappls (Zero Backend Restart)
-    const switchMappls = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'mappls',
-
-        providers: { mappls: { clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' } },
-      },
-    });
-    assert.equal(switchMappls.statusCode, 200, switchMappls.payload);
-
-    const estMappls = await pricingService.estimateTrip({ ...pickup, ...drop });
-    assert.equal(estMappls.source, 'mappls');
   });
 });

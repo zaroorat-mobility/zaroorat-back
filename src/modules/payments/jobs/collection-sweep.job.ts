@@ -51,20 +51,31 @@ export class CollectionSweepJob {
       const due = await this.findDue(now);
       for (const ride of due) {
         report.scanned++;
-        const result = await this.rideCollectionService.collect(ride.id);
-        if (result === 'COLLECTED') report.collected++;
-        else if (result === 'RETRYING') report.retried++;
-        else if (result === 'RECEIVABLE') report.receivable++;
+        try {
+          const result = await this.rideCollectionService.collect(ride.id);
+          if (result === 'COLLECTED') report.collected++;
+          else if (result === 'RETRYING') report.retried++;
+          else if (result === 'RECEIVABLE') report.receivable++;
+        } catch (err) {
+          logger.error({ err, rideId: ride.id }, 'Collection sweep collect failed for ride');
+        }
       }
       // BD-6. One job rather than two, because both halves scan the same rows:
       // rides that completed and are still owed.
       for (const ride of await this.findUnconfirmedCash(now)) {
         report.scanned++;
-        if (
-          (await this.rideCollectionService.confirmCash(ride.id, { automatic: true })) ===
-          'COLLECTED'
-        ) {
-          report.cashResolved++;
+        try {
+          if (
+            (await this.rideCollectionService.confirmCash(ride.id, { automatic: true })) ===
+            'COLLECTED'
+          ) {
+            report.cashResolved++;
+          }
+        } catch (err) {
+          logger.error(
+            { err, rideId: ride.id },
+            'Collection sweep cash confirmation failed for ride',
+          );
         }
       }
     } finally {

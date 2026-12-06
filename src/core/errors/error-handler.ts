@@ -1,4 +1,5 @@
 import { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
+import { appendErrorEvent } from '@modules/admin/monitoring-management/monitoring.store.js';
 interface ErrorEnvelope {
   error: {
     code: string;
@@ -82,10 +83,22 @@ export async function errorHandler(
   }
   if (isDatastoreUnavailable(error)) {
     request.log.error({ err: error }, 'Datastore unavailable');
+    void appendErrorEvent({
+      message: error.message || 'Datastore unavailable',
+      source: `${request.method} ${request.url}`,
+      severity: 'error',
+      metadata: { requestId: request.id, statusCode: 503, code: error.code },
+    }).catch(() => {});
     return reply
       .status(503)
       .send(envelope('SERVICE_UNAVAILABLE', 'Service temporarily unavailable', request.id));
   }
   request.log.error({ err: error }, 'Unhandled server error');
+  void appendErrorEvent({
+    message: error.message || 'Unhandled server error',
+    source: `${request.method} ${request.url}`,
+    severity: 'error',
+    metadata: { requestId: request.id, statusCode: 500, code: error.code },
+  }).catch(() => {});
   return reply.status(500).send(envelope('INTERNAL', 'Internal Server Error', request.id));
 }

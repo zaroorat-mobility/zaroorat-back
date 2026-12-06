@@ -1,5 +1,8 @@
 export const AUTH_OTP_PURPOSE = 'LOGIN' as const;
 export const IDEMPOTENCY_TTL_SECONDS = Number(process.env.IDEMPOTENCY_TTL_SECONDS ?? 86400);
+export const OTP_VERIFY_IDEMPOTENCY_TTL_SECONDS = Number(
+  process.env.OTP_VERIFY_IDEMPOTENCY_TTL_SECONDS ?? 60,
+);
 /// Roles seeded as "provisioned out-of-band" (prisma/seed/shared/roles.ts) —
 /// nobody should receive one of these just by logging in. `ensureDefaultRole`
 /// grants DEFAULT_ROLE_SLUG to every login unconditionally, so a misconfigured

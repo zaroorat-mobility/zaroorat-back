@@ -1,5 +1,7 @@
 import { RedisService, IDEMPOTENCY_OPERATIONS } from '@core/cache';
+import { container } from '@core/di';
 import { logger } from '@shared/logger/index.js';
+import type { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import { EventPublisher } from '@core/events';
 import { TransactionManager } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
@@ -26,6 +28,7 @@ import { authEvent } from '../events';
 import {
   AUTH_OTP_PURPOSE,
   IDEMPOTENCY_TTL_SECONDS,
+  OTP_VERIFY_IDEMPOTENCY_TTL_SECONDS,
   DEFAULT_ROLE_SLUG,
   isStaffRoleSlug,
 } from '../constants/auth.constants';
@@ -164,7 +167,7 @@ export class AuthService {
     return this.redisService.idempotency.runOnce(
       IDEMPOTENCY_OPERATIONS.ADMIN_LOGIN,
       idempotencyKey,
-      IDEMPOTENCY_TTL_SECONDS,
+      OTP_VERIFY_IDEMPOTENCY_TTL_SECONDS,
       () => this.runVerifyAdminOtp(input),
     );
   }
@@ -186,7 +189,7 @@ export class AuthService {
     return this.redisService.idempotency.runOnce(
       IDEMPOTENCY_OPERATIONS.OTP_VERIFY,
       idempotencyKey,
-      IDEMPOTENCY_TTL_SECONDS,
+      OTP_VERIFY_IDEMPOTENCY_TTL_SECONDS,
       () => this.runVerifyOtp(input),
     );
   }
@@ -470,7 +473,11 @@ export class AuthService {
   async grantRoleInTransaction(
     userId: string,
     roleSlug: string,
-    options: { grantedBy?: string | null; expiresAt?: Date | null },
+    options: {
+      grantedBy?: string | null;
+      expiresAt?: Date | null;
+      epochAlreadyInvalidated?: boolean;
+    },
     tx: TransactionClient,
   ): Promise<boolean> {
     const role = await this.roleRepository.findBySlug(roleSlug, tx);
@@ -494,6 +501,7 @@ export class AuthService {
           roleSlug,
           ...(options.grantedBy != null ? { grantedBy: options.grantedBy } : {}),
           ...(options.expiresAt != null ? { expiresAt: options.expiresAt.toISOString() } : {}),
+          ...(options.epochAlreadyInvalidated === true ? { epochAlreadyInvalidated: true } : {}),
         },
       }),
       tx,
@@ -504,7 +512,11 @@ export class AuthService {
   async revokeRoleInTransaction(
     userId: string,
     roleSlug: string,
-    options: { revokedBy?: string | null; reason?: string | null },
+    options: {
+      revokedBy?: string | null;
+      reason?: string | null;
+      epochAlreadyInvalidated?: boolean;
+    },
     tx: TransactionClient,
   ): Promise<boolean> {
     const role = await this.roleRepository.findBySlug(roleSlug, tx);
@@ -519,6 +531,7 @@ export class AuthService {
           roleSlug,
           ...(options.revokedBy != null ? { revokedBy: options.revokedBy } : {}),
           ...(options.reason != null ? { reason: options.reason } : {}),
+          ...(options.epochAlreadyInvalidated === true ? { epochAlreadyInvalidated: true } : {}),
         },
       }),
       tx,
@@ -675,6 +688,39 @@ export class AuthService {
       ...(input.userAgent !== undefined ? { userAgent: input.userAgent } : {}),
     });
   }
+  private async resolveAdminSecurityPolicy(): Promise<{
+    sessionMaxConcurrent: number;
+    sessionTtlSeconds: number;
+  }> {
+    const fallbackMax = this.sessionConfig.privilegedMaxConcurrentSessions;
+    const fallbackTtl = this.jwtConfig.refreshTtlSeconds;
+    try {
+      if (container.hasRegistration('systemSettingService')) {
+        const raw = await container
+          .resolve<SystemSettingService>('systemSettingService')
+          .getSettingValue('security.policy');
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            sessionMaxConcurrent?: unknown;
+            sessionTtlHours?: unknown;
+          };
+          const maxConc =
+            typeof parsed.sessionMaxConcurrent === 'number' && parsed.sessionMaxConcurrent >= 1
+              ? Math.floor(parsed.sessionMaxConcurrent)
+              : fallbackMax;
+          const ttlSec =
+            typeof parsed.sessionTtlHours === 'number' && parsed.sessionTtlHours >= 1
+              ? Math.floor(parsed.sessionTtlHours * 3600)
+              : fallbackTtl;
+          return { sessionMaxConcurrent: maxConc, sessionTtlSeconds: ttlSec };
+        }
+      }
+    } catch {
+      // Fallback safely to env defaults
+    }
+    return { sessionMaxConcurrent: fallbackMax, sessionTtlSeconds: fallbackTtl };
+  }
+
   private async openAdminSession(input: {
     user: User;
     roles: string[];
@@ -683,6 +729,7 @@ export class AuthService {
     ip?: string | null;
     userAgent?: string | null;
   }): Promise<AuthLoginResult> {
+    const securityPolicy = await this.resolveAdminSecurityPolicy();
     const outcome = await this.transactionManager.execute(async (tx) => {
       if (await this.userProfileRepository.ensureExists(input.user.id, tx)) {
         await this.eventPublisher.publish(
@@ -702,7 +749,7 @@ export class AuthService {
           userId: input.user.id,
           deviceId: device.id,
           loginMethod: input.loginMethod,
-          expiresAt: new Date(Date.now() + this.jwtConfig.refreshTtlSeconds * 1000),
+          expiresAt: new Date(Date.now() + securityPolicy.sessionTtlSeconds * 1000),
           ...(input.ip != null ? { ipAddress: input.ip } : {}),
           ...(input.userAgent != null ? { userAgent: input.userAgent } : {}),
         },
@@ -755,7 +802,9 @@ export class AuthService {
     });
     await this.sessionService.enforceCap(
       input.user.id,
-      this.capForRoles(input.roles),
+      this.isStaff(input.roles)
+        ? securityPolicy.sessionMaxConcurrent
+        : this.capForRoles(input.roles),
       outcome.session.id,
     );
     const permissions = await this.permissionRepository.findAllowedCodesForUser(input.user.id);

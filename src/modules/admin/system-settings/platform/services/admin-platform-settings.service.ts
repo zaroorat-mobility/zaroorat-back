@@ -3,6 +3,7 @@ import type { TransactionClient } from '@core/database/TransactionManager';
 import { container } from '@core/di';
 import { geoConfig } from '@config/geo/geo.config.js';
 import { otpConfig } from '@config/otp/otp.config.js';
+import { paymentConfig } from '@config/payment/payment.config.js';
 import { rideConfig } from '@config/ride/ride.config.js';
 import { driverConfig } from '@config/driver/driver.config.js';
 import { vehicleConfig } from '@config/vehicle/vehicle.config.js';
@@ -14,7 +15,12 @@ import {
 } from '../../../audit/index.js';
 import { SystemSettingService } from '../../services/system-setting.service.js';
 import { SystemSettingsCache } from '../../cache/system-settings.cache.js';
-import { PlatformConfigResolver } from './platform-config-resolver.service.js';
+import {
+  PlatformConfigResolver,
+  refreshBrandingAssetUrl,
+  resolveHomeRideTilesWithFreshUrls,
+} from './platform-config-resolver.service.js';
+import { normalizeHomeRideTiles } from './home-ride-tiles.helper.js';
 import { FeatureFlagService } from './feature-flag.service.js';
 import { FeatureFlagDependencyValidator } from '@modules/pricing';
 import {
@@ -41,6 +47,19 @@ import { logger } from '@shared/logger/index.js';
 import { SOCKET_EVENT, socketEnvelope } from '@modules/realtime/events.js';
 import type { RealtimeGateway } from '@modules/realtime/realtime.gateway.js';
 import { uuidV7 } from '@shared/crypto';
+import {
+  DEFAULT_APPLICATION_ID_CONFIG,
+  formatSampleApplicationId,
+  normalizeApplicationIdConfig,
+  type ApplicationIdFormat,
+  type ApplicationIdSeparator,
+} from '@modules/drivers/utils/driver-code.util.js';
+import {
+  DEFAULT_CUSTOMER_ID_CONFIG,
+  formatSampleCustomerId,
+  normalizeCustomerIdConfig,
+} from '@modules/auth/utils/customer-code.util.js';
+import type { EntityIdConfig } from '@shared/utils/entity-code.util.js';
 
 type SettingField<T> = { value: T; source: 'database' | 'default' };
 
@@ -86,19 +105,50 @@ export class AdminPlatformSettingsService {
 
   async getGeneralSettings() {
     const s = await this.systemSettingService.getCategorySettings(GENERAL_SETTINGS_CATEGORY);
+    const rawTiles = s.get(GENERAL_SETTING_KEYS.HOME_RIDE_TILES)?.value;
+    const rawLogo = s.get(GENERAL_SETTING_KEYS.LOGO_URL)?.value;
+    const rawCustomerLogo = s.get(GENERAL_SETTING_KEYS.CUSTOMER_LOGO_URL)?.value;
+    const rawDriverLogo = s.get(GENERAL_SETTING_KEYS.DRIVER_LOGO_URL)?.value;
+    const [resolvedTiles, logoUrl, customerLogoUrl, driverLogoUrl] = await Promise.all([
+      resolveHomeRideTilesWithFreshUrls(rawTiles),
+      rawLogo ? refreshBrandingAssetUrl(rawLogo, 'brand-logo.png') : Promise.resolve(''),
+      rawCustomerLogo
+        ? refreshBrandingAssetUrl(rawCustomerLogo, 'customer-logo.png')
+        : Promise.resolve(''),
+      rawDriverLogo
+        ? refreshBrandingAssetUrl(rawDriverLogo, 'driver-logo.png')
+        : Promise.resolve(''),
+    ]);
     return {
       platformName: withSource(
         s.get(GENERAL_SETTING_KEYS.PLATFORM_NAME)?.value,
         'Zaroorat',
         (v) => v,
       ),
-      logoUrl: withSource(s.get(GENERAL_SETTING_KEYS.LOGO_URL)?.value, '', (v) => v),
+      customerAppName: withSource(
+        s.get(GENERAL_SETTING_KEYS.CUSTOMER_APP_NAME)?.value,
+        'Zaroorat Mobility',
+        (v) => v,
+      ),
+      driverAppName: withSource(
+        s.get(GENERAL_SETTING_KEYS.DRIVER_APP_NAME)?.value,
+        'Zaroorat Partner',
+        (v) => v,
+      ),
+      logoUrl: withSource(rawLogo ? logoUrl : rawLogo, '', (v) => v),
       customerLogoUrl: withSource(
-        s.get(GENERAL_SETTING_KEYS.CUSTOMER_LOGO_URL)?.value,
+        rawCustomerLogo ? customerLogoUrl : rawCustomerLogo,
         '',
         (v) => v,
       ),
-      driverLogoUrl: withSource(s.get(GENERAL_SETTING_KEYS.DRIVER_LOGO_URL)?.value, '', (v) => v),
+      driverLogoUrl: withSource(rawDriverLogo ? driverLogoUrl : rawDriverLogo, '', (v) => v),
+      homeRideTiles: {
+        value: resolvedTiles,
+        source:
+          rawTiles !== null && rawTiles !== undefined && rawTiles !== ''
+            ? ('database' as const)
+            : ('default' as const),
+      },
       supportPhone: withSource(s.get(GENERAL_SETTING_KEYS.SUPPORT_PHONE)?.value, '', (v) => v),
       supportEmail: withSource(s.get(GENERAL_SETTING_KEYS.SUPPORT_EMAIL)?.value, '', (v) => v),
       defaultLanguage: withSource(
@@ -111,21 +161,30 @@ export class AdminPlatformSettingsService {
     };
   }
 
-  async updateGeneralSettings(body: UpdateGeneralSettingsBody, actorId?: string) {
+  async updateGeneralSettings(body: UpdateGeneralSettingsBody, actor?: AuditActor | string) {
     await this.saveSettings(
       GENERAL_SETTINGS_CATEGORY,
       [
         { key: GENERAL_SETTING_KEYS.PLATFORM_NAME, value: body.platformName },
+        { key: GENERAL_SETTING_KEYS.CUSTOMER_APP_NAME, value: body.customerAppName },
+        { key: GENERAL_SETTING_KEYS.DRIVER_APP_NAME, value: body.driverAppName },
         { key: GENERAL_SETTING_KEYS.LOGO_URL, value: body.logoUrl },
         { key: GENERAL_SETTING_KEYS.CUSTOMER_LOGO_URL, value: body.customerLogoUrl },
         { key: GENERAL_SETTING_KEYS.DRIVER_LOGO_URL, value: body.driverLogoUrl },
+        {
+          key: GENERAL_SETTING_KEYS.HOME_RIDE_TILES,
+          value:
+            body.homeRideTiles !== undefined
+              ? JSON.stringify(normalizeHomeRideTiles(body.homeRideTiles))
+              : undefined,
+        },
         { key: GENERAL_SETTING_KEYS.SUPPORT_PHONE, value: body.supportPhone },
         { key: GENERAL_SETTING_KEYS.SUPPORT_EMAIL, value: body.supportEmail },
         { key: GENERAL_SETTING_KEYS.DEFAULT_LANGUAGE, value: body.defaultLanguage },
         { key: GENERAL_SETTING_KEYS.TIMEZONE, value: body.timezone },
         { key: GENERAL_SETTING_KEYS.CURRENCY, value: body.currency },
       ],
-      actorId,
+      actor,
       'general_settings',
     );
     return this.getGeneralSettings();
@@ -199,10 +258,25 @@ export class AdminPlatformSettingsService {
         rideConfig.dispatchMaxAttemptedDrivers,
         Number.parseInt,
       ),
+      commissionMinOnlineBalance: withSource(
+        s.get(RIDE_SETTING_KEYS.COMMISSION_MIN_ONLINE_BALANCE)?.value,
+        paymentConfig.commissionWalletMinOnlineBalance,
+        Number.parseFloat,
+      ),
+      scheduledMinLeadMinutes: withSource(
+        s.get(RIDE_SETTING_KEYS.SCHEDULED_MIN_LEAD_MINUTES)?.value,
+        rideConfig.scheduledMinLeadMinutes,
+        Number.parseInt,
+      ),
+      scheduledMaxAdvanceDays: withSource(
+        s.get(RIDE_SETTING_KEYS.SCHEDULED_MAX_ADVANCE_DAYS)?.value,
+        rideConfig.scheduledMaxAdvanceDays,
+        Number.parseInt,
+      ),
     };
   }
 
-  async updateRideSettings(body: UpdateRideSettingsBody, actorId?: string) {
+  async updateRideSettings(body: UpdateRideSettingsBody, actor?: AuditActor | string) {
     await this.saveSettings(
       RIDE_SETTINGS_CATEGORY,
       [
@@ -252,8 +326,20 @@ export class AdminPlatformSettingsService {
           key: RIDE_SETTING_KEYS.DISPATCH_MAX_ATTEMPTED_DRIVERS,
           value: body.dispatchMaxAttemptedDrivers?.toString(),
         },
+        {
+          key: RIDE_SETTING_KEYS.COMMISSION_MIN_ONLINE_BALANCE,
+          value: body.commissionMinOnlineBalance?.toString(),
+        },
+        {
+          key: RIDE_SETTING_KEYS.SCHEDULED_MIN_LEAD_MINUTES,
+          value: body.scheduledMinLeadMinutes?.toString(),
+        },
+        {
+          key: RIDE_SETTING_KEYS.SCHEDULED_MAX_ADVANCE_DAYS,
+          value: body.scheduledMaxAdvanceDays?.toString(),
+        },
       ],
-      actorId,
+      actor,
       'ride_settings',
     );
     return this.getRideSettings();
@@ -291,7 +377,7 @@ export class AdminPlatformSettingsService {
     };
   }
 
-  async updateOtpSettings(body: UpdateOtpSettingsBody, actorId?: string) {
+  async updateOtpSettings(body: UpdateOtpSettingsBody, actor?: AuditActor | string) {
     await this.saveSettings(
       OTP_SETTINGS_CATEGORY,
       [
@@ -308,14 +394,86 @@ export class AdminPlatformSettingsService {
           value: body.resendIntervalSeconds?.toString(),
         },
       ],
-      actorId,
+      actor,
       'otp_settings',
     );
     return this.getOtpSettings();
   }
 
+  private readIdSettings(
+    s: Map<string, { value: string | null }>,
+    keys: { prefix: string; format: string; separator: string; digits: string },
+    defaults: EntityIdConfig,
+    normalize: (raw: {
+      prefix?: string;
+      format?: ApplicationIdFormat;
+      separator?: ApplicationIdSeparator;
+      sequenceDigits?: number;
+    }) => EntityIdConfig,
+    formatSample: (cfg: EntityIdConfig) => string,
+  ) {
+    const prefix = withSource(
+      s.get(keys.prefix)?.value ?? undefined,
+      defaults.prefix,
+      (v) => normalize({ prefix: v }).prefix,
+    );
+    const format = withSource(
+      s.get(keys.format)?.value ?? undefined,
+      defaults.format,
+      (v) => normalize({ format: v as ApplicationIdFormat }).format,
+    );
+    const separator = withSource(
+      s.get(keys.separator)?.value ?? undefined,
+      defaults.separator,
+      (v) => normalize({ separator: v as ApplicationIdSeparator }).separator,
+    );
+    const sequenceDigits = withSource(
+      s.get(keys.digits)?.value ?? undefined,
+      defaults.sequenceDigits,
+      (v) => normalize({ sequenceDigits: Number.parseInt(v, 10) }).sequenceDigits,
+    );
+    const sample = formatSample({
+      prefix: prefix.value,
+      format: format.value,
+      separator: separator.value,
+      sequenceDigits: sequenceDigits.value,
+    });
+    return {
+      prefix,
+      format,
+      separator,
+      sequenceDigits,
+      sample: withSource(sample, sample, (v) => v),
+    };
+  }
+
   async getOnboardingSettings() {
     const s = await this.systemSettingService.getCategorySettings(ONBOARDING_SETTINGS_CATEGORY);
+    const driverId = this.readIdSettings(
+      s,
+      {
+        prefix: ONBOARDING_SETTING_KEYS.APPLICATION_ID_PREFIX,
+        format: ONBOARDING_SETTING_KEYS.APPLICATION_ID_FORMAT,
+        separator: ONBOARDING_SETTING_KEYS.APPLICATION_ID_SEPARATOR,
+        digits: ONBOARDING_SETTING_KEYS.APPLICATION_ID_SEQUENCE_DIGITS,
+      },
+      DEFAULT_APPLICATION_ID_CONFIG,
+      normalizeApplicationIdConfig,
+      formatSampleApplicationId,
+    );
+    const customerId = this.readIdSettings(
+      s,
+      {
+        prefix: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_PREFIX,
+        format: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_FORMAT,
+        separator: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_SEPARATOR,
+        digits: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_SEQUENCE_DIGITS,
+      },
+      DEFAULT_CUSTOMER_ID_CONFIG,
+      normalizeCustomerIdConfig,
+      formatSampleCustomerId,
+    );
+
     return {
       driverRequiredDocuments: withSource(
         s.get(ONBOARDING_SETTING_KEYS.DRIVER_REQUIRED_DOCUMENTS)?.value,
@@ -345,10 +503,20 @@ export class AdminPlatformSettingsService {
         driverConfig.requireApprovedDocuments,
         (v) => v === 'true',
       ),
+      applicationIdPrefix: driverId.prefix,
+      applicationIdFormat: driverId.format,
+      applicationIdSeparator: driverId.separator,
+      applicationIdSequenceDigits: driverId.sequenceDigits,
+      applicationIdSample: driverId.sample,
+      customerIdPrefix: customerId.prefix,
+      customerIdFormat: customerId.format,
+      customerIdSeparator: customerId.separator,
+      customerIdSequenceDigits: customerId.sequenceDigits,
+      customerIdSample: customerId.sample,
     };
   }
 
-  async updateOnboardingSettings(body: UpdateOnboardingSettingsBody, actorId?: string) {
+  async updateOnboardingSettings(body: UpdateOnboardingSettingsBody, actor?: AuditActor | string) {
     await this.saveSettings(
       ONBOARDING_SETTINGS_CATEGORY,
       [
@@ -371,8 +539,40 @@ export class AdminPlatformSettingsService {
               ? String(body.requireApprovedDocuments)
               : undefined,
         },
+        {
+          key: ONBOARDING_SETTING_KEYS.APPLICATION_ID_PREFIX,
+          value: body.applicationIdPrefix,
+        },
+        {
+          key: ONBOARDING_SETTING_KEYS.APPLICATION_ID_FORMAT,
+          value: body.applicationIdFormat,
+        },
+        {
+          key: ONBOARDING_SETTING_KEYS.APPLICATION_ID_SEPARATOR,
+          value: body.applicationIdSeparator,
+        },
+        {
+          key: ONBOARDING_SETTING_KEYS.APPLICATION_ID_SEQUENCE_DIGITS,
+          value: body.applicationIdSequenceDigits?.toString(),
+        },
+        {
+          key: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_PREFIX,
+          value: body.customerIdPrefix,
+        },
+        {
+          key: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_FORMAT,
+          value: body.customerIdFormat,
+        },
+        {
+          key: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_SEPARATOR,
+          value: body.customerIdSeparator,
+        },
+        {
+          key: ONBOARDING_SETTING_KEYS.CUSTOMER_ID_SEQUENCE_DIGITS,
+          value: body.customerIdSequenceDigits?.toString(),
+        },
       ],
-      actorId,
+      actor,
       'onboarding_settings',
     );
     return this.getOnboardingSettings();
@@ -406,14 +606,15 @@ export class AdminPlatformSettingsService {
       const prevState: Record<string, boolean> = {};
       const nextState: Record<string, boolean> = {};
       for (const f of allFlags) {
-        const enabled = f.isActive && (f.status === 'ON' || (f.status !== 'OFF' && f.rolloutPercentage > 0));
+        const enabled =
+          f.isActive && (f.status === 'ON' || (f.status !== 'OFF' && f.rolloutPercentage > 0));
         prevState[f.key] = enabled;
         nextState[f.key] = enabled;
       }
 
       const pendingUpdates: Array<{
         targetId: string;
-        before: typeof allFlags[number];
+        before: (typeof allFlags)[number];
         changes: {
           status?: 'ON' | 'OFF' | 'PARTIAL';
           rolloutPercentage?: number;
@@ -614,34 +815,48 @@ export class AdminPlatformSettingsService {
   private async saveSettings(
     category: string,
     entries: Array<{ key: string; value: string | undefined }>,
-    actorId: string | undefined,
+    actor: AuditActor | string | undefined,
     entityType: string,
   ): Promise<void> {
+    const auditInfo: Partial<AuditActor> =
+      typeof actor === 'string' ? (actor ? { actorId: actor } : {}) : (actor ?? {});
+    const definedEntries = entries.filter(
+      (e): e is { key: string; value: string } => e.value !== undefined,
+    );
+
     await this.txManager.execute(async (tx) => {
-      for (const entry of entries) {
-        if (entry.value === undefined) continue;
+      const before: Record<string, string | null> = {};
+      await lockForAuditKey(tx, `system_settings:${category}`);
+      for (const entry of definedEntries) {
+        const prev = await tx.systemSetting.findUnique({
+          where: { key: entry.key },
+          select: { value: true },
+        });
+        before[entry.key] = prev?.value ?? null;
         await this.systemSettingService.setSetting(
           {
             key: entry.key,
             value: entry.value,
             category,
-            ...(actorId ? { updatedBy: actorId } : {}),
+            ...(auditInfo.actorId ? { updatedBy: auditInfo.actorId } : {}),
           },
           tx,
         );
       }
       await recordAdminAction(tx, {
-        actorId,
+        ...(auditInfo.actorId ? { actorId: auditInfo.actorId } : { actorId: undefined }),
+        ...(auditInfo.ipAddress ? { ipAddress: auditInfo.ipAddress } : {}),
+        ...(auditInfo.userAgent ? { userAgent: auditInfo.userAgent } : {}),
         action: 'UPDATE',
         entityType,
-        summary: `Updated ${entityType.replace('_', ' ')}`,
-        after: Object.fromEntries(
-          entries.filter((e) => e.value !== undefined).map((e) => [e.key, e.value]),
-        ),
+        summary: `Updated ${entityType.replace(/_/g, ' ')}`,
+        before,
+        after: Object.fromEntries(definedEntries.map((e) => [e.key, e.value])),
+        result: 'SUCCESS',
       });
     });
     await this.systemSettingsCache.invalidateCategory(category);
-    await this.invalidatePublicAppConfig(actorId);
+    await this.invalidatePublicAppConfig(auditInfo.actorId);
   }
 
   /**
@@ -671,7 +886,12 @@ export class AdminPlatformSettingsService {
             logoUrl: general.logoUrl,
             customerLogoUrl: riderConfig.logoUrl,
             driverLogoUrl: driverConfig.logoUrl,
+            homeRideTiles: riderConfig.homeRideTiles,
             platformName: general.platformName,
+            customerAppName: general.customerAppName,
+            driverAppName: general.driverAppName,
+            supportPhone: general.supportPhone,
+            supportEmail: general.supportEmail,
             version: newVersion,
             timestamp: Date.now(),
           }),

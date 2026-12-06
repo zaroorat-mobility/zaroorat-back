@@ -55,6 +55,13 @@ describe('admin fare rules (integration)', () => {
   });
   beforeEach(async () => {
     await resetState();
+    // resetState seeds an open-ended GLOBAL rate card per type, and a second
+    // active overlapping rule is refused (FARE_RULE_CONFLICT). These tests create
+    // their own GLOBAL rules, so start them on a free key.
+    await db().client.pricingRule.updateMany({
+      where: { cityCode: 'GLOBAL' },
+      data: { isActive: false },
+    });
   });
   afterEach(async () => {
     // resetState reseeds vehicle types but leaves isActive alone, so undo any retiring here.
@@ -215,22 +222,36 @@ describe('admin fare rules (integration)', () => {
     assert.equal(edited.json().data.status, 'inactive');
   });
 
-  /// BD-5 B. `scheduled`, `rental` and `outstation` are no longer creatable:
-  /// nothing in the ride paths passes a `serviceType`, so a rule created for any
-  /// of them was listable, activatable and unreachable by every ride the platform
-  /// prices. Rejecting the write is the point — the previous version of this test
-  /// asserted that such a rule could be created, which was true and useless.
-  it('refuses a service type no ride path can ever select (BD-5)', async () => {
+  /// Phase 1 unlocks `scheduled` alongside `instant`; `rental` and `outstation`
+  /// remain blocked until their booking and billing flows are implemented in Phases 2 & 3.
+  it('allows creating a scheduled fare rule while refusing unimplemented service types', async () => {
     const authHeader = await loginAdmin();
     await ensureCity('SGR', 'Srinagar', 'Jammu & Kashmir');
+
+    const instant = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/fare-rules',
+      headers: authHeader,
+      payload: basePayload({ cityCode: 'SGR', serviceType: 'instant' }),
+    });
+    assert.equal(instant.statusCode, 201, instant.payload);
 
     const scheduled = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/fare-rules',
       headers: authHeader,
-      payload: basePayload({ cityCode: 'SGR', serviceType: 'scheduled' }),
+      payload: basePayload({ cityCode: 'SGR', serviceType: 'scheduled', baseFare: 75 }),
     });
-    assert.equal(scheduled.statusCode, 400, scheduled.payload);
+    assert.equal(scheduled.statusCode, 201, scheduled.payload);
+    assert.equal(scheduled.json().data.serviceType, 'scheduled');
+
+    const rental = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/fare-rules',
+      headers: authHeader,
+      payload: basePayload({ cityCode: 'SGR', serviceType: 'rental' }),
+    });
+    assert.equal(rental.statusCode, 400, rental.payload);
   });
 
   it('creates SGR rules with zone and fee fields', async () => {
@@ -329,21 +350,35 @@ describe('admin fare rules (integration)', () => {
     assert.equal(first.statusCode, 201, first.payload);
     const firstId = first.json().data.id as string;
 
+    const secondPayload = basePayload({ cityCode: 'SGR', serviceType: 'instant', baseFare: 65 });
+    // A second active rule on the same key is refused, never silently clobbered.
+    const clash = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/fare-rules',
+      headers: authHeader,
+      payload: secondPayload,
+    });
+    assert.equal(clash.statusCode, 409, clash.payload);
+    assert.equal(clash.json().error.code, 'FARE_RULE_CONFLICT');
+
+    // Staged inactive, then activated: that retires the prior active rule.
     const second = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/fare-rules',
       headers: authHeader,
-      payload: basePayload({
-        cityCode: 'SGR',
-        serviceType: 'instant',
-        baseFare: 65,
-      }),
+      payload: { ...secondPayload, status: 'inactive' },
     });
     assert.equal(second.statusCode, 201, second.payload);
+    const activatedSecond = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/fare-rules/${second.json().data.id as string}/activate`,
+      headers: authHeader,
+    });
+    assert.equal(activatedSecond.statusCode, 200, activatedSecond.payload);
 
     const firstRow = await db().client.pricingRule.findUniqueOrThrow({ where: { id: firstId } });
     assert.equal(firstRow.isActive, false);
-    assert.equal(second.json().data.status, 'active');
+    assert.equal(activatedSecond.json().data.status, 'active');
 
     const reactivated = await app.inject({
       method: 'POST',

@@ -77,10 +77,38 @@ type RideRequestStopInput = {
   lng?: unknown;
 };
 
+type RentalPackageInput = {
+  id: string;
+  code: string;
+  name: string;
+  durationMinutes: number;
+  includedKm: unknown;
+};
+
+type OutstationPlanInput = {
+  id: string;
+  code: string;
+  name: string;
+  minDailyKm?: unknown;
+  minOneWayKm?: unknown;
+  driverAllowancePerDay?: unknown;
+  oneWayDriverAllowance?: unknown;
+  nightHaltAllowance?: unknown;
+  tollIncluded?: boolean | null;
+  statePermitNote?: string | null;
+};
+
 type RideRequestInput = {
   id?: string;
   customerId?: string;
   status?: string | null;
+  serviceType?: string | null;
+  tripMode?: string | null;
+  returnAt?: Date | string | null;
+  rentalPackageId?: string | null;
+  rentalPackage?: RentalPackageInput | null;
+  outstationRatePlanId?: string | null;
+  outstationRatePlan?: OutstationPlanInput | null;
   pickupLat?: unknown;
   pickupLng?: unknown;
   dropLat?: unknown;
@@ -173,6 +201,13 @@ type RideInput = {
   actualDurationMin?: number | null;
   driverPaymentModel?: string | null;
   commissionAmount?: unknown;
+  serviceType?: string | null;
+  tripMode?: string | null;
+  returnAt?: Date | string | null;
+  rentalPackageId?: string | null;
+  rentalPackage?: RentalPackageInput | null;
+  outstationRatePlanId?: string | null;
+  outstationRatePlan?: OutstationPlanInput | null;
   fare?: unknown;
   cancellation?: CancellationInput | null;
   driver?: DriverInput | null;
@@ -227,6 +262,54 @@ function nameFromUserProfile(profile?: NameProfile | null): {
   return {
     firstName: profile?.firstName ?? null,
     lastName: profile?.lastName ?? null,
+  };
+}
+
+export const RENTAL_PACKAGE_CLIENT_SELECT = {
+  id: true,
+  code: true,
+  name: true,
+  durationMinutes: true,
+  includedKm: true,
+} as const;
+
+export const OUTSTATION_PLAN_CLIENT_SELECT = {
+  id: true,
+  code: true,
+  name: true,
+  minDailyKm: true,
+  minOneWayKm: true,
+  driverAllowancePerDay: true,
+  oneWayDriverAllowance: true,
+  nightHaltAllowance: true,
+  tollIncluded: true,
+  statePermitNote: true,
+} as const;
+
+function presentOutstationPlan(plan: OutstationPlanInput | null | undefined) {
+  if (!plan) return null;
+  return {
+    id: plan.id,
+    code: plan.code,
+    name: plan.name,
+    minDailyKm: dec(plan.minDailyKm),
+    minOneWayKm: dec(plan.minOneWayKm),
+    driverAllowancePerDay: dec(plan.driverAllowancePerDay),
+    oneWayDriverAllowance: dec(plan.oneWayDriverAllowance),
+    nightHaltAllowance: dec(plan.nightHaltAllowance),
+    tollIncluded: Boolean(plan.tollIncluded),
+    statePermitNote: plan.statePermitNote ?? null,
+  };
+}
+
+function presentRentalPackage(pkg: RentalPackageInput | null | undefined) {
+  if (!pkg) return null;
+  return {
+    id: pkg.id,
+    code: pkg.code,
+    name: pkg.name,
+    durationMinutes: pkg.durationMinutes,
+    includedKm: dec(pkg.includedKm),
   };
 }
 
@@ -419,6 +502,8 @@ export const CLIENT_RIDE_INCLUDE = {
     },
   },
   vehicleType: { select: VEHICLE_TYPE_CLIENT_SELECT },
+  rentalPackage: { select: RENTAL_PACKAGE_CLIENT_SELECT },
+  outstationRatePlan: { select: OUTSTATION_PLAN_CLIENT_SELECT },
   customer: {
     select: {
       id: true,
@@ -430,6 +515,13 @@ export const CLIENT_RIDE_INCLUDE = {
     select: {
       id: true,
       customerId: true,
+      serviceType: true,
+      tripMode: true,
+      returnAt: true,
+      rentalPackageId: true,
+      rentalPackage: { select: RENTAL_PACKAGE_CLIENT_SELECT },
+      outstationRatePlanId: true,
+      outstationRatePlan: { select: OUTSTATION_PLAN_CLIENT_SELECT },
       pickupLat: true,
       pickupLng: true,
       dropLat: true,
@@ -478,6 +570,8 @@ function mapStops(stops: RideRequestStopInput[] | RideStopInput[] | null | undef
 /** Shared Prisma include for customer-facing pending request reads. */
 export const CLIENT_REQUEST_INCLUDE = {
   vehicleType: { select: VEHICLE_TYPE_CLIENT_SELECT },
+  rentalPackage: { select: RENTAL_PACKAGE_CLIENT_SELECT },
+  outstationRatePlan: { select: OUTSTATION_PLAN_CLIENT_SELECT },
   stops: {
     select: { sequence: true, lat: true, lng: true, address: true },
     orderBy: { sequence: 'asc' as const },
@@ -504,6 +598,13 @@ export function toClientRideRequestView(
     id: request.id,
     customerId: request.customerId ?? null,
     status: request.status ?? null,
+    serviceType: request.serviceType ?? 'INSTANT',
+    tripMode: request.tripMode ?? null,
+    returnAt: request.returnAt ?? null,
+    rentalPackageId: request.rentalPackageId ?? null,
+    rentalPackage: presentRentalPackage(request.rentalPackage),
+    outstationRatePlanId: request.outstationRatePlanId ?? null,
+    outstationRatePlan: presentOutstationPlan(request.outstationRatePlan),
     vehicleTypeId: request.vehicleTypeId ?? null,
     vehicleType: presentVehicleType(vehicleType),
     pickupLat: dec(request.pickupLat),
@@ -638,6 +739,13 @@ export function toClientRideView(
     vehicleId: ride.vehicleId,
     vehicleTypeId: ride.vehicleTypeId,
     status: ride.status,
+    serviceType: ride.serviceType ?? req?.serviceType ?? 'INSTANT',
+    tripMode: ride.tripMode ?? req?.tripMode ?? null,
+    returnAt: ride.returnAt ?? req?.returnAt ?? null,
+    rentalPackageId: ride.rentalPackageId ?? req?.rentalPackageId ?? null,
+    rentalPackage: presentRentalPackage(ride.rentalPackage ?? req?.rentalPackage),
+    outstationRatePlanId: ride.outstationRatePlanId ?? req?.outstationRatePlanId ?? null,
+    outstationRatePlan: presentOutstationPlan(ride.outstationRatePlan ?? req?.outstationRatePlan),
     paymentMethod: ride.paymentMethod,
     paymentStatus: ride.paymentStatus,
     pickupAddress: ride.pickupAddress ?? req?.pickupAddress ?? null,
@@ -742,6 +850,15 @@ export function toClientRideView(
           ...req,
           // Exposed once, normalised, as `waitingPolicy`.
           pricingRule: undefined,
+          serviceType: req.serviceType ?? ride.serviceType ?? 'INSTANT',
+          tripMode: req.tripMode ?? ride.tripMode ?? null,
+          returnAt: req.returnAt ?? ride.returnAt ?? null,
+          rentalPackageId: req.rentalPackageId ?? ride.rentalPackageId ?? null,
+          rentalPackage: presentRentalPackage(req.rentalPackage ?? ride.rentalPackage),
+          outstationRatePlanId: req.outstationRatePlanId ?? ride.outstationRatePlanId ?? null,
+          outstationRatePlan: presentOutstationPlan(
+            req.outstationRatePlan ?? ride.outstationRatePlan,
+          ),
           pickupLat,
           pickupLng,
           dropLat,
@@ -844,6 +961,13 @@ export function toClientRequestView(
     id: req.id,
     customerId: req.customerId ?? null,
     status: req.status ?? null,
+    serviceType: req.serviceType ?? 'INSTANT',
+    tripMode: req.tripMode ?? null,
+    returnAt: req.returnAt ?? null,
+    rentalPackageId: req.rentalPackageId ?? null,
+    rentalPackage: presentRentalPackage(req.rentalPackage),
+    outstationRatePlanId: req.outstationRatePlanId ?? null,
+    outstationRatePlan: presentOutstationPlan(req.outstationRatePlan),
     vehicleTypeId: req.vehicleTypeId ?? null,
     pickupLat: dec(req.pickupLat),
     pickupLng: dec(req.pickupLng),
@@ -918,6 +1042,13 @@ export function toClientOfferView(
     request: {
       id: req.id,
       customerId,
+      serviceType: req.serviceType ?? 'INSTANT',
+      tripMode: req.tripMode ?? null,
+      returnAt: req.returnAt ?? null,
+      rentalPackageId: req.rentalPackageId ?? null,
+      rentalPackage: presentRentalPackage(req.rentalPackage),
+      outstationRatePlanId: req.outstationRatePlanId ?? null,
+      outstationRatePlan: presentOutstationPlan(req.outstationRatePlan),
       pickupAddress: req.pickupAddress,
       dropAddress: req.dropAddress,
       pickupLat: dec(req.pickupLat),

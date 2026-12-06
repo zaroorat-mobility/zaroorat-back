@@ -1,6 +1,7 @@
+import { randomInt } from 'node:crypto';
 import { DatabaseService } from '@core/database';
 import { Prisma } from '../../../../generated/prisma/index.js';
-import { recordAdminAction } from '../../audit/index.js';
+import { recordAdminAction, type AuditActor } from '../../audit/index.js';
 import type { PrismaTx } from '../operations.types.js';
 import { SafetyIncidentNotFoundError, OperationsValidationError } from '../operations.errors.js';
 import type {
@@ -228,32 +229,83 @@ export class AdminSafetyService {
     return this.mapToDetailDto(incident);
   }
 
+  private async resolveUniqueIncidentNumber(typePrefix: string): Promise<string> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const candidate = `${typePrefix}-${randomInt(100000, 1000000)}`;
+      const exists = await this.client.safetyIncident.findUnique({
+        where: { incidentNumber: candidate },
+        select: { id: true },
+      });
+      if (!exists) return candidate;
+    }
+    return `${typePrefix}-${Date.now().toString().slice(-6)}${randomInt(100, 1000)}`;
+  }
+
+  private auditFields(actor?: string | AuditActor) {
+    if (!actor) return { actorId: undefined };
+    if (typeof actor === 'string') return { actorId: actor };
+    return {
+      actorId: actor.actorId,
+      ipAddress: actor.ipAddress,
+      userAgent: actor.userAgent,
+    };
+  }
+
   async create(
     body: CreateSafetyIncidentBody,
-    actorId?: string,
+    actor?: string | AuditActor,
   ): Promise<AdminSafetyIncidentDetailDto> {
-    let reporterId = body.reporterUserId;
+    let resolvedRideId: string | null = null;
+    let rideCustomerId: string | undefined;
 
-    if (!reporterId && body.reporterPhone) {
-      const u = await this.client.user.findFirst({
-        where: { phoneNumber: body.reporterPhone },
+    if (body.rideId) {
+      const ride = await this.client.ride.findUnique({
+        where: { id: body.rideId },
+        select: { id: true, customerId: true },
       });
-      if (u) {
-        reporterId = u.id;
+      if (!ride) {
+        throw new OperationsValidationError(`Referenced ride '${body.rideId}' was not found`);
       }
+      resolvedRideId = ride.id;
+      rideCustomerId = ride.customerId;
+    }
+
+    let reporterId = body.reporterUserId;
+    if (reporterId) {
+      const verified = await this.client.user.findUnique({
+        where: { id: reporterId },
+        select: { id: true },
+      });
+      if (!verified) {
+        throw new OperationsValidationError('Specified reporterUserId does not exist');
+      }
+    } else if (body.reporterPhone?.trim()) {
+      const phone = body.reporterPhone.trim();
+      const digits = phone.replace(/\D/g, '');
+      const u = await this.client.user.findFirst({
+        where:
+          digits.length >= 10
+            ? { OR: [{ phoneNumber: phone }, { phoneNumber: { endsWith: digits.slice(-10) } }] }
+            : { phoneNumber: phone },
+        select: { id: true },
+      });
+      if (!u) {
+        throw new OperationsValidationError('No user matches the provided reporterPhone');
+      }
+      reporterId = u.id;
+    } else if (rideCustomerId) {
+      reporterId = rideCustomerId;
     }
 
     if (!reporterId) {
-      const firstUser = await this.client.user.findFirst();
-      if (firstUser) {
-        reporterId = firstUser.id;
-      } else {
-        throw new OperationsValidationError('A valid reporterUserId is required');
-      }
+      throw new OperationsValidationError(
+        'A valid reporterUserId, reporterPhone, or rideId is required',
+      );
     }
 
     const typePrefix = body.type === 'SOS' ? 'SOS' : 'INC';
-    const incidentNumber = `${typePrefix}-${Math.floor(100000 + Math.random() * 900000)}`;
+    const incidentNumber = await this.resolveUniqueIncidentNumber(typePrefix);
+    const auditMeta = this.auditFields(actor);
 
     const created = await this.client.$transaction(async (tx: PrismaTx) => {
       const inc = await tx.safetyIncident.create({
@@ -262,7 +314,7 @@ export class AdminSafetyService {
           type: body.type ?? 'SOS',
           severity: body.severity ?? 'HIGH',
           status: 'OPEN',
-          rideId: body.rideId ?? null,
+          rideId: resolvedRideId,
           reporterUserId: reporterId!,
           subjectUserId: body.subjectUserId ?? null,
           latitude: body.latitude ?? null,
@@ -289,7 +341,7 @@ export class AdminSafetyService {
       });
 
       await recordAdminAction(tx, {
-        actorId,
+        ...auditMeta,
         action: 'CREATE',
         entityType: 'safety_incident',
         entityId: inc.id,
@@ -317,7 +369,7 @@ export class AdminSafetyService {
   async acknowledge(
     id: string,
     body: AcknowledgeIncidentBody,
-    actorId?: string,
+    actor?: string | AuditActor,
   ): Promise<AdminSafetyIncidentDetailDto> {
     const inc = await this.client.safetyIncident.findUnique({
       where: { id },
@@ -328,6 +380,7 @@ export class AdminSafetyService {
     }
 
     const now = new Date();
+    const auditMeta = this.auditFields(actor);
 
     await this.client.$transaction(async (tx: PrismaTx) => {
       await tx.safetyIncident.update({
@@ -335,7 +388,7 @@ export class AdminSafetyService {
         data: {
           status: 'ACKNOWLEDGED',
           acknowledgedAt: now,
-          acknowledgedBy: actorId ?? null,
+          acknowledgedBy: auditMeta.actorId ?? null,
         },
       });
 
@@ -343,13 +396,13 @@ export class AdminSafetyService {
         data: {
           incidentId: inc.id,
           eventType: 'ACKNOWLEDGED',
-          actorId: actorId ?? null,
+          actorId: auditMeta.actorId ?? null,
           notes: body.notes ?? 'Safety incident acknowledged by operations staff.',
         },
       });
 
       await recordAdminAction(tx, {
-        actorId,
+        ...auditMeta,
         action: 'UPDATE',
         entityType: 'safety_incident',
         entityId: inc.id,
@@ -365,7 +418,7 @@ export class AdminSafetyService {
   async resolve(
     id: string,
     body: ResolveIncidentBody,
-    actorId?: string,
+    actor?: string | AuditActor,
   ): Promise<AdminSafetyIncidentDetailDto> {
     const inc = await this.client.safetyIncident.findUnique({
       where: { id },
@@ -377,6 +430,7 @@ export class AdminSafetyService {
 
     const now = new Date();
     const status = body.status || 'RESOLVED';
+    const auditMeta = this.auditFields(actor);
 
     await this.client.$transaction(async (tx: PrismaTx) => {
       await tx.safetyIncident.update({
@@ -384,7 +438,7 @@ export class AdminSafetyService {
         data: {
           status,
           resolvedAt: now,
-          resolvedBy: actorId ?? null,
+          resolvedBy: auditMeta.actorId ?? null,
           resolutionType: body.resolutionType,
           resolutionNotes: body.resolutionNotes,
         },
@@ -394,7 +448,7 @@ export class AdminSafetyService {
         data: {
           incidentId: inc.id,
           eventType: 'RESOLVED',
-          actorId: actorId ?? null,
+          actorId: auditMeta.actorId ?? null,
           notes: `[${body.resolutionType}]: ${body.resolutionNotes}`,
           metadata: {
             resolutionType: body.resolutionType,
@@ -403,7 +457,7 @@ export class AdminSafetyService {
       });
 
       await recordAdminAction(tx, {
-        actorId,
+        ...auditMeta,
         action: 'UPDATE',
         entityType: 'safety_incident',
         entityId: inc.id,
@@ -419,7 +473,7 @@ export class AdminSafetyService {
   async escalate(
     id: string,
     body: EscalateIncidentBody,
-    actorId?: string,
+    actor?: string | AuditActor,
   ): Promise<AdminSafetyIncidentDetailDto> {
     const inc = await this.client.safetyIncident.findUnique({
       where: { id },
@@ -428,6 +482,8 @@ export class AdminSafetyService {
     if (!inc) {
       throw new SafetyIncidentNotFoundError(`Safety incident '${id}' not found`);
     }
+
+    const auditMeta = this.auditFields(actor);
 
     await this.client.$transaction(async (tx: PrismaTx) => {
       await tx.safetyIncident.update({
@@ -442,13 +498,13 @@ export class AdminSafetyService {
         data: {
           incidentId: inc.id,
           eventType: 'ESCALATED',
-          actorId: actorId ?? null,
+          actorId: auditMeta.actorId ?? null,
           notes: `Escalated to ${body.severity}: ${body.notes}`,
         },
       });
 
       await recordAdminAction(tx, {
-        actorId,
+        ...auditMeta,
         action: 'UPDATE',
         entityType: 'safety_incident',
         entityId: inc.id,
@@ -464,7 +520,7 @@ export class AdminSafetyService {
   async addNote(
     id: string,
     body: AddIncidentNoteBody,
-    actorId?: string,
+    actor?: string | AuditActor,
   ): Promise<AdminSafetyIncidentDetailDto> {
     const inc = await this.client.safetyIncident.findUnique({
       where: { id },
@@ -474,18 +530,20 @@ export class AdminSafetyService {
       throw new SafetyIncidentNotFoundError(`Safety incident '${id}' not found`);
     }
 
+    const auditMeta = this.auditFields(actor);
+
     await this.client.$transaction(async (tx: PrismaTx) => {
       await tx.safetyIncidentEvent.create({
         data: {
           incidentId: inc.id,
           eventType: 'NOTE',
-          actorId: actorId ?? null,
+          actorId: auditMeta.actorId ?? null,
           notes: body.notes,
         },
       });
 
       await recordAdminAction(tx, {
-        actorId,
+        ...auditMeta,
         action: 'CREATE',
         entityType: 'safety_incident_event',
         entityId: inc.id,
@@ -499,7 +557,7 @@ export class AdminSafetyService {
   async attachEvidence(
     id: string,
     body: AttachEvidenceBody,
-    actorId?: string,
+    actor?: string | AuditActor,
   ): Promise<AdminSafetyIncidentDetailDto> {
     const inc = await this.client.safetyIncident.findUnique({
       where: { id },
@@ -510,6 +568,7 @@ export class AdminSafetyService {
     }
 
     const updatedFileIds = Array.from(new Set([...(inc.evidenceFileIds || []), body.fileId]));
+    const auditMeta = this.auditFields(actor);
 
     await this.client.$transaction(async (tx: PrismaTx) => {
       await tx.safetyIncident.update({
@@ -523,14 +582,14 @@ export class AdminSafetyService {
         data: {
           incidentId: inc.id,
           eventType: 'EVIDENCE_ATTACHED',
-          actorId: actorId ?? null,
+          actorId: auditMeta.actorId ?? null,
           notes: `Attached evidence file: ${body.fileId}`,
           metadata: { fileId: body.fileId },
         },
       });
 
       await recordAdminAction(tx, {
-        actorId,
+        ...auditMeta,
         action: 'UPDATE',
         entityType: 'safety_incident',
         entityId: inc.id,

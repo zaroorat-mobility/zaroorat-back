@@ -10,6 +10,7 @@ declare module 'fastify' {
       userId: string;
       sid: string;
       roles: string[];
+      permissions?: string[];
     } | null;
   }
   interface FastifyInstance {

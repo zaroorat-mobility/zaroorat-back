@@ -105,7 +105,7 @@ describe('admin map configuration failure, fallback & resilience (integration)',
   // ─── 2. ENCRYPTION & DECRYPTION RESILIENCE ─────────────────────────────────
 
   it('2.1 handles AES-256-GCM encryption, decryption, and corrupted ciphertext safely', () => {
-    const secret = 'ola_live_api_key_xyz_777';
+    const secret = 'google_live_api_key_xyz_777';
     const encrypted = encryptSecret(secret);
 
     assert.ok(encrypted.startsWith('enc:'));
@@ -144,7 +144,7 @@ describe('admin map configuration failure, fallback & resilience (integration)',
     // A row that decrypts, and a row that cannot — the shape left behind by a
     // key rotation that only some values were re-encrypted under.
     await systemSettingService.setSetting({
-      key: 'map.ola.api_key',
+      key: 'map.google.client_sdk_key',
       value: 'readable_key_value',
       category: 'maps',
       isSecret: true,
@@ -165,7 +165,7 @@ describe('admin map configuration failure, fallback & resilience (integration)',
 
     // The bad row does not take the category down with it, and it reads as null
     // rather than as a usable empty credential.
-    assert.equal(settings.get('map.ola.api_key')?.value, 'readable_key_value');
+    assert.equal(settings.get('map.google.client_sdk_key')?.value, 'readable_key_value');
     assert.equal(settings.get('map.google.api_key')?.value, null);
   });
 
@@ -174,16 +174,16 @@ describe('admin map configuration failure, fallback & resilience (integration)',
   it('3.1 protects secrets from leaking in API responses and redacts in audit logs', async () => {
     const adminHeaders = await loginAdmin();
 
-    const realSecretKey = 'super_secret_ola_api_key_abc_123';
+    const realSecretKey = 'super_secret_google_api_key_abc_123';
     const updateRes = await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
+        primaryProvider: 'google',
 
         providers: {
-          ola: { apiKey: realSecretKey },
+          google: { apiKey: realSecretKey },
         },
       },
     });
@@ -203,8 +203,8 @@ describe('admin map configuration failure, fallback & resilience (integration)',
     // placeholder — `configured` is what the admin UI needs, and a field that is
     // never populated cannot leak. This asserted `apiKey === '********'` against an
     // older response shape that did carry the field.
-    assert.equal(getRes.json().data.providers.ola.apiKey, undefined);
-    assert.equal(getRes.json().data.providers.ola.configured, true);
+    assert.equal(getRes.json().data.providers.google.apiKey, undefined);
+    assert.equal(getRes.json().data.providers.google.configured, true);
 
     // 2. Verify Database Audit Log redacts secret value as '[REDACTED]'
     const auditLogs = await db().client.adminActivityLog.findMany({
@@ -239,9 +239,9 @@ describe('admin map configuration failure, fallback & resilience (integration)',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
+        primaryProvider: 'google',
         providers: {
-          ola: { enabled: false, apiKey: 'test_ola_key' },
+          google: { enabled: false, apiKey: 'test_google_key' },
         },
       },
     });
@@ -259,9 +259,9 @@ describe('admin map configuration failure, fallback & resilience (integration)',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
+        primaryProvider: 'google',
 
-        providers: { ola: { apiKey: 'test_ola_key' } },
+        providers: { google: { apiKey: 'test_google_key' } },
       },
     });
     assert.equal(firstUpdate.statusCode, 200, firstUpdate.payload);
@@ -273,9 +273,8 @@ describe('admin map configuration failure, fallback & resilience (integration)',
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         expectedVersion: 1, // Stale version!
-        providers: { google: { apiKey: 'test_google_key' } },
+        providers: { google: { apiKey: 'test_google_key_2' } },
       },
     });
 
@@ -291,8 +290,10 @@ describe('admin map configuration failure, fallback & resilience (integration)',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
-        providers: { ola: { apiKey: 'test_ola_key', baseUrl: 'https://api.olamaps.io' } },
+        primaryProvider: 'google',
+        providers: {
+          google: { apiKey: 'test_google_key', baseUrl: 'https://maps.googleapis.com/maps/api' },
+        },
       },
     });
     assert.equal(firstUpdate.statusCode, 200, firstUpdate.payload);
@@ -304,12 +305,12 @@ describe('admin map configuration failure, fallback & resilience (integration)',
     });
     const categoryVersion = current.json().data.version as number;
 
-    const olaBaseUrlRow = await db().client.systemSetting.findUnique({
-      where: { key: 'map.ola.base_url' },
+    const googleBaseUrlRow = await db().client.systemSetting.findUnique({
+      where: { key: 'map.google.base_url' },
     });
-    assert.ok(olaBaseUrlRow);
+    assert.ok(googleBaseUrlRow);
     assert.ok(
-      olaBaseUrlRow.version <= categoryVersion,
+      googleBaseUrlRow.version <= categoryVersion,
       'individual keys may lag behind category maxVersion',
     );
 
@@ -318,54 +319,38 @@ describe('admin map configuration failure, fallback & resilience (integration)',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
+        primaryProvider: 'google',
         expectedVersion: categoryVersion,
-        providers: { ola: { baseUrl: 'https://api.olamaps.io/v2' } },
+        providers: { google: { baseUrl: 'https://maps.googleapis.com/maps/api/v2' } },
       },
     });
 
     assert.equal(saveRes.statusCode, 200, saveRes.payload);
-    assert.equal(saveRes.json().data.providers.ola.baseUrl, 'https://api.olamaps.io/v2');
+    assert.equal(
+      saveRes.json().data.providers.google.baseUrl,
+      'https://maps.googleapis.com/maps/api/v2',
+    );
   });
 
   // ─── 6. DYNAMIC RUNTIME SWITCHING & REDIS CACHE INVALIDATION ───────────────
 
-  it('6.1 dynamically resolves active map provider across updates without server restart', async () => {
+  it('6.1 dynamically resolves updated Google Maps configuration without server restart', async () => {
     const adminHeaders = await loginAdmin();
     const mapProviderService = container.resolve<MapProviderService>('mapProviderService');
 
-    // 1. Initial State -> Ola Primary
-    const initialRes = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'ola',
-
-        providers: { ola: { apiKey: 'test_ola_key_111' } },
-      },
-    });
-    assert.equal(initialRes.statusCode, 200, initialRes.payload);
-
-    let chain = await mapProviderService.resolveProviderChain();
-    assert.ok(chain.length === 1);
-    assert.equal(chain[0]?.providerName, 'ola');
-
-    // 2. Switch Primary to Google (Zero Restart)
     const switchRes = await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: { google: { apiKey: 'test_google_key_222' } },
       },
     });
     assert.equal(switchRes.statusCode, 200, switchRes.payload);
 
-    // Verify ProviderResolver immediately resolves Google as primary
-    chain = await mapProviderService.resolveProviderChain();
+    // Verify ProviderResolver resolves Google Maps immediately
+    const chain = await mapProviderService.resolveProviderChain();
     assert.ok(chain.length === 1);
     assert.equal(chain[0]?.providerName, 'google');
   });
@@ -433,9 +418,9 @@ describe('admin map configuration failure, fallback & resilience (integration)',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'ola',
+        primaryProvider: 'google',
 
-        providers: { ola: { apiKey: 'test_ola_key_888' } },
+        providers: { google: { apiKey: 'test_google_key_888' } },
       },
     });
     assert.equal(updateRes.statusCode, 200, updateRes.payload);
@@ -445,6 +430,6 @@ describe('admin map configuration failure, fallback & resilience (integration)',
 
     // 3. Query category settings from DB directly
     const dbSettings = await systemSettingService.getCategorySettings('maps');
-    assert.equal(dbSettings.get('map.primary_provider')?.value, 'ola');
+    assert.equal(dbSettings.get('map.primary_provider')?.value, 'google');
   });
 });

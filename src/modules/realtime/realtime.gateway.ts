@@ -434,6 +434,34 @@ export class RealtimeGateway {
     this.io.to(roomName).emit(envelope.type, envelope);
   }
 
+  emitAccessChangedToUser(
+    userId: string,
+    data: { reason: 'role_changed' | 'role_deleted' | 'account_removed'; roleSlug?: string },
+  ): void {
+    this.emitToRoom(
+      room.user(userId),
+      socketEnvelope(uuidV7(), SOCKET_EVENT.AUTH_ACCESS_CHANGED, data),
+    );
+  }
+
+  async emitAccessChangedToRole(
+    roleSlug: string,
+    reason: 'permissions_changed' | 'role_deleted' = 'permissions_changed',
+  ): Promise<void> {
+    if (!this.io) return;
+    const sockets = await this.io.fetchSockets();
+    const envelope = socketEnvelope(uuidV7(), SOCKET_EVENT.AUTH_ACCESS_CHANGED, {
+      reason,
+      roleSlug,
+    });
+    for (const member of sockets) {
+      const principal = (member.data as AuthedSocket['data']).principal;
+      if (principal?.roles.includes(roleSlug)) {
+        member.emit(envelope.type, envelope);
+      }
+    }
+  }
+
   /// Broadcast an envelope to every connected socket across all rooms.
   emitBroadcast(envelope: SocketEnvelope): void {
     if (!this.io) return;
@@ -456,6 +484,19 @@ export class RealtimeGateway {
   /// been revoked; a client that reconnects is authenticated from scratch.
   disconnectRooms(roomNames: string | string[]): void {
     this.io?.in(roomNames).disconnectSockets(true);
+  }
+
+  /// Disconnects only user sockets still carrying a retired epoch or revoked session,
+  /// leaving sockets that already re-authenticated with the new role intact.
+  async disconnectStaleUserSockets(userId: string): Promise<void> {
+    if (!this.io) return;
+    const sockets = await this.io.in(room.user(userId)).fetchSockets();
+    for (const member of sockets) {
+      const principal = (member.data as AuthedSocket['data']).principal;
+      if (!principal || !(await this.socketAuthService.isPrincipalCurrent(principal))) {
+        member.disconnect(true);
+      }
+    }
   }
 
   /// A role's permissions changed. Tokens carry no permissions, so the sockets

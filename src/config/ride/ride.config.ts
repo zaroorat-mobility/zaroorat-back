@@ -35,6 +35,8 @@ export interface RideConfig {
   defaultCancellationFee: number;
   /// Earliest a scheduled pickup may be booked, measured from now.
   scheduledMinLeadMinutes: number;
+  /// Furthest days ahead a scheduled pickup may be booked.
+  scheduledMaxAdvanceDays: number;
   /// Public trip-tracking link: `${shareBaseUrl}/${token}`.
   shareBaseUrl: string;
   shareTokenTtlHours: number;
@@ -68,6 +70,11 @@ export const rideConfig: RideConfig = Object.freeze({
   cancellationGraceMinutes: numericEnv('RIDE_CANCELLATION_GRACE_MIN', 2, { min: 0 }),
   defaultCancellationFee: numericEnv('RIDE_DEFAULT_CANCELLATION_FEE', 50, { min: 0 }),
   scheduledMinLeadMinutes: numericEnv('RIDE_SCHEDULED_MIN_LEAD_MIN', 30, { min: 0 }),
+  scheduledMaxAdvanceDays: numericEnv('RIDE_SCHEDULED_MAX_ADVANCE_DAYS', 7, {
+    min: 1,
+    max: 30,
+    integer: true,
+  }),
   shareBaseUrl: (process.env.RIDE_SHARE_BASE_URL ?? 'https://zaroorat.app/track').replace(
     /\/+$/,
     '',

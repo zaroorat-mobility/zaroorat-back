@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseService } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
-import { Prisma } from '../../../generated/prisma';
+import { Prisma, type OutstationTripMode, type RideServiceType } from '../../../generated/prisma';
 import { Decimal, type RideRequest, type RideRequestStatus } from '../types';
 import { CLIENT_REQUEST_INCLUDE } from '../presenters/ride-client.presenter.js';
 
@@ -27,6 +27,11 @@ export interface CreateRideRequestInput {
   estimatedDurationMin?: number | null;
   quotedFare?: Decimal | null;
   boostAmount?: Decimal;
+  serviceType?: RideServiceType;
+  rentalPackageId?: string | null;
+  outstationRatePlanId?: string | null;
+  tripMode?: OutstationTripMode | null;
+  returnAt?: Date | null;
   surgeMultiplier?: Decimal;
   /// Phase 2.3 (M-08). The winning surge window that applied to this request.
   surgeWindowId?: string | null;
@@ -72,7 +77,7 @@ export class RideRequestRepository {
         "pickup_lat", "pickup_lng", "pickup_location", "pickup_address",
         "drop_lat", "drop_lng", "drop_location", "drop_address",
         "estimated_distance_km", "estimated_duration_min", "quoted_fare",
-        "boost_amount",
+        "boost_amount", "service_type", "rental_package_id", "outstation_rate_plan_id", "trip_mode", "return_at",
         "surge_multiplier", "surge_window_id", "pricing_rule_id", "quote_id", "pricing_snapshot",
         "payment_method", "promo_code",
         "scheduled_for", "status", "created_at", "expires_at",
@@ -93,6 +98,11 @@ export class RideRequestRepository {
         ${input.estimatedDistanceKm ?? null}, ${input.estimatedDurationMin ?? null},
         ${input.quotedFare ?? null},
         ${boost},
+        ${input.serviceType ?? 'INSTANT'}::"RideServiceType",
+        ${input.rentalPackageId ? Prisma.sql`${input.rentalPackageId}::uuid` : Prisma.sql`NULL`},
+        ${input.outstationRatePlanId ? Prisma.sql`${input.outstationRatePlanId}::uuid` : Prisma.sql`NULL`},
+        ${input.tripMode ? Prisma.sql`${input.tripMode}::"OutstationTripMode"` : Prisma.sql`NULL`},
+        ${input.returnAt ?? null},
         ${input.surgeMultiplier ?? new Decimal(1)},
         ${input.surgeWindowId ?? null}::uuid,
         ${input.pricingRuleId ?? null}::uuid,

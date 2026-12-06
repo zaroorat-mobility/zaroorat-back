@@ -27,9 +27,13 @@ export class RealtimeRevocationConsumer {
       this.eventBus.on('auth.session.revoked', (e) => this.onSessionRevoked(e)),
       // A suspension that leaves the session alone still ends the driver identity.
       this.eventBus.on(DRIVER_EVENT_CATALOG.SUSPENDED, (e) => this.onDriverSuspended(e)),
-      this.eventBus.on('auth.role.permissions_changed', () =>
-        this.realtimeGateway.reauthorizeDashboardRooms(),
-      ),
+      this.eventBus.on('auth.role.permissions_changed', (e) => {
+        void this.realtimeGateway.reauthorizeDashboardRooms();
+        const roleSlug = e.data?.roleSlug;
+        if (typeof roleSlug === 'string') {
+          void this.realtimeGateway.emitAccessChangedToRole(roleSlug, 'permissions_changed');
+        }
+      }),
     ];
     return () => unsubscribes.forEach((off) => off());
   }
@@ -38,7 +42,9 @@ export class RealtimeRevocationConsumer {
     // Mirrors EpochInvalidationConsumer: registration's default role retires nothing.
     if (envelope.data.initialGrant === true) return;
     const userId = envelope.subject?.userId ?? envelope.data.userId;
-    if (typeof userId === 'string') this.realtimeGateway.disconnectRooms(room.user(userId));
+    if (typeof userId === 'string') {
+      void this.realtimeGateway.disconnectStaleUserSockets(userId);
+    }
   }
 
   private onSessionRevoked(envelope: EventEnvelope): void {

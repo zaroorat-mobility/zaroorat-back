@@ -8,8 +8,19 @@ import {
 import { RideQuoteRepository } from '../../repositories/ride-quote.repository.js';
 import { RideRepository } from '../../repositories/ride.repository.js';
 import { RideDispatchRepository } from '../../repositories/ride-dispatch.repository.js';
-import { PricingService, SurgeService } from '@modules/pricing';
-import { PromotionService } from '@modules/promotions';
+import {
+  OutstationPlanRepository,
+  PricingService,
+  RentalPackageRepository,
+  SurgeService,
+} from '@modules/pricing';
+import {
+  PromotionService,
+  PromoCodeInvalidError,
+  PromoCodeNotFoundError,
+  PromoLimitReachedError,
+  PromoNotEligibleError,
+} from '@modules/promotions';
 import { UserProfileRepository } from '@modules/users/repositories/user-profile.repository.js';
 import { UserRepository } from '@modules/auth/repositories/user.repository.js';
 import { VehicleTypeService } from '@modules/vehicles/services/vehicle-type.service.js';
@@ -24,6 +35,7 @@ import {
   RidePinNotConfiguredError,
   WalletRidesNotAcceptedError,
   ScheduledTooSoonError,
+  ScheduledTooFarError,
   DestinationChangeNotAllowedError,
   DestinationFareChangedError,
   QuoteNotFoundError,
@@ -33,11 +45,23 @@ import {
   QuoteVehicleMismatchError,
   QuoteRequiredError,
   FareChangedError,
+  RentalPackageNotFoundError,
+  RentalPackageInactiveError,
+  RentalFareNotConfiguredError,
+  OutstationNotConfiguredError,
+  OutstationDistanceTooShortError,
+  OutstationInvalidReturnTimeError,
 } from '../../errors/ride.errors.js';
 import { pricingConfig, rideConfig, type PricingRateCard } from '@config';
 import { FeatureFlagService } from '@modules/admin/system-settings/platform/services/feature-flag.service.js';
+import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
 import { PRICING_FEATURE_FLAG_KEYS } from '@modules/admin/system-settings/platform/constants/pricing-feature-flags.constants.js';
-import type { Prisma } from '../../../../generated/prisma/index.js';
+import type {
+  OutstationTripMode,
+  Prisma,
+  RentalPackage,
+  RideServiceType,
+} from '../../../../generated/prisma/index.js';
 import { rideEvent, RIDE_EVENT_CATALOG } from '../../events/catalog.js';
 import { RideMetrics } from '../../metrics/ride.metrics.js';
 import {
@@ -53,7 +77,13 @@ import {
 } from '@modules/location';
 import { logger } from '@shared/logger/index.js';
 import type { Ride, RideRequest } from '../../types';
-import type { ItemizedFareResult, PricingSnapshot } from '@modules/pricing';
+import type {
+  ItemizedFareResult,
+  OutstationItemizedSummary,
+  OutstationRateCard,
+  PricingSnapshot,
+  RentalRateCard,
+} from '@modules/pricing';
 import { CancellationPolicyService } from '@modules/pricing';
 import { DispatchService } from '../dispatch/dispatch.service.js';
 import { FARE_BOOST_AMOUNTS } from '../../schemas/ride.schemas.js';
@@ -89,6 +119,17 @@ export interface QuoteOption {
   promoDiscountAmount: number;
   promoErrorCode?: string;
   promoErrorMessage?: string;
+  rental?: {
+    rentalPackageId: string;
+    packageCode: string;
+    packageName: string;
+    includedMinutes: number;
+    includedKm: number;
+    packageBaseFare: number;
+    extraKmRate: number;
+    extraMinuteRate: number;
+  };
+  outstation?: OutstationItemizedSummary;
 }
 
 export interface NearbyDriverSpot {
@@ -106,10 +147,22 @@ export interface RideQuote {
   quoteId?: string;
   expiresAt?: string;
   pickup: { latitude: number; longitude: number };
-  drop: { latitude: number; longitude: number };
+  drop: { latitude: number; longitude: number } | null;
   estimatedDistanceKm: number;
   estimatedDurationMin: number;
-  /// Name of the map provider that supplied the directions (e.g. 'ola', 'google', 'mappls').
+  serviceType?: RideServiceType;
+  tripMode?: OutstationTripMode | null;
+  returnAt?: string | null;
+  oneWayDistanceKm?: number | null;
+  billingDays?: number | null;
+  rentalPackage?: {
+    id: string;
+    code: string;
+    name: string;
+    durationMinutes: number;
+    includedKm: number;
+  } | null;
+  /// Name of the map provider that supplied the directions (e.g. 'google').
   distanceSource: string;
   currency: string;
   /// ETA in minutes for the nearest available driver to reach the pickup point.
@@ -194,7 +247,60 @@ export class RideRequestService {
     private readonly rideQuoteRepository?: RideQuoteRepository,
     private readonly featureFlagService?: FeatureFlagService,
     private readonly cancellationPolicyService?: CancellationPolicyService,
+    private readonly platformConfigResolver?: PlatformConfigResolver,
+    private readonly rentalPackageRepository?: RentalPackageRepository,
+    private readonly outstationPlanRepository?: OutstationPlanRepository,
   ) {}
+
+  private validateOutstationTimes(
+    tripMode: OutstationTripMode,
+    departureAt: Date,
+    returnAt?: Date | null,
+  ): void {
+    if (tripMode !== 'ROUND_TRIP') return;
+    if (!returnAt || Number.isNaN(returnAt.getTime())) {
+      throw new OutstationInvalidReturnTimeError(
+        'Return date and time is required for round-trip outstation bookings',
+      );
+    }
+    if (returnAt.getTime() < departureAt.getTime() + 2 * 60 * 60 * 1000) {
+      throw new OutstationInvalidReturnTimeError();
+    }
+  }
+
+  private async assertScheduledBounds(scheduledFor: Date): Promise<void> {
+    const ridePolicy = this.platformConfigResolver
+      ? await this.platformConfigResolver.getRideConfig()
+      : {
+          scheduledMinLeadMinutes: rideConfig.scheduledMinLeadMinutes,
+          scheduledMaxAdvanceDays: rideConfig.scheduledMaxAdvanceDays,
+        };
+    const minLeadMinutes = ridePolicy.scheduledMinLeadMinutes ?? rideConfig.scheduledMinLeadMinutes;
+    const maxAdvanceDays = ridePolicy.scheduledMaxAdvanceDays ?? rideConfig.scheduledMaxAdvanceDays;
+    const nowMs = Date.now();
+    const earliest = nowMs + minLeadMinutes * 60 * 1000;
+    if (scheduledFor.getTime() < earliest) {
+      throw new ScheduledTooSoonError(minLeadMinutes);
+    }
+    const latest = nowMs + maxAdvanceDays * 24 * 60 * 60 * 1000;
+    if (scheduledFor.getTime() > latest) {
+      throw new ScheduledTooFarError(maxAdvanceDays);
+    }
+  }
+
+  private async resolveActiveRentalPackage(rentalPackageId: string): Promise<RentalPackage> {
+    if (!this.rentalPackageRepository) {
+      throw new RentalPackageNotFoundError(rentalPackageId);
+    }
+    const pkg = await this.rentalPackageRepository.findPackageById(rentalPackageId);
+    if (!pkg) {
+      throw new RentalPackageNotFoundError(rentalPackageId);
+    }
+    if (!pkg.isActive) {
+      throw new RentalPackageInactiveError(rentalPackageId);
+    }
+    return pkg;
+  }
 
   /// Whether a ride can start at this pin. Riders get a yes or no and the admin's
   /// message, never a zone's name or shape.
@@ -215,19 +321,46 @@ export class RideRequestService {
   async createQuote(params: {
     pickupLat: number;
     pickupLng: number;
-    dropLat: number;
-    dropLng: number;
+    dropLat?: number;
+    dropLng?: number;
     vehicleTypeId?: string;
     cityId?: string;
     cityCode?: string;
     promoCode?: string;
     userId?: string;
+    scheduledFor?: Date;
+    serviceType?: RideServiceType;
+    rentalPackageId?: string;
+    tripMode?: OutstationTripMode;
+    returnAt?: Date;
+    destinationAddress?: string;
     stops?: readonly RideStopInput[];
   }): Promise<RideQuote> {
-    // The `dropLat == null` guard that used to stand here was a second copy of
-    // the one in `calculateFareQuote`, and both threw a bare `Error` that
-    // surfaced as 500. `quoteFareSchema` now requires the coordinates, so this
-    // is unreachable input rather than an error path.
+    const isRental = params.serviceType === 'RENTAL' || params.rentalPackageId !== undefined;
+    const isOutstation = !isRental && params.serviceType === 'OUTSTATION';
+    const resolvedServiceType: RideServiceType = isRental
+      ? 'RENTAL'
+      : isOutstation
+        ? 'OUTSTATION'
+        : params.scheduledFor || params.serviceType === 'SCHEDULED'
+          ? 'SCHEDULED'
+          : 'INSTANT';
+
+    if (params.scheduledFor) {
+      await this.assertScheduledBounds(params.scheduledFor);
+    }
+    const outstationTripMode: OutstationTripMode | null = isOutstation
+      ? (params.tripMode ?? 'ONE_WAY')
+      : null;
+    const outstationDepartureAt = params.scheduledFor ?? new Date();
+    if (isOutstation && outstationTripMode) {
+      this.validateOutstationTimes(outstationTripMode, outstationDepartureAt, params.returnAt);
+    }
+
+    const rentalPkg = isRental
+      ? await this.resolveActiveRentalPackage(params.rentalPackageId ?? '')
+      : null;
+
     const vehicleTypes = params.vehicleTypeId
       ? [await this.vehicleTypeService.requireActive(params.vehicleTypeId)]
       : await this.vehicleTypeService.listActive(
@@ -235,21 +368,17 @@ export class RideRequestService {
         );
 
     const stops = params.stops ?? [];
-    const trip = await this.pricingService.estimateRoute(
-      routePoints(params.pickupLat, params.pickupLng, stops, params.dropLat, params.dropLng),
-    );
+    const hasDrop = params.dropLat != null && params.dropLng != null;
+    const trip = hasDrop
+      ? await this.pricingService.estimateRoute(
+          routePoints(params.pickupLat, params.pickupLng, stops, params.dropLat!, params.dropLng!),
+        )
+      : {
+          distanceKm: rentalPkg ? Number(rentalPkg.includedKm) : 0,
+          durationMin: rentalPkg ? rentalPkg.durationMinutes : 0,
+          source: 'rental_package',
+        };
 
-    // FR-039. Everything that depends on the pickup point rather than on the
-    // category is resolved once, before the loop.
-    //
-    // The loop used to call `assertPickupServiceable` (a city ST_Contains, a zone
-    // ST_Contains, a zone count), `rateCardForTypeId` (another zone ST_Contains
-    // plus rule lookups) and `resolveSurgeMultiplier` (a surge ST_Intersects plus
-    // a window query) once per category. Six categories was roughly fifty round
-    // trips, about twenty-four of them unindexed spatial scans, to answer the
-    // same questions about the same point six times over. The loop's own comment
-    // recorded that the haversine had been hoisted out; the database work had
-    // not been.
     const pickupContext = await this.geographicCoverageService.resolvePickupContext(
       params.pickupLat,
       params.pickupLng,
@@ -257,27 +386,78 @@ export class RideRequestService {
     const city = pickupContext.city;
     const resolvedCityCode = city.code;
 
-    if (params.dropLat != null && params.dropLng != null) {
-      await this.geographicCoverageService.assertDropServiceable({
-        lat: params.dropLat,
-        lng: params.dropLng,
-        cityCode: city.code,
-      });
+    if (hasDrop) {
+      if (isOutstation) {
+        await this.geographicCoverageService.assertOutstationDropServiceable({
+          lat: params.dropLat!,
+          lng: params.dropLng!,
+        });
+      } else {
+        await this.geographicCoverageService.assertDropServiceable({
+          lat: params.dropLat!,
+          lng: params.dropLng!,
+          cityCode: city.code,
+        });
+      }
     }
     for (const stop of stops) {
-      await this.geographicCoverageService.assertDropServiceable({
-        lat: stop.lat,
-        lng: stop.lng,
-        cityCode: city.code,
-      });
+      if (isOutstation) {
+        await this.geographicCoverageService.assertOutstationDropServiceable({
+          lat: stop.lat,
+          lng: stop.lng,
+        });
+      } else {
+        await this.geographicCoverageService.assertDropServiceable({
+          lat: stop.lat,
+          lng: stop.lng,
+          cityCode: city.code,
+        });
+      }
     }
 
-    const rateCardsWithMeta = await this.pricingService.rateCardsWithRuleMetaForPoint({
-      vehicleTypeIds: vehicleTypes.map((type) => type.id),
-      cityCode: city.code,
-      pickupLat: params.pickupLat,
-      pickupLng: params.pickupLng,
-    });
+    const rentalCardsByType =
+      rentalPkg != null
+        ? await this.pricingService.resolveRentalCardsForPoint({
+            pkg: rentalPkg,
+            vehicleTypeIds: vehicleTypes.map((type) => type.id),
+            cityCode: city.code,
+            pickupLat: params.pickupLat,
+            pickupLng: params.pickupLng,
+          })
+        : new Map<string, RentalRateCard>();
+
+    if (isRental && params.vehicleTypeId && !rentalCardsByType.has(params.vehicleTypeId)) {
+      throw new RentalFareNotConfiguredError(params.vehicleTypeId, rentalPkg!.id);
+    }
+
+    const outstationCardsByType = isOutstation
+      ? await this.pricingService.resolveOutstationCardsForPoint({
+          vehicleTypeIds: vehicleTypes.map((type) => type.id),
+          cityCode: city.code,
+          pickupLat: params.pickupLat,
+          pickupLng: params.pickupLng,
+          tripMode: outstationTripMode ?? 'ONE_WAY',
+          destinationText: params.destinationAddress,
+        })
+      : new Map<string, OutstationRateCard>();
+
+    if (isOutstation && params.vehicleTypeId && !outstationCardsByType.has(params.vehicleTypeId)) {
+      throw new OutstationNotConfiguredError(params.vehicleTypeId);
+    }
+    if (isOutstation && outstationCardsByType.size === 0) {
+      throw new OutstationNotConfiguredError(params.vehicleTypeId);
+    }
+
+    const rateCardsWithMeta =
+      isRental || isOutstation
+        ? new Map()
+        : await this.pricingService.rateCardsWithRuleMetaForPoint({
+            vehicleTypeIds: vehicleTypes.map((type) => type.id),
+            cityCode: city.code,
+            serviceType: resolvedServiceType,
+            pickupLat: params.pickupLat,
+            pickupLng: params.pickupLng,
+          });
     const surgeByType = await this.surgeService.resolveSurgeDetailsForTypes(
       params.pickupLat,
       params.pickupLng,
@@ -293,6 +473,7 @@ export class RideRequestService {
     const persistedOptions: Array<{
       vehicleTypeId: string;
       pricingRuleId: string | null;
+      outstationRatePlanId: string | null;
       ruleVersion: number | null;
       surgeMultiplier: number;
       surgeWindowId: string | null;
@@ -300,37 +481,78 @@ export class RideRequestService {
       fareSnapshot: Prisma.InputJsonValue;
       totalFare: number;
     }> = [];
+    let shortestRejectedOutstationMinKm: number | null = null;
     for (const vehicleType of vehicleTypes) {
+      if (isRental && !rentalCardsByType.has(vehicleType.id)) {
+        continue;
+      }
+      if (isOutstation && !outstationCardsByType.has(vehicleType.id)) {
+        continue;
+      }
+
       // The one genuinely per-category check: does this zone admit this type.
       await this.geographicCoverageService.assertVehicleTypeServiceable(
         pickupContext,
         vehicleType.id,
       );
 
-      const resolvedMeta = rateCardsWithMeta.get(vehicleType.id) ?? {
-        card: this.pricingService.rateCardFor(null),
-        ruleId: null,
-        ruleVersion: null,
-      };
+      const rentalCard = isRental ? rentalCardsByType.get(vehicleType.id)! : null;
+      const outstationCard = isOutstation ? outstationCardsByType.get(vehicleType.id)! : null;
+      if (outstationCard && trip.distanceKm < outstationCard.minTripDistanceKm) {
+        if (params.vehicleTypeId) {
+          throw new OutstationDistanceTooShortError(
+            outstationCard.minTripDistanceKm,
+            trip.distanceKm,
+          );
+        }
+        shortestRejectedOutstationMinKm =
+          shortestRejectedOutstationMinKm == null
+            ? outstationCard.minTripDistanceKm
+            : Math.min(shortestRejectedOutstationMinKm, outstationCard.minTripDistanceKm);
+        continue;
+      }
+
+      const resolvedMeta =
+        isRental || isOutstation
+          ? { card: this.pricingService.rateCardFor(null), ruleId: null, ruleVersion: null }
+          : (rateCardsWithMeta.get(vehicleType.id) ?? {
+              card: this.pricingService.rateCardFor(null),
+              ruleId: null,
+              ruleVersion: null,
+            });
       const rateCard = resolvedMeta.card;
       const surgeDetail = surgeByType.get(vehicleType.id);
       const surgeMultiplier = surgeDetail?.multiplier ?? 1;
       const surgeWindowId = surgeDetail?.windowId ?? null;
       const surgeReason = surgeDetail?.reason ?? null;
-      const baseFare = await this.pricingService.calculateFareQuote({
-        pickupLat: params.pickupLat,
-        pickupLng: params.pickupLng,
-        dropLat: params.dropLat,
-        dropLng: params.dropLng,
-        vehicleTypeId: vehicleType.id,
-        cityCode: city.code,
-        surgeMultiplier,
-        rateCard,
-        // Estimated once above. The journey is the same whichever category
-        // prices it, so this loop was running the same haversine per category
-        // and could disagree with the `estimatedDistanceKm` it reports.
-        trip,
-      });
+
+      const baseFare = rentalCard
+        ? this.pricingService.calculateRentalFareQuote({
+            rentalCard,
+            surgeMultiplier,
+          })
+        : outstationCard
+          ? this.pricingService.calculateOutstationFareQuote({
+              oneWayDistanceKm: trip.distanceKm,
+              oneWayDurationMin: trip.durationMin,
+              outstationCard,
+              tripMode: outstationTripMode ?? 'ONE_WAY',
+              departureAt: outstationDepartureAt,
+              returnAt: params.returnAt ?? null,
+              surgeMultiplier,
+            })
+          : await this.pricingService.calculateFareQuote({
+              pickupLat: params.pickupLat,
+              pickupLng: params.pickupLng,
+              dropLat: params.dropLat!,
+              dropLng: params.dropLng!,
+              vehicleTypeId: vehicleType.id,
+              cityCode: city.code,
+              serviceType: resolvedServiceType,
+              surgeMultiplier,
+              rateCard,
+              trip,
+            });
 
       const promoResult = await this.promotionService.quotePromo(params.promoCode, {
         ...(params.userId !== undefined ? { userId: params.userId } : {}),
@@ -342,22 +564,55 @@ export class RideRequestService {
 
       const fare =
         promoResult.applied && promoResult.discountAmount > 0
-          ? await this.pricingService.calculateFareQuote({
-              pickupLat: params.pickupLat,
-              pickupLng: params.pickupLng,
-              dropLat: params.dropLat,
-              dropLng: params.dropLng,
-              vehicleTypeId: vehicleType.id,
-              cityCode: city.code,
-              surgeMultiplier,
-              rateCard,
-              discountAmount: promoResult.discountAmount,
-              trip,
-            })
+          ? rentalCard
+            ? this.pricingService.calculateRentalFareQuote({
+                rentalCard,
+                surgeMultiplier,
+                discountAmount: promoResult.discountAmount,
+              })
+            : outstationCard
+              ? this.pricingService.calculateOutstationFareQuote({
+                  oneWayDistanceKm: trip.distanceKm,
+                  oneWayDurationMin: trip.durationMin,
+                  outstationCard,
+                  tripMode: outstationTripMode ?? 'ONE_WAY',
+                  departureAt: outstationDepartureAt,
+                  returnAt: params.returnAt ?? null,
+                  surgeMultiplier,
+                  discountAmount: promoResult.discountAmount,
+                })
+              : await this.pricingService.calculateFareQuote({
+                  pickupLat: params.pickupLat,
+                  pickupLng: params.pickupLng,
+                  dropLat: params.dropLat!,
+                  dropLng: params.dropLng!,
+                  vehicleTypeId: vehicleType.id,
+                  cityCode: city.code,
+                  serviceType: resolvedServiceType,
+                  surgeMultiplier,
+                  rateCard,
+                  discountAmount: promoResult.discountAmount,
+                  trip,
+                })
           : baseFare;
 
       const customerFareBreakdown = toCustomerFareBreakdown(fare);
       const view = toVehicleTypeView(vehicleType);
+      const optionMinimumFare = rentalCard
+        ? rentalCard.packageBaseFare
+        : outstationCard
+          ? outstationTripMode === 'ROUND_TRIP'
+            ? outstationCard.minDailyKm * outstationCard.roundTripPerKmRate
+            : outstationCard.minOneWayKm * outstationCard.oneWayPerKmRate
+          : rateCard.minimumFare;
+      const optionWaitingPolicy = rentalCard
+        ? { freeMinutes: rentalCard.freeWaitingMin, perMinute: rentalCard.perWaitingMinute }
+        : outstationCard
+          ? {
+              freeMinutes: outstationCard.freeWaitingMin,
+              perMinute: outstationCard.perWaitingMinute,
+            }
+          : { freeMinutes: rateCard.freeWaitingMin, perMinute: rateCard.perWaitingMinute };
       options.push({
         vehicleTypeId: vehicleType.id,
         vehicleTypeCode: view.code,
@@ -371,18 +626,15 @@ export class RideRequestService {
         passengerCapacity: view.passengerCapacity,
         luggageCapacity: view.luggageCapacity,
         estimatedFare: fare.totalFare,
-        minimumFare: rateCard.minimumFare,
+        minimumFare: optionMinimumFare,
         fareBreakdown: customerFareBreakdown,
-        waitingPolicy: {
-          freeMinutes: rateCard.freeWaitingMin,
-          perMinute: rateCard.perWaitingMinute,
-        },
+        waitingPolicy: optionWaitingPolicy,
         surge: {
           multiplier: fare.surgeMultiplier,
           windowId: fare.surgeMultiplier > 1 ? surgeWindowId : null,
           label:
             fare.surgeMultiplier > 1
-              ? (surgeReason?.trim() || `${Number(fare.surgeMultiplier).toFixed(1)}x peak demand`)
+              ? surgeReason?.trim() || `${Number(fare.surgeMultiplier).toFixed(1)}x peak demand`
               : null,
         },
         promoApplied: promoResult.applied,
@@ -391,22 +643,49 @@ export class RideRequestService {
         ...(promoResult.errorMessage !== undefined
           ? { promoErrorMessage: promoResult.errorMessage }
           : {}),
+        ...(rentalCard
+          ? {
+              rental: {
+                rentalPackageId: rentalCard.packageId,
+                packageCode: rentalCard.packageCode,
+                packageName: rentalCard.packageName,
+                includedMinutes: rentalCard.includedMinutes,
+                includedKm: rentalCard.includedKm,
+                packageBaseFare: rentalCard.packageBaseFare,
+                extraKmRate: rentalCard.extraKmRate,
+                extraMinuteRate: rentalCard.extraMinuteRate,
+              },
+            }
+          : {}),
+        ...(fare.outstation ? { outstation: fare.outstation } : {}),
       });
 
       persistedOptions.push({
         vehicleTypeId: vehicleType.id,
         pricingRuleId: resolvedMeta.ruleId,
+        outstationRatePlanId: outstationCard?.planId ?? null,
         ruleVersion: resolvedMeta.ruleVersion,
         surgeMultiplier: fare.surgeMultiplier,
         surgeWindowId: fare.surgeMultiplier > 1 ? surgeWindowId : null,
         rateCardSnapshot: rateCard as unknown as Prisma.InputJsonValue,
         fareSnapshot: {
           ...fare,
+          serviceType: resolvedServiceType,
+          ...(outstationTripMode ? { tripMode: outstationTripMode } : {}),
+          ...(params.scheduledFor ? { scheduledFor: params.scheduledFor.toISOString() } : {}),
+          ...(params.returnAt ? { returnAt: params.returnAt.toISOString() } : {}),
+          ...(fare.outstation ? { quotedBillingDays: fare.outstation.billingDays } : {}),
+          ...(rentalCard ? { rentalCard } : {}),
+          ...(outstationCard ? { outstationCard } : {}),
           promoApplied: promoResult.applied,
           promoDiscountAmount: promoResult.discountAmount,
         } as unknown as Prisma.InputJsonValue,
         totalFare: fare.totalFare,
       });
+    }
+
+    if (isOutstation && options.length === 0 && shortestRejectedOutstationMinKm != null) {
+      throw new OutstationDistanceTooShortError(shortestRejectedOutstationMinKm, trip.distanceKm);
     }
 
     // ── Driver ETA via Distance Matrix (MapProviderService) ──────────────────────
@@ -477,6 +756,21 @@ export class RideRequestService {
       address: stop.address ?? null,
     }));
 
+    const quoteEstimatedDistanceKm =
+      isOutstation && outstationTripMode === 'ROUND_TRIP'
+        ? Math.round(trip.distanceKm * 2 * 100) / 100
+        : trip.distanceKm;
+    const quoteEstimatedDurationMin =
+      isOutstation && outstationTripMode === 'ROUND_TRIP'
+        ? Math.max(1, Math.round(trip.durationMin * 2))
+        : trip.durationMin;
+    const outstationBillingDays =
+      isOutstation && outstationTripMode === 'ROUND_TRIP'
+        ? this.pricingService.calculateOutstationBillingDays(outstationDepartureAt, params.returnAt)
+        : isOutstation
+          ? 1
+          : null;
+
     let quoteId: string | undefined;
     let expiresAtIso: string | undefined;
     if (this.rideQuoteRepository && persistedOptions.length > 0) {
@@ -485,13 +779,17 @@ export class RideRequestService {
         customerId: params.userId ?? null,
         pickupLat: params.pickupLat,
         pickupLng: params.pickupLng,
-        dropLat: params.dropLat,
-        dropLng: params.dropLng,
+        dropLat: params.dropLat ?? null,
+        dropLng: params.dropLng ?? null,
         stops: quoteStops as unknown as Prisma.InputJsonValue,
         cityCode: resolvedCityCode,
+        serviceType: resolvedServiceType,
+        rentalPackageId: rentalPkg?.id ?? null,
+        tripMode: outstationTripMode,
+        returnAt: params.returnAt ?? null,
         promoCode: params.promoCode?.trim() ? params.promoCode.trim().toUpperCase() : null,
-        estimatedDistanceKm: trip.distanceKm,
-        estimatedDurationMin: trip.durationMin,
+        estimatedDistanceKm: quoteEstimatedDistanceKm,
+        estimatedDurationMin: quoteEstimatedDurationMin,
         distanceSource: trip.source,
         expiresAt,
         options: persistedOptions,
@@ -504,9 +802,29 @@ export class RideRequestService {
       ...(quoteId !== undefined ? { quoteId } : {}),
       ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
       pickup: { latitude: params.pickupLat, longitude: params.pickupLng },
-      drop: { latitude: params.dropLat, longitude: params.dropLng },
-      estimatedDistanceKm: trip.distanceKm,
-      estimatedDurationMin: trip.durationMin,
+      drop: hasDrop ? { latitude: params.dropLat!, longitude: params.dropLng! } : null,
+      estimatedDistanceKm: quoteEstimatedDistanceKm,
+      estimatedDurationMin: quoteEstimatedDurationMin,
+      serviceType: resolvedServiceType,
+      ...(isOutstation
+        ? {
+            tripMode: outstationTripMode,
+            returnAt: params.returnAt ? params.returnAt.toISOString() : null,
+            oneWayDistanceKm: trip.distanceKm,
+            billingDays: outstationBillingDays,
+          }
+        : {}),
+      ...(rentalPkg
+        ? {
+            rentalPackage: {
+              id: rentalPkg.id,
+              code: rentalPkg.code,
+              name: rentalPkg.name,
+              durationMinutes: rentalPkg.durationMinutes,
+              includedKm: Number(rentalPkg.includedKm),
+            },
+          }
+        : {}),
       distanceSource: trip.source,
       currency: 'INR',
       nearbyDriverEtaMin,
@@ -579,8 +897,8 @@ export class RideRequestService {
     pickupLat: number;
     pickupLng: number;
     pickupAddress?: string;
-    dropLat: number;
-    dropLng: number;
+    dropLat?: number;
+    dropLng?: number;
     dropAddress?: string;
     paymentMethod?: string;
     promoCode?: string;
@@ -590,6 +908,10 @@ export class RideRequestService {
     passengerPhone?: string;
     pickupNotes?: string;
     scheduledFor?: Date;
+    serviceType?: RideServiceType;
+    rentalPackageId?: string;
+    tripMode?: OutstationTripMode;
+    returnAt?: Date;
     boostAmount?: number;
     quoteId?: string;
     expectedFare?: number;
@@ -597,11 +919,27 @@ export class RideRequestService {
     const stops = input.stops ?? [];
     const scheduledFor = input.scheduledFor ?? null;
     if (scheduledFor) {
-      const earliest = Date.now() + rideConfig.scheduledMinLeadMinutes * 60 * 1000;
-      if (scheduledFor.getTime() < earliest) {
-        throw new ScheduledTooSoonError(rideConfig.scheduledMinLeadMinutes);
-      }
+      await this.assertScheduledBounds(scheduledFor);
     }
+    const isRental = input.serviceType === 'RENTAL' || input.rentalPackageId !== undefined;
+    const isOutstation = !isRental && input.serviceType === 'OUTSTATION';
+    const resolvedServiceType: RideServiceType = isRental
+      ? 'RENTAL'
+      : isOutstation
+        ? 'OUTSTATION'
+        : scheduledFor
+          ? 'SCHEDULED'
+          : 'INSTANT';
+    const outstationTripMode: OutstationTripMode | null = isOutstation
+      ? (input.tripMode ?? 'ONE_WAY')
+      : null;
+    const outstationDepartureAt = scheduledFor ?? new Date();
+    if (isOutstation && outstationTripMode) {
+      this.validateOutstationTimes(outstationTripMode, outstationDepartureAt, input.returnAt);
+    }
+    const rentalPkg = isRental
+      ? await this.resolveActiveRentalPackage(input.rentalPackageId ?? '')
+      : null;
     // D1. Refused here as well as in the request schema, so a caller that does
     // not go through the HTTP route cannot book a wallet ride either. Nothing
     // is written and no wallet balance is read.
@@ -661,18 +999,32 @@ export class RideRequestService {
       vehicleTypeId: input.vehicleTypeId,
     });
     if (input.dropLat != null && input.dropLng != null) {
-      await this.geographicCoverageService.assertDropServiceable({
-        lat: input.dropLat,
-        lng: input.dropLng,
-        cityCode: city.code,
-      });
+      if (isOutstation) {
+        await this.geographicCoverageService.assertOutstationDropServiceable({
+          lat: input.dropLat,
+          lng: input.dropLng,
+        });
+      } else {
+        await this.geographicCoverageService.assertDropServiceable({
+          lat: input.dropLat,
+          lng: input.dropLng,
+          cityCode: city.code,
+        });
+      }
     }
     for (const stop of stops) {
-      await this.geographicCoverageService.assertDropServiceable({
-        lat: stop.lat,
-        lng: stop.lng,
-        cityCode: city.code,
-      });
+      if (isOutstation) {
+        await this.geographicCoverageService.assertOutstationDropServiceable({
+          lat: stop.lat,
+          lng: stop.lng,
+        });
+      } else {
+        await this.geographicCoverageService.assertDropServiceable({
+          lat: stop.lat,
+          lng: stop.lng,
+          cityCode: city.code,
+        });
+      }
     }
 
     const quoteLockEnabled = this.featureFlagService
@@ -680,9 +1032,13 @@ export class RideRequestService {
       : false;
 
     let rateCard: PricingRateCard;
+    let rentalCard: RentalRateCard | null = null;
+    let outstationCard: OutstationRateCard | null = null;
     let pricingRuleId: string | null = null;
-    let ruleVersion: number | null = null;
-    let surgeMultiplier = 1;
+    let outstationRatePlanId: string | null = null;
+    let quotedBillingDays: number | null = null;
+    let ruleVersion: number | null;
+    let surgeMultiplier: number;
     let surgeWindowId: string | null = null;
     let discountAmount = 0;
     let fareQuote: ItemizedFareResult;
@@ -705,6 +1061,17 @@ export class RideRequestService {
       if (quote.expiresAt.getTime() <= Date.now()) {
         throw new QuoteExpiredError(quote.expiresAt);
       }
+      if (
+        isRental &&
+        quote.rentalPackageId &&
+        rentalPkg &&
+        quote.rentalPackageId !== rentalPkg.id
+      ) {
+        throw new QuoteVehicleMismatchError(input.vehicleTypeId);
+      }
+      if (isOutstation && quote.serviceType !== 'OUTSTATION') {
+        throw new QuoteVehicleMismatchError(input.vehicleTypeId);
+      }
       const option = quote.options.find((opt) => opt.vehicleTypeId === input.vehicleTypeId);
       if (!option) {
         throw new QuoteVehicleMismatchError(input.vehicleTypeId);
@@ -723,6 +1090,8 @@ export class RideRequestService {
       });
       rateCard = parsedCard ?? this.pricingService.rateCardFor(null);
       pricingRuleId = option.pricingRuleId ?? null;
+      outstationRatePlanId =
+        (option as { outstationRatePlanId?: string | null }).outstationRatePlanId ?? null;
       ruleVersion = option.ruleVersion ?? null;
       surgeMultiplier = Number(option.surgeMultiplier);
       surgeWindowId = option.surgeWindowId ?? null;
@@ -730,7 +1099,26 @@ export class RideRequestService {
       // Re-validate promo eligibility if promo code is supplied on booking.
       const savedFareSnap = option.fareSnapshot as unknown as ItemizedFareResult & {
         promoDiscountAmount?: number;
+        rentalCard?: RentalRateCard | null;
+        outstationCard?: OutstationRateCard | null;
+        quotedBillingDays?: number | null;
       };
+      if (isRental) {
+        rentalCard =
+          this.pricingService.parseSnapshotRentalCard({
+            rentalCard: savedFareSnap.rentalCard,
+          }) ?? null;
+      }
+      if (isOutstation) {
+        outstationCard =
+          this.pricingService.parseSnapshotOutstationCard({
+            outstationCard: savedFareSnap.outstationCard,
+          }) ?? null;
+        outstationRatePlanId ??= outstationCard?.planId ?? null;
+        quotedBillingDays =
+          savedFareSnap.quotedBillingDays ?? savedFareSnap.outstation?.billingDays ?? null;
+      }
+      const previousDiscount = Number(savedFareSnap.discountAmount ?? 0);
       if (input.promoCode?.trim()) {
         const resolved = await this.promotionService.validateAndResolve(input.promoCode.trim(), {
           userId: input.customerId,
@@ -740,8 +1128,12 @@ export class RideRequestService {
         });
         discountAmount = resolved.discountAmount;
       } else {
-        discountAmount = Number(savedFareSnap.discountAmount ?? 0);
+        discountAmount = previousDiscount;
       }
+      const adjustedTotal =
+        discountAmount !== previousDiscount
+          ? Math.max(0, Math.round(lockedTotal + previousDiscount - discountAmount))
+          : lockedTotal;
 
       fareQuote = {
         ...savedFareSnap,
@@ -749,7 +1141,7 @@ export class RideRequestService {
         estimatedDurationMin: quote.estimatedDurationMin,
         surgeMultiplier,
         discountAmount,
-        totalFare: lockedTotal,
+        totalFare: adjustedTotal,
       };
       lockedQuoteId = quote.id;
     } else {
@@ -768,62 +1160,173 @@ export class RideRequestService {
       surgeMultiplier = surgeDetail.multiplier;
       surgeWindowId = surgeDetail.windowId;
 
-      // FR-002. Resolved once, here, and both remembered and reused: the id goes
-      // onto the request so completion bills on this exact rule, and the card
-      // itself is handed to every fare pass below so a second lookup cannot land
-      // on a different rule mid-booking.
-      const resolvedCard = await this.pricingService.resolveRateCard(
-        input.vehicleTypeId,
-        city.code,
-        { pickupLat: input.pickupLat, pickupLng: input.pickupLng },
-      );
-      rateCard = resolvedCard.card;
-      pricingRuleId = resolvedCard.ruleId;
-      ruleVersion = resolvedCard.ruleVersion;
-
-      // Estimated once and shared by both fare passes, so the promo pass cannot
-      // land on a different route (and, with stops, sums every leg).
-      const trip = await this.pricingService.estimateRoute(
-        routePoints(input.pickupLat, input.pickupLng, stops, input.dropLat, input.dropLng),
-      );
-
-      const baseFare = await this.pricingService.calculateFareQuote({
-        pickupLat: input.pickupLat,
-        pickupLng: input.pickupLng,
-        dropLat: input.dropLat,
-        dropLng: input.dropLng,
-        vehicleTypeId: input.vehicleTypeId,
-        cityCode: city.code,
-        surgeMultiplier,
-        rateCard,
-        trip,
-      });
-
-      if (input.promoCode?.trim()) {
-        const resolved = await this.promotionService.validateAndResolve(input.promoCode.trim(), {
-          userId: input.customerId,
+      if (isRental && rentalPkg) {
+        const cards = await this.pricingService.resolveRentalCardsForPoint({
+          pkg: rentalPkg,
+          vehicleTypeIds: [input.vehicleTypeId],
           cityCode: city.code,
-          vehicleTypeId: input.vehicleTypeId,
-          subtotal: baseFare.subtotal,
+          pickupLat: input.pickupLat,
+          pickupLng: input.pickupLng,
         });
-        discountAmount = resolved.discountAmount;
-      }
+        const matchedRental = cards.get(input.vehicleTypeId);
+        if (!matchedRental) {
+          throw new RentalFareNotConfiguredError(input.vehicleTypeId, rentalPkg.id);
+        }
+        rentalCard = matchedRental;
+        rateCard = this.pricingService.rateCardFor(null);
+        pricingRuleId = null;
+        ruleVersion = null;
 
-      fareQuote =
-        discountAmount > 0
-          ? await this.pricingService.calculateFareQuote({
-              pickupLat: input.pickupLat,
-              pickupLng: input.pickupLng,
-              vehicleTypeId: input.vehicleTypeId,
-              cityCode: city.code,
-              surgeMultiplier,
-              discountAmount,
-              rateCard,
-              trip,
-              dropLat: input.dropLat,
-              dropLng: input.dropLng,
-            })
-          : baseFare;
+        const baseFare = this.pricingService.calculateRentalFareQuote({
+          rentalCard,
+          surgeMultiplier,
+        });
+
+        if (input.promoCode?.trim()) {
+          const resolved = await this.promotionService.validateAndResolve(input.promoCode.trim(), {
+            userId: input.customerId,
+            cityCode: city.code,
+            vehicleTypeId: input.vehicleTypeId,
+            subtotal: baseFare.subtotal,
+          });
+          discountAmount = resolved.discountAmount;
+        }
+
+        fareQuote =
+          discountAmount > 0
+            ? this.pricingService.calculateRentalFareQuote({
+                rentalCard,
+                surgeMultiplier,
+                discountAmount,
+              })
+            : baseFare;
+      } else if (isOutstation) {
+        const cards = await this.pricingService.resolveOutstationCardsForPoint({
+          vehicleTypeIds: [input.vehicleTypeId],
+          cityCode: city.code,
+          pickupLat: input.pickupLat,
+          pickupLng: input.pickupLng,
+          tripMode: outstationTripMode ?? 'ONE_WAY',
+          destinationText: input.dropAddress,
+        });
+        const matchedOutstation = cards.get(input.vehicleTypeId);
+        if (!matchedOutstation) {
+          throw new OutstationNotConfiguredError(input.vehicleTypeId);
+        }
+        outstationCard = matchedOutstation;
+        outstationRatePlanId = matchedOutstation.planId;
+        rateCard = this.pricingService.rateCardFor(null);
+        pricingRuleId = null;
+        ruleVersion = null;
+
+        const trip = await this.pricingService.estimateRoute(
+          routePoints(input.pickupLat, input.pickupLng, stops, input.dropLat!, input.dropLng!),
+        );
+        if (trip.distanceKm < matchedOutstation.minTripDistanceKm) {
+          throw new OutstationDistanceTooShortError(
+            matchedOutstation.minTripDistanceKm,
+            trip.distanceKm,
+          );
+        }
+
+        const baseFare = this.pricingService.calculateOutstationFareQuote({
+          oneWayDistanceKm: trip.distanceKm,
+          oneWayDurationMin: trip.durationMin,
+          outstationCard: matchedOutstation,
+          tripMode: outstationTripMode ?? 'ONE_WAY',
+          departureAt: outstationDepartureAt,
+          returnAt: input.returnAt ?? null,
+          surgeMultiplier,
+        });
+
+        if (input.promoCode?.trim()) {
+          const resolved = await this.promotionService.validateAndResolve(input.promoCode.trim(), {
+            userId: input.customerId,
+            cityCode: city.code,
+            vehicleTypeId: input.vehicleTypeId,
+            subtotal: baseFare.subtotal,
+          });
+          discountAmount = resolved.discountAmount;
+        }
+
+        fareQuote =
+          discountAmount > 0
+            ? this.pricingService.calculateOutstationFareQuote({
+                oneWayDistanceKm: trip.distanceKm,
+                oneWayDurationMin: trip.durationMin,
+                outstationCard: matchedOutstation,
+                tripMode: outstationTripMode ?? 'ONE_WAY',
+                departureAt: outstationDepartureAt,
+                returnAt: input.returnAt ?? null,
+                surgeMultiplier,
+                discountAmount,
+              })
+            : baseFare;
+        quotedBillingDays = fareQuote.outstation?.billingDays ?? null;
+      } else {
+        // FR-002. Resolved once, here, and both remembered and reused: the id goes
+        // onto the request so completion bills on this exact rule, and the card
+        // itself is handed to every fare pass below so a second lookup cannot land
+        // on a different rule mid-booking.
+        const resolvedCard = await this.pricingService.resolveRateCard(
+          input.vehicleTypeId,
+          city.code,
+          {
+            serviceType: resolvedServiceType,
+            pickupLat: input.pickupLat,
+            pickupLng: input.pickupLng,
+          },
+        );
+        rateCard = resolvedCard.card;
+        pricingRuleId = resolvedCard.ruleId;
+        ruleVersion = resolvedCard.ruleVersion;
+
+        // Estimated once and shared by both fare passes, so the promo pass cannot
+        // land on a different route (and, with stops, sums every leg).
+        const trip = await this.pricingService.estimateRoute(
+          routePoints(input.pickupLat, input.pickupLng, stops, input.dropLat!, input.dropLng!),
+        );
+
+        const baseFare = await this.pricingService.calculateFareQuote({
+          pickupLat: input.pickupLat,
+          pickupLng: input.pickupLng,
+          dropLat: input.dropLat!,
+          dropLng: input.dropLng!,
+          vehicleTypeId: input.vehicleTypeId,
+          cityCode: city.code,
+          serviceType: resolvedServiceType,
+          surgeMultiplier,
+          rateCard,
+          trip,
+        });
+
+        if (input.promoCode?.trim()) {
+          const resolved = await this.promotionService.validateAndResolve(input.promoCode.trim(), {
+            userId: input.customerId,
+            cityCode: city.code,
+            vehicleTypeId: input.vehicleTypeId,
+            subtotal: baseFare.subtotal,
+          });
+          discountAmount = resolved.discountAmount;
+        }
+
+        fareQuote =
+          discountAmount > 0
+            ? await this.pricingService.calculateFareQuote({
+                pickupLat: input.pickupLat,
+                pickupLng: input.pickupLng,
+                vehicleTypeId: input.vehicleTypeId,
+                cityCode: city.code,
+                serviceType: resolvedServiceType,
+                surgeMultiplier,
+                discountAmount,
+                rateCard,
+                trip,
+                dropLat: input.dropLat!,
+                dropLng: input.dropLng!,
+              })
+            : baseFare;
+      }
 
       if (
         input.expectedFare !== undefined &&
@@ -837,6 +1340,11 @@ export class RideRequestService {
       schemaVersion: 1,
       capturedAt: new Date().toISOString(),
       cityCode: city.code,
+      serviceType: resolvedServiceType,
+      ...(outstationTripMode ? { tripMode: outstationTripMode } : {}),
+      ...(scheduledFor ? { scheduledFor: scheduledFor.toISOString() } : {}),
+      ...(input.returnAt ? { returnAt: input.returnAt.toISOString() } : {}),
+      ...(quotedBillingDays != null ? { quotedBillingDays } : {}),
       pricingRuleId,
       ruleVersion,
       surgeMultiplier: fareQuote.surgeMultiplier,
@@ -845,6 +1353,8 @@ export class RideRequestService {
       promoDiscountAmount: discountAmount,
       quotedFare: fareQuote.totalFare,
       rateCard,
+      ...(rentalCard ? { rentalCard } : {}),
+      ...(outstationCard ? { outstationCard } : {}),
     };
 
     try {
@@ -870,6 +1380,11 @@ export class RideRequestService {
           estimatedDistanceKm: new Decimal(fareQuote.estimatedDistanceKm),
           estimatedDurationMin: fareQuote.estimatedDurationMin,
           quotedFare: new Decimal(fareQuote.totalFare),
+          serviceType: resolvedServiceType,
+          rentalPackageId: rentalPkg?.id ?? null,
+          outstationRatePlanId,
+          tripMode: outstationTripMode,
+          returnAt: input.returnAt ?? null,
           boostAmount: new Decimal(
             input.boostAmount != null &&
               (FARE_BOOST_AMOUNTS as readonly number[]).includes(input.boostAmount)
@@ -1007,8 +1522,7 @@ export class RideRequestService {
             vehicleTypeId: request.vehicleTypeId,
             elapsedSec,
             quotedFare: request.quotedFare != null ? Number(request.quotedFare) : 0,
-            baseFare:
-              typeof snap?.rateCard?.baseFare === 'number' ? snap.rateCard.baseFare : null,
+            baseFare: typeof snap?.rateCard?.baseFare === 'number' ? snap.rateCard.baseFare : null,
             minimumFare:
               typeof snap?.rateCard?.minimumFare === 'number' ? snap.rateCard.minimumFare : null,
           },
@@ -1181,12 +1695,42 @@ export class RideRequestService {
     const trip = await this.pricingService.estimateRoute(
       routePoints(pickupLat, pickupLng, stops, drop.dropLat, drop.dropLng),
     );
+    const destSurge = Number(request.surgeMultiplier ?? 1);
+    let destDiscount = 0;
+    if (request.promoCode) {
+      const preview = await this.pricingService.calculateFinalFare({
+        actualDistanceKm: trip.distanceKm,
+        actualDurationMin: trip.durationMin,
+        vehicleTypeId: ride.vehicleTypeId,
+        pricingRuleId: request.pricingRuleId ?? null,
+        surgeMultiplier: destSurge,
+      });
+      try {
+        const resolved = await this.promotionService.validateAndResolve(request.promoCode, {
+          userId: request.customerId,
+          cityCode: pickupContext.city.code,
+          vehicleTypeId: ride.vehicleTypeId,
+          subtotal: preview.subtotal,
+        });
+        destDiscount = resolved.discountAmount;
+      } catch (err) {
+        if (!(
+          err instanceof PromoCodeNotFoundError ||
+          err instanceof PromoCodeInvalidError ||
+          err instanceof PromoNotEligibleError ||
+          err instanceof PromoLimitReachedError
+        )) {
+          throw err;
+        }
+      }
+    }
     const fare = await this.pricingService.calculateFinalFare({
       actualDistanceKm: trip.distanceKm,
       actualDurationMin: trip.durationMin,
       vehicleTypeId: ride.vehicleTypeId,
       pricingRuleId: request.pricingRuleId ?? null,
-      surgeMultiplier: Number(request.surgeMultiplier ?? 1),
+      surgeMultiplier: destSurge,
+      ...(destDiscount > 0 ? { discountAmount: destDiscount } : {}),
     });
     const previousFare = request.quotedFare != null ? Number(request.quotedFare) : null;
     return {

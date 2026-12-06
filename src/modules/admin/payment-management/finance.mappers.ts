@@ -54,13 +54,14 @@ export function displayName(
 }
 
 export function mapPaymentMethod(method?: string | null): string {
-  const m = (method ?? '').toLowerCase();
+  const m = (method ?? '').toLowerCase().trim();
+  if (!m) return 'unknown';
   if (m.includes('upi')) return 'upi';
   if (m.includes('card')) return 'card';
   if (m.includes('wallet')) return 'wallet';
   if (m.includes('cash')) return 'cash';
-  if (m.includes('net')) return 'card';
-  return 'upi';
+  if (m.includes('net')) return 'netbanking';
+  return m;
 }
 
 /// Normalises the provider recorded on a transaction.
@@ -89,7 +90,9 @@ export function mapTxnStatus(
 ): string {
   const s = status.toUpperCase();
   if (s === 'FAILED') return 'failed';
-  if (s === 'PENDING' || s === 'CREATED' || s === 'INITIATED') return 'processing';
+  if (s === 'PENDING' || s === 'CREATED' || s === 'INITIATED' || s === 'CAPTURED_REVIEW') {
+    return 'processing';
+  }
   if (s === 'REVERSED') return 'reversed';
   if (refundedAmount > 0) {
     if (refundedAmount >= capturedAmount - 0.001) return 'fully_refunded';
@@ -101,7 +104,10 @@ export function mapTxnStatus(
   return 'initiated';
 }
 
-export function mapTxnType(txnType: string): {
+export function mapTxnType(
+  txnType: string,
+  purpose?: string | null,
+): {
   type: string;
   source: string;
   entityType: string;
@@ -135,6 +141,31 @@ export function mapTxnType(txnType: string): {
       type: 'adjustment',
       source: 'manual_adjustment',
       entityType: 'adjustment',
+      direction: 'credit',
+    };
+  }
+  const p = (purpose ?? '').toUpperCase();
+  if (p === 'DRIVER_COMMISSION_RECHARGE' || p === 'DRIVER_WALLET_RECHARGE') {
+    return {
+      type: 'commission_recharge',
+      source: 'commission_wallet',
+      entityType: 'commission_wallet',
+      direction: 'credit',
+    };
+  }
+  if (p === 'DRIVER_SUBSCRIPTION_PAYMENT' || p === 'DRIVER_SUBSCRIPTION') {
+    return {
+      type: 'subscription_payment',
+      source: 'subscription',
+      entityType: 'subscription',
+      direction: 'credit',
+    };
+  }
+  if (p === 'CUSTOMER_WALLET_TOPUP') {
+    return {
+      type: 'wallet_topup',
+      source: 'customer_wallet',
+      entityType: 'wallet',
       direction: 'credit',
     };
   }
@@ -213,6 +244,66 @@ export function mapWalletTxnType(txnType: string): string {
     default:
       return 'ADJUSTMENT';
   }
+}
+
+export function mapCommissionWalletTxnType(txnType: string): string {
+  switch (txnType) {
+    case 'RIDE_COMMISSION':
+      return 'PLATFORM_COMMISSION';
+    case 'GST_RECOVERY':
+    case 'RIDE_GST_RECOVERY':
+      return 'GST_RECOVERY';
+    case 'MANUAL_RECHARGE':
+    case 'ADMIN_CREDIT':
+      return 'BONUS';
+    case 'ADMIN_DEBIT':
+      return 'ADMIN_DEBIT';
+    case 'REFUND':
+      return 'REFUND_DEDUCTION';
+    case 'REFUND_REVERSAL':
+      return 'ADJUSTMENT';
+    default:
+      return 'ADJUSTMENT';
+  }
+}
+
+export type FinanceAuditModule =
+  | 'transactions'
+  | 'disputes'
+  | 'refunds'
+  | 'settlements'
+  | 'payouts'
+  | 'review_cases'
+  | 'outbox'
+  | 'dashboard';
+
+export function moduleFromFinanceEntity(entityType?: string | null): FinanceAuditModule {
+  if (entityType === 'refund') return 'refunds';
+  if (entityType === 'dispute') return 'disputes';
+  if (entityType === 'settlement' || entityType === 'driver_settlement') return 'settlements';
+  if (entityType === 'driver_payout') return 'payouts';
+  if (entityType === 'payment_review_case') return 'review_cases';
+  if (entityType === 'outbox_event') return 'outbox';
+  if (entityType === 'payment' || entityType === 'commission_collection_failure') {
+    return 'transactions';
+  }
+  return 'dashboard';
+}
+
+export function entityTypeFromFinanceEntity(
+  entityType?: string | null,
+): 'ride' | 'refund' | 'dispute' | 'settlement' | 'adjustment' {
+  if (entityType === 'refund') return 'refund';
+  if (entityType === 'dispute') return 'dispute';
+  if (
+    entityType === 'settlement' ||
+    entityType === 'driver_settlement' ||
+    entityType === 'driver_payout'
+  ) {
+    return 'settlement';
+  }
+  if (entityType === 'commission_collection_failure') return 'adjustment';
+  return 'ride';
 }
 
 export function mapSettlementDriverStatus(status: string): 'pending' | 'paid' {

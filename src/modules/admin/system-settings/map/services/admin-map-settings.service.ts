@@ -6,13 +6,11 @@ import type { IntegrationHealthService } from '../../integrations/services/integ
 import { MapSettingsValidator } from '../validators/map-settings.validator.js';
 import {
   buildGoogleTileUrl,
-  buildMapplsTileUrl,
   DEFAULT_BASE_URLS,
-  DEFAULT_MAP_PROVIDERS,
   MAP_SETTING_KEYS,
   MAP_SETTINGS_CATEGORY,
+  resolveMapCredential,
 } from '../constants/map-settings.constants.js';
-import { resolveMapCredential } from '../../../../../integrations/mappls/mappls-credentials.util.js';
 import { maxSettingVersion } from '../../integrations/utils/integration-settings.util.js';
 import { MissingAuditActorError } from '../../../audit/index.js';
 import { providerCapabilities } from '@modules/location/business-services/map-policy-resolver.js';
@@ -48,10 +46,8 @@ export class AdminMapSettingsService {
   async getMapSettings(): Promise<MapSettingsView> {
     const settings = await this.systemSettingService.getCategorySettings(MAP_SETTINGS_CATEGORY);
 
-    const primaryProvider =
-      settings.get(MAP_SETTING_KEYS.PRIMARY_PROVIDER)?.value ??
-      process.env.MAP_PROVIDER ??
-      DEFAULT_MAP_PROVIDERS.PRIMARY;
+    // Normalize any retired provider ('ola' or 'mappls') still stored in the DB to Google Maps.
+    const primaryProvider: MapProviderName = 'google';
 
     const maxVersion = maxSettingVersion(settings);
     const configVersion =
@@ -61,72 +57,44 @@ export class AdminMapSettingsService {
       settings.get(MAP_SETTING_KEYS.GOOGLE_API_KEY)?.value,
       process.env.GOOGLE_MAPS_API_KEY,
     );
-    const mapplsRestKey = resolveMapCredential(
-      settings.get(MAP_SETTING_KEYS.MAPPLS_REST_API_KEY)?.value,
-      process.env.MAPPLS_REST_API_KEY,
+    const clientSdkKey = resolveMapCredential(
+      settings.get(MAP_SETTING_KEYS.GOOGLE_CLIENT_SDK_KEY)?.value,
+      process.env.GOOGLE_MAPS_CLIENT_SDK_KEY,
     );
-    const mapplsId = resolveMapCredential(
-      settings.get(MAP_SETTING_KEYS.MAPPLS_CLIENT_ID)?.value,
-      process.env.MAPPLS_CLIENT_ID,
-    );
-    const mapplsSecret = resolveMapCredential(
-      settings.get(MAP_SETTING_KEYS.MAPPLS_CLIENT_SECRET)?.value,
-      process.env.MAPPLS_CLIENT_SECRET,
-    );
-    const mapplsConfigured = Boolean(
-      mapplsRestKey.trim() || (mapplsId.trim() && mapplsSecret.trim()) || mapplsId.trim(),
-    );
-
-    const googleEnabled = primaryProvider === 'google';
-    const mapplsEnabled = primaryProvider === 'mappls';
 
     return {
       primaryProvider,
       version: configVersion,
       providers: {
         google: {
-          enabled: googleEnabled,
+          enabled: true,
           configured: Boolean(googleKey),
+          clientSdkConfigured: Boolean(clientSdkKey && clientSdkKey !== googleKey),
           baseUrl:
             settings.get(MAP_SETTING_KEYS.GOOGLE_BASE_URL)?.value ??
             process.env.GOOGLE_MAPS_BASE_URL ??
             DEFAULT_BASE_URLS.GOOGLE,
           capabilities: [...providerCapabilities('google')],
         },
-        mappls: {
-          enabled: mapplsEnabled,
-          configured: mapplsConfigured,
-          baseUrl:
-            settings.get(MAP_SETTING_KEYS.MAPPLS_BASE_URL)?.value ??
-            process.env.MAPPLS_BASE_URL ??
-            DEFAULT_BASE_URLS.MAPPLS,
-          capabilities: [...providerCapabilities('mappls')],
-        },
       },
     };
   }
 
-  /** Admin LiveMap tile config — tile license for the active provider only. */
+  /** Admin LiveMap tile config — tile license for Google Maps only. */
   async getMapClientConfig(): Promise<MapClientConfigView> {
     const settings = await this.getMapSettings();
     const settingsMap = await this.systemSettingService.getCategorySettings(MAP_SETTINGS_CATEGORY);
-    const primary = settings.primaryProvider as MapProviderName;
+    const primary: MapProviderName = settings.primaryProvider;
 
-    /// The browser-facing tile key: the platform-restricted client SDK key, and
-    /// nothing else. A "client" key equal to the server key would hand the
-    /// unrestricted backend credential to the browser, so it is refused.
-    const resolveTileKey = (name: MapProviderName): string => {
+    /// The browser-facing tile key: the HTTP-referrer-restricted client SDK key, and
+    /// nothing else. A "client" key equal to the server key would hand the unrestricted
+    /// backend credential to the browser, so it is refused.
+    const resolveGoogleTileKey = (): string => {
       const key = resolveMapCredential(
-        settingsMap.get(
-          name === 'google'
-            ? MAP_SETTING_KEYS.GOOGLE_CLIENT_SDK_KEY
-            : MAP_SETTING_KEYS.MAPPLS_CLIENT_SDK_KEY,
-        )?.value,
-        name === 'google'
-          ? process.env.GOOGLE_MAPS_CLIENT_SDK_KEY
-          : process.env.MAPPLS_CLIENT_SDK_KEY,
+        settingsMap.get(MAP_SETTING_KEYS.GOOGLE_CLIENT_SDK_KEY)?.value,
+        process.env.GOOGLE_MAPS_CLIENT_SDK_KEY,
       );
-      if (name === 'google' && key && key === googleServerKey(settingsMap)) {
+      if (key && key === googleServerKey(settingsMap)) {
         logger.warn(
           '[AdminMapSettings] Google client SDK key equals the server key; not serving it. ' +
             'Configure a separate HTTP-referrer-restricted browser key.',
@@ -136,49 +104,23 @@ export class AdminMapSettingsService {
       return key;
     };
 
-    const buildProvider = (name: MapProviderName) => {
-      const isPrimary = name === primary;
-      const enabled = isPrimary && (settings.providers[name]?.enabled ?? false);
-      const providerBase =
-        settings.providers[name]?.baseUrl ??
-        (name === 'google' ? DEFAULT_BASE_URLS.GOOGLE : DEFAULT_BASE_URLS.MAPPLS);
-      const baseUrl = (name === 'mappls' ? DEFAULT_BASE_URLS.MAPPLS_TILES : providerBase).replace(
-        /\/+$/,
-        '',
-      );
-
-      const config: {
-        enabled: boolean;
-        baseUrl: string;
-        clientSdkKey?: string;
-        tileUrl?: string;
-      } = { enabled, baseUrl };
-
-      // Only the primary provider receives a tile key — one renderer at a time.
-      if (!isPrimary || !enabled) {
-        return config;
-      }
-
-      const tileKey = resolveTileKey(name);
-      if (!tileKey) {
-        return config;
-      }
-
-      config.clientSdkKey = tileKey;
-      if (name === 'google') {
-        config.tileUrl = buildGoogleTileUrl(tileKey);
-      } else if (name === 'mappls') {
-        config.tileUrl = buildMapplsTileUrl(tileKey);
-      }
-
-      return config;
+    const providerBase = settings.providers.google?.baseUrl ?? DEFAULT_BASE_URLS.GOOGLE;
+    const baseUrl = providerBase.replace(/\/+$/, '');
+    const config: MapClientConfigView['providers']['google'] = {
+      enabled: true,
+      baseUrl,
     };
+
+    const tileKey = resolveGoogleTileKey();
+    if (tileKey) {
+      config.clientSdkKey = tileKey;
+      config.tileUrl = buildGoogleTileUrl(tileKey);
+    }
 
     return {
       primaryProvider: primary,
       providers: {
-        google: buildProvider('google'),
-        mappls: buildProvider('mappls'),
+        google: config,
       },
     };
   }
@@ -186,41 +128,21 @@ export class AdminMapSettingsService {
   /** Secret-free runtime config for authenticated mobile and admin clients. */
   async getPublicMapConfig(): Promise<PublicMapConfigView> {
     const settings = await this.getMapSettings();
-    const settingsMap = await this.systemSettingService.getCategorySettings(MAP_SETTINGS_CATEGORY);
-    const primary = settings.primaryProvider as MapProviderName;
+    const baseUrl = settings.providers.google?.baseUrl;
 
-    // No Google key goes to mobile clients: their Android Maps SDK key is built
-    // into the binary, and nothing on the device reads one from here. Only the
-    // Mappls native SDK takes its key at runtime.
-    const mapplsSdkKey = resolveMapCredential(
-      settingsMap.get(MAP_SETTING_KEYS.MAPPLS_CLIENT_SDK_KEY)?.value,
-      process.env.MAPPLS_CLIENT_SDK_KEY,
-    );
-
-    const buildProvider = (name: MapProviderName) => {
-      const enabled = settings.providers[name]?.enabled ?? false;
-      const baseUrl = settings.providers[name]?.baseUrl;
-      const out: PublicMapConfigView['providers'][MapProviderName] = { enabled };
-      if (baseUrl) out.baseUrl = baseUrl.replace(/\/+$/, '');
-      if (name === 'mappls' && enabled && mapplsSdkKey) {
-        out.clientSdkKey = mapplsSdkKey;
-        out.tileUrl = buildMapplsTileUrl(mapplsSdkKey);
-        out.baseUrl = DEFAULT_BASE_URLS.MAPPLS_TILES;
-      }
-      return out;
-    };
-
-    const attribution = primary === 'google' ? { text: '© Google' } : { text: 'Powered by Mappls' };
-
+    // No Google key goes to mobile clients: their Android/iOS Maps SDK key is built
+    // into the binary, and nothing on the device reads one from here.
     return {
-      primaryProvider: primary,
+      primaryProvider: 'google',
       configVersion: settings.version,
-      capabilities: [...providerCapabilities(primary)],
-      attribution,
+      capabilities: [...providerCapabilities('google')],
+      attribution: { text: '© Google' },
       minClientAdapterVersion: '1.0.0',
       providers: {
-        google: buildProvider('google'),
-        mappls: buildProvider('mappls'),
+        google: {
+          enabled: true,
+          ...(baseUrl ? { baseUrl: baseUrl.replace(/\/+$/, '') } : {}),
+        },
       },
     };
   }
@@ -249,17 +171,9 @@ export class AdminMapSettingsService {
     const { primaryProvider } = input;
 
     const healthInput: TestProviderHealthInput = { providerName: primaryProvider };
-
-    if (primaryProvider === 'google' && input.providers?.google) {
+    if (input.providers?.google) {
       if (input.providers.google.apiKey) healthInput.apiKey = input.providers.google.apiKey;
       if (input.providers.google.baseUrl) healthInput.baseUrl = input.providers.google.baseUrl;
-    } else if (primaryProvider === 'mappls') {
-      if (input.providers?.mappls?.restApiKey)
-        healthInput.restApiKey = input.providers.mappls.restApiKey;
-      if (input.providers?.mappls?.clientId) healthInput.clientId = input.providers.mappls.clientId;
-      if (input.providers?.mappls?.clientSecret)
-        healthInput.clientSecret = input.providers.mappls.clientSecret;
-      if (input.providers?.mappls?.baseUrl) healthInput.baseUrl = input.providers.mappls.baseUrl;
     }
 
     const healthResult = await this.testProviderHealth(healthInput);
@@ -308,13 +222,7 @@ export class AdminMapSettingsService {
 
       await saveSetting(MAP_SETTING_KEYS.PRIMARY_PROVIDER, primaryProvider);
       await saveSetting(MAP_SETTING_KEYS.CONFIG_VERSION, String(nextVersion));
-
-      const googleEnabled = primaryProvider === 'google';
-      const mapplsEnabled = primaryProvider === 'mappls';
-
-      await saveSetting(MAP_SETTING_KEYS.OLA_ENABLED, 'false');
-      await saveSetting(MAP_SETTING_KEYS.GOOGLE_ENABLED, String(googleEnabled));
-      await saveSetting(MAP_SETTING_KEYS.MAPPLS_ENABLED, String(mapplsEnabled));
+      await saveSetting(MAP_SETTING_KEYS.GOOGLE_ENABLED, 'true');
 
       if (input.providers?.google) {
         const p = input.providers.google;
@@ -323,19 +231,6 @@ export class AdminMapSettingsService {
         if (p.clientSdkKey && !p.clientSdkKey.startsWith('***'))
           await saveSetting(MAP_SETTING_KEYS.GOOGLE_CLIENT_SDK_KEY, p.clientSdkKey, true);
         if (p.baseUrl) await saveSetting(MAP_SETTING_KEYS.GOOGLE_BASE_URL, p.baseUrl);
-      }
-
-      if (input.providers?.mappls) {
-        const p = input.providers.mappls;
-        if (p.restApiKey && !p.restApiKey.startsWith('***'))
-          await saveSetting(MAP_SETTING_KEYS.MAPPLS_REST_API_KEY, p.restApiKey, true);
-        if (p.clientId && !p.clientId.startsWith('***'))
-          await saveSetting(MAP_SETTING_KEYS.MAPPLS_CLIENT_ID, p.clientId, true);
-        if (p.clientSecret && !p.clientSecret.startsWith('***'))
-          await saveSetting(MAP_SETTING_KEYS.MAPPLS_CLIENT_SECRET, p.clientSecret, true);
-        if (p.clientSdkKey && !p.clientSdkKey.startsWith('***'))
-          await saveSetting(MAP_SETTING_KEYS.MAPPLS_CLIENT_SDK_KEY, p.clientSdkKey, true);
-        if (p.baseUrl) await saveSetting(MAP_SETTING_KEYS.MAPPLS_BASE_URL, p.baseUrl);
       }
 
       if (changes.length > 0) {

@@ -34,6 +34,8 @@ export async function dashboardRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.get('/stats', canReadOpsAndFinance, (req, reply) => controller.getStats(req, reply));
   fastify.get('/analytics', canReadOps, (req, reply) => controller.getAnalytics(req, reply));
   fastify.get('/live-drivers', canReadOps, (req, reply) => controller.getLiveDrivers(req, reply));
+  fastify.get('/map-overlays', canReadOps, (req, reply) => controller.getMapOverlays(req, reply));
+  fastify.get('/map-config', canReadOps, (req, reply) => controller.getMapConfig(req, reply));
   fastify.get('/activity', canReadOps, (req, reply) => controller.getActivity(req, reply));
   fastify.get('/health', canReadOps, (req, reply) => controller.getHealth(req, reply));
 }

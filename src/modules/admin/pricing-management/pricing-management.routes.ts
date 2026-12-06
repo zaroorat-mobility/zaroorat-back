@@ -10,6 +10,8 @@ import { AdminInvoiceController } from './invoice/invoice.controller.js';
 import { AdminPricingSimulateController } from './simulate/simulate.controller.js';
 import { AdminPricingGovernanceController } from './governance/governance.controller.js';
 import { AdminFiscalDocumentController } from './fiscal/fiscal.controller.js';
+import { AdminRentalController } from './rentals/rentals.controller.js';
+import { AdminOutstationController } from './outstation/outstation.controller.js';
 
 const uuidParams = {
   type: 'object',
@@ -62,6 +64,10 @@ export async function adminSurgeRoutes(fastify: FastifyInstance): Promise<void> 
   );
   const adminFiscalDocumentController = container.resolve<AdminFiscalDocumentController>(
     'adminFiscalDocumentController',
+  );
+  const adminRentalController = container.resolve<AdminRentalController>('adminRentalController');
+  const adminOutstationController = container.resolve<AdminOutstationController>(
+    'adminOutstationController',
   );
   const canRead = { preHandler: fastify.authorize({ permissions: ['pricing:read'] }) };
   const canWrite = { preHandler: fastify.authorize({ permissions: ['pricing:write'] }) };
@@ -299,8 +305,10 @@ export async function adminSurgeRoutes(fastify: FastifyInstance): Promise<void> 
   fastify.post('/commission-configurations/:id/approve', canWrite, (req, reply) =>
     adminPricingGovernanceController.approveCommissionConfig(req, reply),
   );
-  fastify.post('/commission-configurations/:id/scopes/:scopeId/deactivate', canWrite, (req, reply) =>
-    adminPricingGovernanceController.deactivateCommissionScope(req, reply),
+  fastify.post(
+    '/commission-configurations/:id/scopes/:scopeId/deactivate',
+    canWrite,
+    (req, reply) => adminPricingGovernanceController.deactivateCommissionScope(req, reply),
   );
   fastify.delete('/commission-configurations/:id', canWrite, (req, reply) =>
     adminPricingGovernanceController.deleteCommissionConfig(req, reply),
@@ -389,6 +397,16 @@ export async function adminSurgeRoutes(fastify: FastifyInstance): Promise<void> 
   fastify.post('/document-series', canWrite, (req, reply) =>
     adminFiscalDocumentController.createDocumentSeries(req, reply),
   );
+  fastify.post(
+    '/document-series/:id/deactivate',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminFiscalDocumentController.deactivateDocumentSeries(req, reply),
+  );
+  fastify.delete(
+    '/document-series/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminFiscalDocumentController.deleteDocumentSeries(req, reply),
+  );
 
   fastify.get('/compliance-templates', canRead, (req, reply) =>
     adminFiscalDocumentController.listComplianceTemplates(req, reply),
@@ -401,5 +419,68 @@ export async function adminSurgeRoutes(fastify: FastifyInstance): Promise<void> 
   );
   fastify.post('/compliance-templates/:id/activate', canWrite, (req, reply) =>
     adminFiscalDocumentController.activateComplianceTemplate(req, reply),
+  );
+  fastify.post(
+    '/compliance-templates/:id/deactivate',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminFiscalDocumentController.deactivateComplianceTemplate(req, reply),
+  );
+  fastify.delete(
+    '/compliance-templates/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminFiscalDocumentController.deleteComplianceTemplate(req, reply),
+  );
+
+  // Phase 2 (Rentals): Hourly + Km packages & per-vehicle rental fare cards
+  fastify.get('/rentals/packages', canRead, (req, reply) =>
+    adminRentalController.listPackages(req, reply),
+  );
+  fastify.post('/rentals/packages', canWrite, (req, reply) =>
+    adminRentalController.createPackage(req, reply),
+  );
+  fastify.patch(
+    '/rentals/packages/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminRentalController.updatePackage(req, reply),
+  );
+  fastify.delete(
+    '/rentals/packages/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminRentalController.deletePackage(req, reply),
+  );
+
+  fastify.get('/rentals/fares', canRead, (req, reply) =>
+    adminRentalController.listFares(req, reply),
+  );
+  fastify.post('/rentals/fares', canWrite, (req, reply) =>
+    adminRentalController.createFare(req, reply),
+  );
+  fastify.patch(
+    '/rentals/fares/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminRentalController.updateFare(req, reply),
+  );
+  fastify.delete(
+    '/rentals/fares/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminRentalController.deleteFare(req, reply),
+  );
+
+  // Phase 3 (Outstation): Intercity rate plans
+  fastify.get('/outstation/plans', canRead, (req, reply) =>
+    adminOutstationController.listPlans(req, reply),
+  );
+  fastify.post('/outstation/plans', canWrite, (req, reply) =>
+    adminOutstationController.createPlan(req, reply),
+  );
+  fastify.patch(
+    '/outstation/plans/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminOutstationController.updatePlan(req, reply),
+  );
+  fastify.delete(
+    '/outstation/plans/:id',
+    { ...canWrite, schema: { params: uuidParams } },
+    (req, reply) => adminOutstationController.deletePlan(req, reply),
   );
 }

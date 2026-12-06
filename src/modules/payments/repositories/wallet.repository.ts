@@ -23,6 +23,18 @@ export class WalletRepository {
   }
   async getOrCreateWallet(userId: string, tx?: TransactionClient): Promise<CustomerWallet> {
     const client = tx ?? this.db.client;
+    if (typeof (client.customerWallet as { upsert?: unknown }).upsert === 'function') {
+      return client.customerWallet.upsert({
+        where: { userId },
+        update: {},
+        create: {
+          userId,
+          balance: new Decimal(0),
+          lockedBalance: new Decimal(0),
+          currency: 'INR',
+        },
+      });
+    }
     const existing = await client.customerWallet.findUnique({ where: { userId } });
     if (existing) return existing;
     return client.customerWallet.create({

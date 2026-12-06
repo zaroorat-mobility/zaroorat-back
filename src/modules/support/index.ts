@@ -5,6 +5,7 @@ import { DatabaseService } from '@core/database';
 import { callerId } from '@core/auth';
 import { container } from '@core/di';
 import { rateLimits } from '@config';
+import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
 import { CustomerSupportTicketNotFoundError, SupportTicketClosedError } from './support.errors.js';
 
 const createTicketSchema = z.object({
@@ -21,6 +22,7 @@ const sendMessageSchema = z.object({
 
 const CATEGORY_ALIASES: Record<string, string> = {
   trip_booking: 'RIDE_ISSUE',
+  account_billing: 'ACCOUNT',
   account_wallet: 'PAYMENT',
   safety_security: 'SAFETY',
   app_technical: 'APP_ISSUE',
@@ -77,7 +79,10 @@ function publicMessage(row: {
 }
 
 export class CustomerSupportService {
-  constructor(private readonly databaseService: DatabaseService) {}
+  constructor(
+    private readonly databaseService: DatabaseService,
+    private readonly platformConfigResolver?: PlatformConfigResolver,
+  ) {}
 
   private get client() {
     return this.databaseService.client;
@@ -213,16 +218,22 @@ export class CustomerSupportService {
   }
 
   async getGrievanceOfficer() {
+    const general = this.platformConfigResolver
+      ? await this.platformConfigResolver.getGeneralConfig()
+      : null;
+    const email = general?.supportEmail?.trim() ?? '';
+    const phone = general?.supportPhone?.trim() ?? '';
+
     return {
-      name: 'Nusrat Jan',
-      designation: 'Grievance Officer, Zaroorat Pvt Ltd',
-      email: 'grievance@zaroorat.in',
-      phone: '+91 9412 111 222',
-      address: 'Rajbagh, Srinagar, J&K 190008',
-      acknowledgementHours: 24,
+      name: 'Zaigam Muzaffar',
+      designation: 'Grievance Officer, Zaroorat Cabs Private Limited',
+      email,
+      phone,
+      address: 'Rajbagh, Srinagar, Jammu & Kashmir, 190008',
+      acknowledgementHours: 48,
       resolutionDays: 15,
       statutoryNotice:
-        'Published under Rule 3(2), Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021. We acknowledge every grievance within 24 hours and resolve it within 15 days.',
+        'Published under the Consumer Protection (E-Commerce) Rules, 2020 and the Information Technology Act, 2000. We aim to acknowledge complaints within 48 hours and resolve them within the timelines prescribed by applicable law.',
     };
   }
 

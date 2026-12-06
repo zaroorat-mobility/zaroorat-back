@@ -11,6 +11,10 @@ import {
   DEFAULT_MAP_PROVIDERS,
 } from '../system-settings/map/constants/map-settings.constants.js';
 import {
+  PAYMENT_SETTING_KEYS,
+  PAYMENT_SETTINGS_CATEGORY,
+} from '../system-settings/integrations/constants/integration-settings.constants.js';
+import {
   acknowledgeAlert,
   getAlertAcks,
   listErrorEvents,
@@ -156,10 +160,58 @@ export class AdminMonitoringService {
       .map((q) => `${q.name}: ${q.error}`)
       .join('; ');
 
-    const paymentConfigured =
-      Boolean(paymentConfig.razorpayKeyId && paymentConfig.razorpayKeySecret) ||
-      Boolean(paymentConfig.stripeSecretKey) ||
-      paymentConfig.defaultGateway === 'mock';
+    const paymentSettings =
+      await this.systemSettingService.getCategorySettings(PAYMENT_SETTINGS_CATEGORY);
+    const activeGateway = (
+      paymentSettings.get(PAYMENT_SETTING_KEYS.ACTIVE_PROVIDER)?.value ??
+      paymentSettings.get(PAYMENT_SETTING_KEYS.DEFAULT_GATEWAY)?.value ??
+      paymentConfig.defaultGateway
+    )
+      .trim()
+      .toLowerCase();
+
+    const isRealKey = (val?: string | null): boolean => {
+      if (!val) return false;
+      const trimmed = val.trim();
+      return (
+        trimmed.length > 0 &&
+        !trimmed.toLowerCase().startsWith('mock_') &&
+        trimmed !== 'rzp_test_mockkeyid'
+      );
+    };
+
+    const rzpKeyId =
+      paymentSettings.get(PAYMENT_SETTING_KEYS.RAZORPAY_KEY_ID)?.value ??
+      paymentConfig.razorpayKeyId;
+    const rzpSecret =
+      paymentSettings.get(PAYMENT_SETTING_KEYS.RAZORPAY_KEY_SECRET)?.value ??
+      paymentConfig.razorpayKeySecret;
+    const stripeKey =
+      paymentSettings.get(PAYMENT_SETTING_KEYS.STRIPE_SECRET_KEY)?.value ??
+      paymentConfig.stripeSecretKey;
+
+    const razorpayConfigured = isRealKey(rzpKeyId) && isRealKey(rzpSecret);
+    const stripeConfigured = isRealKey(stripeKey);
+
+    let paymentStatus: HealthStatus = 'degraded';
+    let paymentMessage = 'Payment gateway not configured';
+    if (activeGateway === 'mock') {
+      paymentStatus = 'degraded';
+      paymentMessage = 'Payment gateway is set to mock (non-live sandbox mode)';
+    } else if (activeGateway === 'razorpay') {
+      paymentStatus = razorpayConfigured ? 'healthy' : 'degraded';
+      paymentMessage = razorpayConfigured
+        ? 'Razorpay gateway credentials configured'
+        : 'Razorpay credentials missing or placeholder';
+    } else if (activeGateway === 'stripe') {
+      paymentStatus = stripeConfigured ? 'healthy' : 'degraded';
+      paymentMessage = stripeConfigured
+        ? 'Stripe gateway credentials configured'
+        : 'Stripe credentials missing or placeholder';
+    } else if (razorpayConfigured || stripeConfigured) {
+      paymentStatus = 'healthy';
+      paymentMessage = 'Gateway credentials configured';
+    }
 
     const mapProvider = await this.resolveActiveMapProvider();
     const mapHealth = mapProvider
@@ -188,10 +240,8 @@ export class AdminMonitoringService {
       },
       {
         name: 'payment',
-        status: paymentConfigured ? 'healthy' : 'degraded',
-        message: paymentConfigured
-          ? 'Gateway credentials configured'
-          : 'Payment gateway not configured',
+        status: paymentStatus,
+        message: paymentMessage,
       },
       {
         name: 'maps',
@@ -469,16 +519,13 @@ export class AdminMonitoringService {
     };
   }
 
-  private async resolveActiveMapProvider(): Promise<'google' | 'mappls' | null> {
+  private async resolveActiveMapProvider(): Promise<'google' | null> {
     const provider =
       (await this.systemSettingService.getSettingValue(MAP_SETTING_KEYS.PRIMARY_PROVIDER)) ??
       DEFAULT_MAP_PROVIDERS.PRIMARY;
-    if (provider === 'google' || provider === 'mappls') return provider;
+    if (provider === 'google') return 'google';
     if (await this.systemSettingService.getSettingValue(MAP_SETTING_KEYS.GOOGLE_API_KEY)) {
       return 'google';
-    }
-    if (await this.systemSettingService.getSettingValue(MAP_SETTING_KEYS.MAPPLS_CLIENT_ID)) {
-      return 'mappls';
     }
     return null;
   }

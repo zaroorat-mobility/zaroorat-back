@@ -126,6 +126,7 @@ describe('admin payment gateway configuration (integration)', () => {
     assert.deepEqual(initial.driverPayments, {
       checkoutEmail: '',
       methods: { netbanking: true, wallet: true, card: false },
+      pilotDriverIds: [],
     });
 
     const update = await updateSettings(adminHeaders, {
@@ -138,6 +139,7 @@ describe('admin payment gateway configuration (integration)', () => {
     assert.deepEqual(update.json().data.driverPayments, {
       checkoutEmail: 'payments@zaroorat.example',
       methods: { netbanking: true, wallet: false, card: true },
+      pilotDriverIds: [],
     });
     // The payment flow reads the very same values.
     const driverCheckout = await resolver().driverCheckoutSettings();

@@ -90,7 +90,10 @@ describe('admin drivers (integration)', () => {
     const match = listed.json().data.find((row: { id: string }) => row.id === driver.driverId);
     assert.ok(match);
     assert.equal(match.driverName, 'Rajesh Kumar');
-    assert.equal(match.walletBalance, 1250);
+    // makeDriver defaults to a COMMISSION driver with a funded commission wallet,
+    // and that wallet is the effective balance; the earnings wallet is separate.
+    assert.equal(match.earningsBalance, 1250);
+    assert.equal(match.walletBalance, match.commissionWalletBalance);
     assert.equal(match.isSuspended, false);
 
     const detail = await app.inject({
@@ -223,5 +226,50 @@ describe('admin drivers (integration)', () => {
       headers: customer.authHeader,
     });
     assert.equal(listed.statusCode, 403);
+  });
+
+  it('excludes pending, under-review, and rejected applicants from Drivers Directory until approved and blocks pre-approval suspension', async () => {
+    const admin = await loginStaff(ADMIN_PHONE, 'system_admin');
+    const verified = await seedDriverUser();
+
+    const pendingUser = await loginAs(app, '+919876543091');
+    const pendingDriverId = await makeDriver(pendingUser.userId, { verified: false });
+    const underReviewUser = await loginAs(app, '+919876543092');
+    const underReviewDriverId = await makeDriver(underReviewUser.userId, { verified: false });
+    await db().client.driver.update({
+      where: { id: underReviewDriverId },
+      data: { verificationStatus: 'DOCUMENT_REVIEW' },
+    });
+    const rejectedUser = await loginAs(app, '+919876543093');
+    const rejectedDriverId = await makeDriver(rejectedUser.userId, { verified: false });
+    await db().client.driver.update({
+      where: { id: rejectedDriverId },
+      data: { verificationStatus: 'REJECTED' },
+    });
+
+    const listed = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/drivers',
+      headers: admin.authHeader,
+    });
+    assert.equal(listed.statusCode, 200, listed.payload);
+    const body = listed.json() as {
+      data: Array<{ id: string }>;
+      counts: { all: number; offline: number };
+    };
+    const ids = body.data.map((r) => r.id);
+    assert.ok(ids.includes(verified.driverId));
+    assert.ok(!ids.includes(pendingDriverId));
+    assert.ok(!ids.includes(underReviewDriverId));
+    assert.ok(!ids.includes(rejectedDriverId));
+    assert.equal(body.counts.all, 1);
+
+    const suspendUnapproved = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/drivers/${underReviewDriverId}/suspend`,
+      headers: admin.authHeader,
+      payload: { notes: 'Attempt pre-approval suspend' },
+    });
+    assert.equal(suspendUnapproved.statusCode, 409);
   });
 });

@@ -240,6 +240,13 @@ export class DispatchService {
     estimatedDurationMin: number | null;
     vehicleTypeId: string;
     pricingRuleId: string | null;
+    serviceType?: 'INSTANT' | 'SCHEDULED' | 'RENTAL' | 'OUTSTATION' | null;
+    rentalPackageId?: string | null;
+    outstationRatePlanId?: string | null;
+    tripMode?: 'ONE_WAY' | 'ROUND_TRIP' | null;
+    scheduledFor?: Date | null;
+    returnAt?: Date | null;
+    pricingSnapshot?: unknown;
   }): Promise<number | undefined> {
     try {
       return await this.pricingService.estimatedCommission(request);

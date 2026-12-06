@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import { Decimal } from '../../../src/modules/payments/types/index.js';
 import { IntentService } from '../../../src/modules/payments/services/intent/intent.service.js';
+import { PAYMENT_FEATURE_FLAG_KEYS } from '../../../src/modules/admin/system-settings/platform/constants/payment-feature-flags.constants.js';
 import {
   GATEWAY_PAYMENT_PURPOSES,
   type GatewayPaymentPurpose,
@@ -17,14 +18,24 @@ import {
 function harness(existing: { purpose: string } | null = null) {
   const gatewayCalls: unknown[] = [];
   const created: { purpose: string }[] = [];
+  let stored: Record<string, unknown> | null = null;
   const intentRepo = {
     async findByIdempotencyKey() {
       // A stored intent always has an owner; here it is the harness's own caller.
       return existing && { userId: 'user_1', ...existing };
     },
-    async create(input: { purpose: string }) {
+    async create(input: { purpose: string; status?: string }) {
       created.push(input);
-      return { id: 'intent_1', ...input };
+      stored = { id: 'intent_1', status: input.status ?? 'CREATED', ...input };
+      return stored;
+    },
+    async appendWalEvent() {},
+    async lockForUpdate() {
+      return stored;
+    },
+    async updateStatus(_id: string, status: string, gatewayIntentId?: string | null) {
+      stored = { ...(stored ?? { id: 'intent_1' }), status, gatewayIntentId };
+      return stored;
     },
   };
   const gatewayResolver = {
@@ -54,8 +65,8 @@ function harness(existing: { purpose: string } | null = null) {
         return null;
       },
     } as never,
-    // Both payment kill switches on: this suite is about purposes, not TD-12.
-    { isEnabled: async () => true } as never,
+    // Both payment kill switches on (pilot off): this suite is about purposes, not TD-12/TD-19.
+    { isEnabled: async (key: string) => key !== PAYMENT_FEATURE_FLAG_KEYS.PILOT_MODE } as never,
     {} as never,
   );
   const create = (purpose: string) =>

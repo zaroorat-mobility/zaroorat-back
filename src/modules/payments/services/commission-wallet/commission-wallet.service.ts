@@ -64,7 +64,10 @@ export class CommissionWalletService {
     const wallet = await this.commissionWalletRepository.getOrCreateWallet(driverId, tx);
     const locked = await this.commissionWalletRepository.lockForUpdate(driverId, tx);
     const active = locked ?? wallet;
-    const reservedAmount = await this.commissionWalletRepository.sumActiveReservations(driverId, tx);
+    const reservedAmount = await this.commissionWalletRepository.sumActiveReservations(
+      driverId,
+      tx,
+    );
     const availableBalance = Decimal.max(0, active.balance.sub(reservedAmount));
     return { balance: active.balance, reservedAmount, availableBalance };
   }
@@ -436,6 +439,38 @@ export class CommissionWalletService {
     );
     await this.commissionWalletRepository.updateBalance(wallet.id, newBalance, tx);
     return { outcome: 'DEDUCTED', amount: toDeduct, transaction };
+  }
+
+  /// Credits a manual admin adjustment inside a transaction the caller owns,
+  /// taking the same row-level FOR UPDATE lock as ride deductions.
+  async adminCreditInTx(
+    driverId: string,
+    amount: Decimal,
+    tx: TransactionClient,
+    reference: { referenceId?: string | null; description: string },
+  ): Promise<DriverCommissionWalletTransaction> {
+    if (amount.lte(0)) {
+      throw new Error('Admin credit amount must be greater than zero');
+    }
+    const wallet = await this.commissionWalletRepository.getOrCreateWallet(driverId, tx);
+    const locked = await this.commissionWalletRepository.lockForUpdate(driverId, tx);
+    const active = locked ?? wallet;
+    const newBalance = active.balance.add(amount);
+    const txn = await this.commissionWalletRepository.recordTransaction(
+      {
+        walletId: wallet.id,
+        driverId,
+        txnType: 'ADMIN_CREDIT',
+        amount,
+        balanceAfter: newBalance,
+        referenceType: 'ADMIN_ADJUSTMENT',
+        referenceId: reference.referenceId ?? null,
+        description: reference.description,
+      },
+      tx,
+    );
+    await this.commissionWalletRepository.updateBalance(wallet.id, newBalance, tx);
+    return txn;
   }
 
   /// Rev 5 §1.6: Admin manual debit enforcing `availableBalance` so active ride reservations

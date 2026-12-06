@@ -29,62 +29,45 @@ export class SettlementService {
     },
     actor?: AuditActor,
   ): Promise<DriverSettlement> {
-    const existing = await this.settlementRepo.findByDriverAndPeriod(
-      data.driverId,
-      data.periodStart,
-      data.periodEnd,
-    );
-    if (existing) return existing;
-    const earned = await this.settlementRepo.aggregateEarnings(
-      data.driverId,
-      data.periodStart,
-      data.periodEnd,
-    );
-    const grossEarnings = earned.collectedFare;
-    // Commission a confirmed cash ride already took out of the driver's wallet
-    // (BD-5). Netting it here too would recover the same rupees twice; with
-    // the flag off nothing qualifies and this is zero.
-    const alreadyRecovered = await this.settlementRepo.alreadyRecoveredCommission(
-      data.driverId,
-      data.periodStart,
-      data.periodEnd,
-    );
-    const stillOwedOnCash = Decimal.max(0, earned.owedOnCash.sub(alreadyRecovered.recovered));
-    /// The commission-labelled slice of `stillOwedOnCash` — nonzero only for
-    /// a legacy, no-payment-model ride. A payment-model ride's cash debt is
-    /// tax + fee (it still reduces `netPayable` below), never commission, so
-    /// it must not inflate the `commission` figure the settlement records.
-
-    /// What this settlement is actually netting: the platform's commission on
-    /// the rides it collected, plus anything still owed on cash rides that has
-    /// not already come out of the driver's wallet at confirmation time. A cash
-    /// debt already recovered contributes nothing — netting it here too would
-    /// recover the same rupees twice.
-
-    /// FR-006. `netPayable` used to be `collectedFare - commission`, which was
-    /// only ever right because commission was levied on the whole total and so
-    /// absorbed the tax and the platform fee. Now that the driver is paid out of
-    /// ride revenue alone, `collectedFare - commission` overpays them by exactly
-    /// the tax and the fee on every non-cash ride.
-    ///
-    /// The two sides are stated directly instead: what the platform owes for
-    /// rides it collected, less what the driver owes for rides they took cash
-    /// on, less anything already recovered from their wallet at confirmation
-    /// time so the same rupees are not clawed back twice.
-    // A period that ended owing carries into the next one and is deducted
-    // before anything is payable (FR-020/FR-021). `adjustments` was a
-    // parameter nothing ever supplied; an explicit value still wins, so a
-    // finance correction can override the carry.
-    const carried = Decimal.min(0, await this.settlementRepo.cumulativeNetPayable(data.driverId));
-    const adjustments = data.adjustments ?? carried;
-    const stillOwedCommissionOnCash = Decimal.max(
-      0,
-      earned.commissionOwedOnCash.sub(alreadyRecovered.commissionRecovered),
-    );
-    const commission = earned.commissionOnCollected.add(stillOwedCommissionOnCash);
-    const netPayable = earned.earnedOnCollected.sub(stillOwedOnCash).add(adjustments);
     try {
       return await this.txManager.execute(async (tx) => {
+        if (typeof (tx as { $queryRaw?: unknown }).$queryRaw === 'function') {
+          await tx.$queryRaw`
+            SELECT "id" FROM "drivers" WHERE "id" = ${data.driverId}::uuid FOR UPDATE
+          `;
+        }
+        const existing = await this.settlementRepo.findByDriverAndPeriod(
+          data.driverId,
+          data.periodStart,
+          data.periodEnd,
+          tx,
+        );
+        if (existing) return existing;
+        const earned = await this.settlementRepo.aggregateEarnings(
+          data.driverId,
+          data.periodStart,
+          data.periodEnd,
+          tx,
+        );
+        const grossEarnings = earned.collectedFare;
+        const alreadyRecovered = await this.settlementRepo.alreadyRecoveredCommission(
+          data.driverId,
+          data.periodStart,
+          data.periodEnd,
+          tx,
+        );
+        const stillOwedOnCash = Decimal.max(0, earned.owedOnCash.sub(alreadyRecovered.recovered));
+        const carried = Decimal.min(
+          0,
+          await this.settlementRepo.cumulativeNetPayable(data.driverId, tx),
+        );
+        const adjustments = data.adjustments ?? carried;
+        const stillOwedCommissionOnCash = Decimal.max(
+          0,
+          earned.commissionOwedOnCash.sub(alreadyRecovered.commissionRecovered),
+        );
+        const commission = earned.commissionOnCollected.add(stillOwedCommissionOnCash);
+        const netPayable = earned.earnedOnCollected.sub(stillOwedOnCash).add(adjustments);
         const settlement = await this.settlementRepo.create(
           {
             driverId: data.driverId,
@@ -180,11 +163,16 @@ export class SettlementService {
     periodStart: Date,
     periodEnd: Date,
     actor?: AuditActor,
+    onlyDriverIds?: string[],
   ): Promise<{ settled: number; failed: string[] }> {
-    const driverIds = await this.settlementRepo.findDriverIdsWithCompletedRides(
+    const discoveredIds = await this.settlementRepo.findDriverIdsWithCompletedRides(
       periodStart,
       periodEnd,
     );
+    const driverIds =
+      onlyDriverIds && onlyDriverIds.length > 0
+        ? Array.from(new Set(onlyDriverIds))
+        : discoveredIds;
     let settled = 0;
     const failed: string[] = [];
     for (const driverId of driverIds) {

@@ -99,8 +99,7 @@ export interface MapProviderOptions {
 }
 
 /**
- * Unified interface for map routing, place search, and distance matrix providers.
- * Allows seamless switching between Ola Maps, Google Maps, Mappls, etc.
+ * Unified interface for map routing, place search, and distance matrix via Google Maps.
  */
 export interface MapProvider {
   readonly providerName: MapProviderName;

@@ -10,6 +10,7 @@ import {
   updateMaintenanceSettingsSchema,
 } from '../schemas/platform-settings.schema.js';
 import { errorEnvelope, rethrowServerFault } from '@core/errors/envelope.js';
+import { callerHasRole } from '@core/auth';
 import { logger } from '@shared/logger/index.js';
 
 export class AdminPlatformSettingsController {
@@ -31,7 +32,7 @@ export class AdminPlatformSettingsController {
       const body = updateGeneralSettingsSchema.parse(req.body);
       const data = await this.adminPlatformSettingsService.updateGeneralSettings(
         body,
-        req.auth?.userId,
+        auditActor(req),
       );
       reply.send({ data });
     } catch (error) {
@@ -63,7 +64,7 @@ export class AdminPlatformSettingsController {
       const body = updateRideSettingsSchema.parse(req.body);
       const data = await this.adminPlatformSettingsService.updateRideSettings(
         body,
-        req.auth?.userId,
+        auditActor(req),
       );
       reply.send({ data });
     } catch (error) {
@@ -93,10 +94,7 @@ export class AdminPlatformSettingsController {
   async updateOtp(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     try {
       const body = updateOtpSettingsSchema.parse(req.body);
-      const data = await this.adminPlatformSettingsService.updateOtpSettings(
-        body,
-        req.auth?.userId,
-      );
+      const data = await this.adminPlatformSettingsService.updateOtpSettings(body, auditActor(req));
       reply.send({ data });
     } catch (error) {
       rethrowServerFault(error);
@@ -125,9 +123,30 @@ export class AdminPlatformSettingsController {
   async updateOnboarding(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     try {
       const body = updateOnboardingSettingsSchema.parse(req.body);
+      const touchesProtectedIdFormat =
+        body.applicationIdPrefix !== undefined ||
+        body.applicationIdFormat !== undefined ||
+        body.applicationIdSeparator !== undefined ||
+        body.applicationIdSequenceDigits !== undefined ||
+        body.customerIdPrefix !== undefined ||
+        body.customerIdFormat !== undefined ||
+        body.customerIdSeparator !== undefined ||
+        body.customerIdSequenceDigits !== undefined;
+      if (touchesProtectedIdFormat && !callerHasRole(req, 'system_admin')) {
+        reply
+          .status(403)
+          .send(
+            errorEnvelope(
+              'FORBIDDEN',
+              'Only SuperAdmin can configure Application or Customer ID format',
+              req.id,
+            ),
+          );
+        return;
+      }
       const data = await this.adminPlatformSettingsService.updateOnboardingSettings(
         body,
-        req.auth?.userId,
+        auditActor(req),
       );
       reply.send({ data });
     } catch (error) {

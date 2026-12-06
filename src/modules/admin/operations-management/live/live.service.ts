@@ -1,7 +1,16 @@
 import { DatabaseService } from '@core/database';
 import { Prisma } from '../../../../generated/prisma/index.js';
 import type { MapProviderService } from '@modules/location/business-services/map-provider.service.js';
-import { coordinatesToLatLngPath, decodeEncodedPolyline } from '@shared/geo/polyline.util.js';
+import { resolveVehicleTypeMapIconUrl } from '@modules/vehicles';
+import {
+  coordinatesToLatLngPath,
+  decodeEncodedPolyline,
+  isCollinearStraightLinePath,
+} from '@shared/geo/polyline.util.js';
+import {
+  resolveFallbackRoadRoute,
+  resolveServerGoogleMapsKey,
+} from '@shared/geo/road-route.util.js';
 import {
   ActiveRidesQuery,
   LiveAlertsQuery,
@@ -91,6 +100,7 @@ export interface AdminLiveMapDto {
     driverLocation: { lat: number; lng: number; heading: number | null } | null;
     encodedPolyline: string | null;
     path: Array<{ lat: number; lng: number }> | null;
+    isStraightLineFallback?: boolean;
   }>;
   drivers: Array<{
     id: string;
@@ -101,6 +111,7 @@ export interface AdminLiveMapDto {
     lng: number;
     heading: number | null;
     vehicleType: string | null;
+    vehicleIconUrl: string | null;
     currentRideId: string | null;
   }>;
 }
@@ -121,6 +132,7 @@ export interface AdminLiveDriverDto {
     licensePlate: string | null;
     model: string | null;
     type: string;
+    iconUrl: string | null;
   } | null;
   location: {
     lat: number;
@@ -435,20 +447,51 @@ export class AdminLiveService {
         const pickupLng = Number(ride.request?.pickupLng ?? 0);
         const dropLat = Number(ride.request?.dropLat ?? 0);
         const dropLng = Number(ride.request?.dropLng ?? 0);
-        const encodedPolyline = ride.routePlan?.encodedPolyline ?? null;
+        let encodedPolyline = ride.routePlan?.encodedPolyline ?? null;
+        let path: Array<{ lat: number; lng: number }> | null = encodedPolyline
+          ? coordinatesToLatLngPath(decodeEncodedPolyline(encodedPolyline))
+          : null;
+        let isStraightLineFallback = !path || isCollinearStraightLinePath(path);
 
-        let path: Array<{ lat: number; lng: number }> | null = null;
-        if (encodedPolyline) {
-          path = coordinatesToLatLngPath(decodeEncodedPolyline(encodedPolyline));
-        } else if (this.mapProviderService && pickupLat && pickupLng && dropLat && dropLng) {
+        if (
+          isStraightLineFallback &&
+          this.mapProviderService &&
+          pickupLat &&
+          pickupLng &&
+          dropLat &&
+          dropLng
+        ) {
           try {
             const routing = await this.mapProviderService.getDirections(
               { latitude: pickupLat, longitude: pickupLng },
               { latitude: dropLat, longitude: dropLng },
             );
-            path = routing.path ? coordinatesToLatLngPath(routing.path) : null;
+            const roadPath = routing.path ? coordinatesToLatLngPath(routing.path) : null;
+            if (roadPath && roadPath.length >= 2 && !isCollinearStraightLinePath(roadPath)) {
+              path = roadPath;
+              encodedPolyline = routing.encodedPolyline ?? encodedPolyline;
+              isStraightLineFallback = false;
+            } else if (!path && roadPath) {
+              path = roadPath;
+              encodedPolyline = routing.encodedPolyline ?? encodedPolyline;
+              isStraightLineFallback = true;
+            }
           } catch {
-            path = null;
+            // Retain decoded path if any; secondary road resolver runs below
+          }
+        }
+
+        if (isStraightLineFallback && pickupLat && pickupLng && dropLat && dropLng) {
+          const serverApiKey = await resolveServerGoogleMapsKey(this.mapProviderService);
+          const recovered = await resolveFallbackRoadRoute({
+            origin: { latitude: pickupLat, longitude: pickupLng },
+            destination: { latitude: dropLat, longitude: dropLng },
+            ...(serverApiKey ? { serverApiKey } : {}),
+          });
+          if (recovered) {
+            path = recovered.path;
+            encodedPolyline = recovered.encodedPolyline;
+            isStraightLineFallback = false;
           }
         }
 
@@ -469,6 +512,7 @@ export class AdminLiveService {
           driverLocation: driverLoc,
           encodedPolyline,
           path,
+          isStraightLineFallback,
         };
       }),
     );
@@ -494,7 +538,8 @@ export class AdminLiveService {
     const drivers = driversWithLocation
       .filter((d) => d.onlineStatus && d.onlineStatus.status !== 'OFFLINE')
       .map((d) => {
-        const vehicleType = d.assignments?.[0]?.vehicle?.vehicleType?.name ?? null;
+        const vt = d.assignments?.[0]?.vehicle?.vehicleType ?? null;
+        const vehicleType = vt?.name ?? null;
         const driverName =
           [d.user?.profile?.firstName, d.user?.profile?.lastName].filter(Boolean).join(' ') ||
           d.profile?.fullLegalName ||
@@ -508,6 +553,7 @@ export class AdminLiveService {
           lng: Number(d.location?.longitude ?? 0),
           heading: d.location?.heading ? Number(d.location.heading) : null,
           vehicleType,
+          vehicleIconUrl: resolveVehicleTypeMapIconUrl(vt),
           currentRideId: d.location?.rideId ?? null,
         };
       });
@@ -586,7 +632,7 @@ export class AdminLiveService {
         driverNumber: d.driverCode,
         fullName: driverName,
         phoneNumber: d.user?.phoneNumber ?? '',
-        avatarUrl: d.profile?.profilePhoto ?? null,
+        avatarUrl: d.profile?.profilePhoto || d.user?.profile?.profileImageFileId || null,
         status: d.onlineStatus?.status ?? 'OFFLINE',
         lastOnlineAt: d.onlineStatus?.lastOnlineAt
           ? d.onlineStatus.lastOnlineAt.toISOString()
@@ -602,6 +648,7 @@ export class AdminLiveService {
               licensePlate: activeVehicle.registrationNumber,
               model: activeVehicle.model,
               type: activeVehicle.vehicleType.name,
+              iconUrl: resolveVehicleTypeMapIconUrl(activeVehicle.vehicleType),
             }
           : null,
         location: d.location

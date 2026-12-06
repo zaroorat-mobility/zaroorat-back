@@ -119,4 +119,37 @@ export class AdminFiscalDocumentController {
     );
     reply.send({ data });
   }
+
+  async deactivateComplianceTemplate(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = fiscalDocIdParamSchema.parse(req.params);
+    const data = await this.adminFiscalDocumentService.deactivateComplianceTemplate(
+      id,
+      auditActor(req),
+    );
+    reply.send({ data });
+  }
+
+  async deleteComplianceTemplate(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = fiscalDocIdParamSchema.parse(req.params);
+    const data = await this.adminFiscalDocumentService.deleteComplianceTemplate(
+      id,
+      auditActor(req),
+    );
+    reply.send({ data });
+  }
+
+  async deactivateDocumentSeries(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = fiscalDocIdParamSchema.parse(req.params);
+    const data = await this.adminFiscalDocumentService.deactivateDocumentSeries(
+      id,
+      auditActor(req),
+    );
+    reply.send({ data });
+  }
+
+  async deleteDocumentSeries(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = fiscalDocIdParamSchema.parse(req.params);
+    const data = await this.adminFiscalDocumentService.deleteDocumentSeries(id, auditActor(req));
+    reply.send({ data });
+  }
 }

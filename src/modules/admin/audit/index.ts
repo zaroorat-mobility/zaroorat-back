@@ -57,6 +57,7 @@ type AuditedTable =
   | 'promotions'
   | 'promo_campaigns'
   | 'coupon_batches'
+  | 'coupons'
   | 'promo_banners'
   | 'audience_segments'
   | 'referral_programs'

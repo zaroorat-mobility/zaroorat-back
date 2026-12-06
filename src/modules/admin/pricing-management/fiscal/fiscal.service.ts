@@ -205,10 +205,10 @@ export class AdminFiscalDocumentService {
 
     let recipientType: 'RIDER' | 'DRIVER' = 'RIDER';
     let recipientName = 'Sample Rider';
-    let sacCode: string | null = activePassengerGst?.sacCode ?? '996411';
-    let taxRatePct = passengerGstPct;
-    let lineItems: FiscalPdfLineItem[] = [];
-    let taxableValue = 0;
+    let sacCode: string | null;
+    let taxRatePct: number;
+    let lineItems: FiscalPdfLineItem[];
+    let taxableValue: number;
     let nonTaxableValue = 0;
     let rideOrPaymentRef = 'RIDE-SAMPLE-001';
 
@@ -286,7 +286,9 @@ export class AdminFiscalDocumentService {
     const igstAmount = isInterState ? totalTaxAmount : 0;
     const totalAmount = Math.round((taxableValue + nonTaxableValue + totalTaxAmount) * 100) / 100;
 
-    const documentNumber = activeSeries ? `${activeSeries.prefix}SAMPLE` : `PREVIEW-${docType.slice(0, 3)}-000001`;
+    const documentNumber = activeSeries
+      ? `${activeSeries.prefix}SAMPLE`
+      : `PREVIEW-${docType.slice(0, 3)}-000001`;
     const issuedAtIso = new Date().toISOString();
     const contentSha256 = computeDocumentSha256({
       preview: true,
@@ -343,6 +345,7 @@ export class AdminFiscalDocumentService {
     actor: AuditActor,
   ): Promise<FiscalDocumentDto> {
     return this.databaseService.transactionManager.execute(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`fiscal_document:${id}`}))`;
       const existing = await tx.fiscalDocument.findUnique({ where: { id } });
       if (!existing) throw new FiscalDocumentNotFoundError(id);
       if (existing.status === 'VOIDED') {
@@ -586,9 +589,125 @@ export class AdminFiscalDocumentService {
     });
   }
 
+  async deactivateDocumentSeries(id: string, actor: AuditActor): Promise<DocumentSeriesDto> {
+    return this.databaseService.transactionManager.execute(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('document_series'))`;
+      const existing = await tx.documentSeries.findUnique({
+        where: { id },
+        include: {
+          gstRegistration: {
+            include: { legalEntity: true },
+          },
+        },
+      });
+      if (!existing) {
+        throw new PricingGovernanceError(
+          `Document series ${id} not found`,
+          'DOCUMENT_SERIES_NOT_FOUND',
+          404,
+        );
+      }
+
+      const updated = existing.isActive
+        ? await tx.documentSeries.update({
+            where: { id },
+            data: { isActive: false },
+            include: {
+              gstRegistration: {
+                include: { legalEntity: true },
+              },
+            },
+          })
+        : existing;
+
+      if (existing.isActive) {
+        await recordAdminAction(tx, {
+          ...actor,
+          action: 'UPDATE',
+          entityType: 'document_series',
+          entityId: updated.id,
+          summary: `Retired/deactivated document series ${updated.prefix} (${updated.documentType}, FY ${updated.financialYear})`,
+          before: { isActive: existing.isActive, lastSequence: Number(existing.lastSequence) },
+          after: { isActive: false, lastSequence: Number(updated.lastSequence) },
+          result: 'SUCCESS',
+        });
+      }
+
+      return {
+        id: updated.id,
+        gstRegistrationId: updated.gstRegistrationId,
+        gstin: updated.gstRegistration.gstin,
+        stateCode: updated.gstRegistration.stateCode,
+        stateName: updated.gstRegistration.stateName,
+        legalEntityName: updated.gstRegistration.legalEntity.legalEntityName,
+        documentType: updated.documentType as FiscalDocumentType,
+        financialYear: updated.financialYear,
+        prefix: updated.prefix,
+        lastSequence: Number(updated.lastSequence),
+        isActive: updated.isActive,
+        createdAt: updated.createdAt.toISOString(),
+      };
+    });
+  }
+
+  async deleteDocumentSeries(
+    id: string,
+    actor: AuditActor,
+  ): Promise<{ id: string; deleted: true }> {
+    return this.databaseService.transactionManager.execute(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('document_series'))`;
+      const existing = await tx.documentSeries.findUnique({
+        where: { id },
+      });
+      if (!existing) {
+        throw new PricingGovernanceError(
+          `Document series ${id} not found`,
+          'DOCUMENT_SERIES_NOT_FOUND',
+          404,
+        );
+      }
+
+      const linkedDocsCount = await tx.fiscalDocument.count({
+        where: { seriesId: id },
+      });
+      const lastSeq = Number(existing.lastSequence);
+      if (linkedDocsCount > 0 || lastSeq > 0) {
+        const countLabel = Math.max(linkedDocsCount, lastSeq);
+        throw new PricingGovernanceError(
+          `Cannot delete document series '${existing.prefix}' because ${countLabel} fiscal document(s) have already been issued against it. Retire/deactivate the series instead to preserve historical GST sequence records.`,
+          'DOCUMENT_SERIES_IN_USE',
+          409,
+        );
+      }
+
+      await tx.documentSeries.delete({ where: { id } });
+
+      await recordAdminAction(tx, {
+        ...actor,
+        action: 'DELETE',
+        entityType: 'document_series',
+        entityId: id,
+        summary: `Deleted unused document series ${existing.prefix} (${existing.documentType}, FY ${existing.financialYear})`,
+        before: {
+          id: existing.id,
+          prefix: existing.prefix,
+          documentType: existing.documentType,
+          financialYear: existing.financialYear,
+          lastSequence: lastSeq,
+          isActive: existing.isActive,
+        },
+        result: 'SUCCESS',
+      });
+
+      return { id, deleted: true };
+    });
+  }
+
   // ─── Persisted CR-03 Compliance Templates ──────────────────────────────────
 
-  async listComplianceTemplates(documentType?: FiscalDocumentType): Promise<ComplianceTemplateDto[]> {
+  async listComplianceTemplates(
+    documentType?: FiscalDocumentType,
+  ): Promise<ComplianceTemplateDto[]> {
     const rows = await this.databaseService.client.complianceTemplate.findMany({
       ...(documentType ? { where: { documentType } } : {}),
       orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }],
@@ -659,6 +778,7 @@ export class AdminFiscalDocumentService {
     actor: AuditActor,
   ): Promise<ComplianceTemplateDto> {
     return this.databaseService.transactionManager.execute(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('compliance_templates'))`;
       const existing = await tx.complianceTemplate.findUnique({ where: { id } });
       if (!existing) {
         throw new PricingGovernanceError(
@@ -666,6 +786,10 @@ export class AdminFiscalDocumentService {
           'COMPLIANCE_TEMPLATE_NOT_FOUND',
           404,
         );
+      }
+
+      if (existing.previewApproved) {
+        return this.mapComplianceTemplate(existing);
       }
 
       const updated = await tx.complianceTemplate.update({
@@ -692,17 +816,22 @@ export class AdminFiscalDocumentService {
     });
   }
 
-  async activateComplianceTemplate(
-    id: string,
-    actor: AuditActor,
-  ): Promise<ComplianceTemplateDto> {
+  async activateComplianceTemplate(id: string, actor: AuditActor): Promise<ComplianceTemplateDto> {
     return this.databaseService.transactionManager.execute(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('compliance_templates'))`;
       const target = await tx.complianceTemplate.findUnique({ where: { id } });
       if (!target) {
         throw new PricingGovernanceError(
           `Compliance template ${id} not found`,
           'COMPLIANCE_TEMPLATE_NOT_FOUND',
           404,
+        );
+      }
+      if (!target.previewApproved) {
+        throw new PricingGovernanceError(
+          `Compliance template ${id} cannot be activated before preview approval`,
+          'TEMPLATE_PREVIEW_NOT_APPROVED',
+          409,
         );
       }
       await tx.complianceTemplate.updateMany({
@@ -714,13 +843,6 @@ export class AdminFiscalDocumentService {
         where: { id: target.id },
         data: {
           isActive: true,
-          ...(!target.previewApproved
-            ? {
-                previewApproved: true,
-                previewApprovedBy: actor.actorId,
-                previewApprovedAt: new Date(),
-              }
-            : {}),
         },
       });
 
@@ -736,6 +858,99 @@ export class AdminFiscalDocumentService {
       });
 
       return this.mapComplianceTemplate(activated);
+    });
+  }
+
+  async deactivateComplianceTemplate(
+    id: string,
+    actor: AuditActor,
+  ): Promise<ComplianceTemplateDto> {
+    return this.databaseService.transactionManager.execute(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('compliance_templates'))`;
+      const existing = await tx.complianceTemplate.findUnique({ where: { id } });
+      if (!existing) {
+        throw new PricingGovernanceError(
+          `Compliance template ${id} not found`,
+          'COMPLIANCE_TEMPLATE_NOT_FOUND',
+          404,
+        );
+      }
+      if (!existing.isActive) {
+        return this.mapComplianceTemplate(existing);
+      }
+
+      const updated = await tx.complianceTemplate.update({
+        where: { id },
+        data: { isActive: false },
+      });
+
+      await recordAdminAction(tx, {
+        ...actor,
+        action: 'UPDATE',
+        entityType: 'compliance_template',
+        entityId: updated.id,
+        summary: `Deactivated compliance template '${updated.name}' v${updated.version} (${updated.documentType})`,
+        before: { isActive: existing.isActive },
+        after: { isActive: false },
+        result: 'SUCCESS',
+      });
+
+      return this.mapComplianceTemplate(updated);
+    });
+  }
+
+  async deleteComplianceTemplate(
+    id: string,
+    actor: AuditActor,
+  ): Promise<{ id: string; deleted: true }> {
+    return this.databaseService.transactionManager.execute(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('compliance_templates'))`;
+      const existing = await tx.complianceTemplate.findUnique({ where: { id } });
+      if (!existing) {
+        throw new PricingGovernanceError(
+          `Compliance template ${id} not found`,
+          'COMPLIANCE_TEMPLATE_NOT_FOUND',
+          404,
+        );
+      }
+      if (existing.isActive) {
+        throw new PricingGovernanceError(
+          `Active compliance template '${existing.name}' cannot be deleted while live. Deactivate it or activate another version first.`,
+          'COMPLIANCE_TEMPLATE_ACTIVE',
+          409,
+        );
+      }
+
+      const linkedDocsCount = await tx.fiscalDocument.count({
+        where: { templateId: id },
+      });
+      if (linkedDocsCount > 0) {
+        throw new PricingGovernanceError(
+          `Cannot delete compliance template '${existing.name}' because ${linkedDocsCount} issued fiscal document(s) reference it. It must be retained for compliance audit history.`,
+          'COMPLIANCE_TEMPLATE_IN_USE',
+          409,
+        );
+      }
+
+      await tx.complianceTemplate.delete({ where: { id } });
+
+      await recordAdminAction(tx, {
+        ...actor,
+        action: 'DELETE',
+        entityType: 'compliance_template',
+        entityId: id,
+        summary: `Deleted unused compliance template '${existing.name}' v${existing.version} (${existing.documentType})`,
+        before: {
+          id: existing.id,
+          name: existing.name,
+          documentType: existing.documentType,
+          version: existing.version,
+          isActive: existing.isActive,
+        },
+        result: 'SUCCESS',
+      });
+
+      return { id, deleted: true };
     });
   }
 

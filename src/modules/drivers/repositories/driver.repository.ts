@@ -1,6 +1,6 @@
 import { DatabaseService } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
-import { generateDriverCode } from '../utils/driver-code.util.js';
+import { allocateUniqueDriverCode } from '../utils/driver-code.util.js';
 import type { Driver, DriverProfile, DriverVerificationStatus } from '../types';
 export class DriverRepository {
   constructor(private readonly db: DatabaseService) {}
@@ -16,16 +16,29 @@ export class DriverRepository {
     return tx.driver.findUnique({ where: { id } });
   }
   async createDriver(userId: string, tx?: TransactionClient): Promise<Driver> {
-    const client = tx ?? this.db.client;
-    const driverCode = generateDriverCode();
-    return client.driver.create({
-      data: {
-        userId,
-        driverCode,
-        verificationStatus: 'PENDING',
-        isAvailable: false,
-        isSuspended: false,
-      },
+    if (tx) {
+      const driverCode = await allocateUniqueDriverCode(tx);
+      return tx.driver.create({
+        data: {
+          userId,
+          driverCode,
+          verificationStatus: 'PENDING',
+          isAvailable: false,
+          isSuspended: false,
+        },
+      });
+    }
+    return this.db.client.$transaction(async (innerTx) => {
+      const driverCode = await allocateUniqueDriverCode(innerTx);
+      return innerTx.driver.create({
+        data: {
+          userId,
+          driverCode,
+          verificationStatus: 'PENDING',
+          isAvailable: false,
+          isSuspended: false,
+        },
+      });
     });
   }
   async findById(id: string, tx?: TransactionClient): Promise<Driver | null> {

@@ -42,6 +42,11 @@ export class OtpInvalidError extends AuthError {
     super('OTP_INVALID', message);
   }
 }
+export class OtpDisabledError extends AuthError {
+  constructor(message = 'OTP verification is disabled by platform settings') {
+    super('OTP_DISABLED', message);
+  }
+}
 export class OtpExpiredError extends AuthError {
   constructor(message = 'The verification code has expired') {
     super('OTP_EXPIRED', message);

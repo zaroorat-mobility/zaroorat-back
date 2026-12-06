@@ -31,6 +31,29 @@ export class ReferralCodeNotFoundError extends ReferralAdminError {
   }
 }
 
+export class ReferralCodeConflictError extends ReferralAdminError {
+  constructor(message: string) {
+    super(message, 'REFERRAL_CODE_CONFLICT', 409);
+    this.name = 'ReferralCodeConflictError';
+  }
+}
+
+export class ReferralCodeForbiddenError extends ReferralAdminError {
+  constructor(
+    message = 'SuperAdmin (system_admin) permissions are required to edit existing codes',
+  ) {
+    super(message, 'FORBIDDEN', 403);
+    this.name = 'ReferralCodeForbiddenError';
+  }
+}
+
+export class ReferralUserNotFoundError extends ReferralAdminError {
+  constructor(message = 'Target user was not found') {
+    super(message, 'REFERRAL_USER_NOT_FOUND', 404);
+    this.name = 'ReferralUserNotFoundError';
+  }
+}
+
 export class ReferralNotFoundError extends ReferralAdminError {
   constructor(message = 'Referral was not found') {
     super(message, 'REFERRAL_NOT_FOUND', 404);

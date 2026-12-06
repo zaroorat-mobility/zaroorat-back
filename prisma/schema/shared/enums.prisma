@@ -464,6 +464,11 @@ enum RideServiceType {
   OUTSTATION
 }
 
+enum OutstationTripMode {
+  ONE_WAY
+  ROUND_TRIP
+}
+
 enum DeviceTrustState {
   REGISTERED
   TRUSTED

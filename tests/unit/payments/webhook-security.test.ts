@@ -9,7 +9,7 @@ import {
 } from '../../../src/modules/payments/errors/payment.errors.js';
 import { paymentConfig } from '../../../src/config/payment/payment.config.js';
 
-const SECRET = paymentConfig.stripeWebhookSecret ?? paymentConfig.webhookSecret;
+const SECRET = paymentConfig.stripeWebhookSecret ?? 'whsec_unit_test_stripe_secret';
 
 /// Real Stripe signature construction — t=<seconds>,v1=<hmac of "t.body">
 /// — never the bare hex-over-raw-body scheme this suite used before

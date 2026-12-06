@@ -2,9 +2,35 @@ import { z } from 'zod';
 
 /** Query validation for the dashboard routes. A ZodError is answered with 400 (dashboard.routes.ts). */
 
-export const financialAnalyticsQuerySchema = z.object({
-  range: z.enum(['7d', '30d', '90d']).default('7d'),
-});
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const dateFieldSchema = z
+  .string()
+  .regex(ISO_DATE_RE, 'Date must be YYYY-MM-DD')
+  .refine((v) => !Number.isNaN(Date.parse(`${v}T00:00:00+05:30`)), 'Invalid calendar date');
+
+export const dateRangeQuerySchema = z
+  .object({
+    startDate: dateFieldSchema.optional(),
+    endDate: dateFieldSchema.optional(),
+  })
+  .refine(
+    (q) => !q.startDate || !q.endDate || q.startDate <= q.endDate,
+    'startDate must not be after endDate',
+  );
+
+export type DateRangeQuery = z.infer<typeof dateRangeQuerySchema>;
+
+export const financialAnalyticsQuerySchema = z
+  .object({
+    range: z.enum(['7d', '30d', '90d']).default('7d'),
+    startDate: dateFieldSchema.optional(),
+    endDate: dateFieldSchema.optional(),
+  })
+  .refine(
+    (q) => !q.startDate || !q.endDate || q.startDate <= q.endDate,
+    'startDate must not be after endDate',
+  );
 
 export type FinancialAnalyticsQuery = z.infer<typeof financialAnalyticsQuerySchema>;
 
@@ -46,22 +72,40 @@ export const liveDriversQuerySchema = z.object({
 
 export type LiveDriversQuery = z.infer<typeof liveDriversQuerySchema>;
 
+export const mapOverlaysQuerySchema = z
+  .object({
+    layer: z.enum(['all', 'heatmap', 'zones']).default('all'),
+    startDate: dateFieldSchema.optional(),
+    endDate: dateFieldSchema.optional(),
+  })
+  .refine(
+    (q) => !q.startDate || !q.endDate || q.startDate <= q.endDate,
+    'startDate must not be after endDate',
+  );
+
+export type MapOverlaysQuery = z.infer<typeof mapOverlaysQuerySchema>;
+
 export const ACTIVITY_TYPES = [
   'DRIVER_REGISTERED',
   'KYC_APPROVED',
-  'DRIVER_VERIFIED',
   'DRIVER_REJECTED',
   'RIDE_COMPLETED',
   'RIDE_CANCELLED',
   'PAYMENT_SETTLED',
   'VEHICLE_ADDED',
-  'HIGH_CANCELLATION_RATE',
-  'SYSTEM_ALERT',
   'ADMIN_ACTION',
 ] as const;
 
-/** Activity item ids are "<source>:<uuid>"; sources sort as admin < kyc < reg < ride. */
-export const ACTIVITY_SOURCES = ['admin', 'kyc', 'reg', 'ride'] as const;
+/** Activity item ids are "<source>:<uuid>". */
+export const ACTIVITY_SOURCES = [
+  'admin',
+  'driver_reject',
+  'kyc',
+  'payment',
+  'reg',
+  'ride',
+  'vehicle',
+] as const;
 export type ActivitySource = (typeof ACTIVITY_SOURCES)[number];
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -81,14 +125,21 @@ export function parseActivityCursor(cursor: string): ActivityCursor {
   return { at: new Date(m[1]!), source: m[2] as ActivitySource, rawId: m[3]! };
 }
 
-export const activityQuerySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(100).default(20),
-  cursor: z
-    .string()
-    .regex(CURSOR_RE, 'cursor must be a value returned as nextCursor')
-    .refine((c) => !Number.isNaN(Date.parse(c.split('|')[0]!)), 'cursor timestamp is invalid')
-    .optional(),
-  type: z.enum(ACTIVITY_TYPES).optional(),
-});
+export const activityQuerySchema = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    cursor: z
+      .string()
+      .regex(CURSOR_RE, 'cursor must be a value returned as nextCursor')
+      .refine((c) => !Number.isNaN(Date.parse(c.split('|')[0]!)), 'cursor timestamp is invalid')
+      .optional(),
+    type: z.enum(ACTIVITY_TYPES).optional(),
+    startDate: dateFieldSchema.optional(),
+    endDate: dateFieldSchema.optional(),
+  })
+  .refine(
+    (q) => !q.startDate || !q.endDate || q.startDate <= q.endDate,
+    'startDate must not be after endDate',
+  );
 
 export type ActivityQuery = z.infer<typeof activityQuerySchema>;

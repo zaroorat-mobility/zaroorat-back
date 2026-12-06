@@ -446,7 +446,7 @@ describe('a quote estimates the journey once (L-4)', () => {
   it('prices the trip it was handed rather than re-deriving one', async () => {
     // Coordinates a kilometre apart, but the caller says fifty. If the supplied
     // trip were ignored the fare would come out at the short one.
-    const supplied = await quote({ distanceKm: 50, durationMin: 100, source: 'ola' });
+    const supplied = await quote({ distanceKm: 50, durationMin: 100, source: 'google' });
     const derived = await quote();
 
     assert.ok(

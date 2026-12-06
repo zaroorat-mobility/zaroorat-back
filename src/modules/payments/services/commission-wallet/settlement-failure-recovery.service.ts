@@ -60,25 +60,134 @@ export class SettlementFailureRecoveryService {
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
         take: limit,
+        include: {
+          driver: {
+            select: {
+              id: true,
+              driverCode: true,
+              verificationStatus: true,
+              isSuspended: true,
+              paymentModel: true,
+              profile: { select: { fullLegalName: true } },
+              user: {
+                select: {
+                  phoneNumber: true,
+                  profile: { select: { firstName: true, lastName: true } },
+                },
+              },
+              commissionWallet: { select: { balance: true } },
+            },
+          },
+          ride: {
+            select: {
+              id: true,
+              rideCode: true,
+              completedAt: true,
+              fare: { select: { totalFare: true } },
+            },
+          },
+        },
       }),
     ]);
 
+    const driverIds = Array.from(new Set(rows.map((r) => r.driverId)));
+    const activeReservations =
+      driverIds.length > 0 &&
+      typeof this.databaseService.client.driverWalletReservation?.groupBy === 'function'
+        ? await this.databaseService.client.driverWalletReservation.groupBy({
+            by: ['driverId'],
+            where: { driverId: { in: driverIds }, status: 'ACTIVE' },
+            _sum: { totalReservedAmount: true },
+          })
+        : [];
+    const reservedMap = new Map(
+      activeReservations.map((res) => [
+        res.driverId,
+        Number((res._sum.totalReservedAmount ?? 0).toString()),
+      ]),
+    );
+
     return {
-      data: rows.map((r) => ({
-        id: r.id,
-        rideId: r.rideId,
-        driverId: r.driverId,
-        kind: r.kind,
-        amount: Number(r.amount.toString()),
-        balanceAtAttempt: Number(r.balanceAtAttempt.toString()),
-        status: r.status,
-        recoveryWalletTxnId: r.recoveryWalletTxnId,
-        recoveryLedgerGroupId: r.recoveryLedgerGroupId,
-        waiverReason: r.waiverReason,
-        resolvedBy: r.resolvedBy,
-        resolvedAt: r.resolvedAt ? r.resolvedAt.toISOString() : null,
-        createdAt: r.createdAt.toISOString(),
-      })),
+      data: rows.map((r) => {
+        const driver = (
+          r as typeof r & {
+            driver?: {
+              driverCode: string;
+              verificationStatus: string;
+              isSuspended: boolean;
+              paymentModel: string | null;
+              profile?: { fullLegalName: string | null } | null;
+              user?: {
+                phoneNumber: string;
+                profile?: { firstName: string | null; lastName: string | null } | null;
+              } | null;
+              commissionWallet?: { balance: { toString(): string } } | null;
+            } | null;
+            ride?: {
+              rideCode: string;
+              completedAt: Date | null;
+              fare?: { totalFare: { toString(): string } } | null;
+            } | null;
+          }
+        ).driver;
+        const ride = (
+          r as typeof r & {
+            ride?: {
+              rideCode: string;
+              completedAt: Date | null;
+              fare?: { totalFare: { toString(): string } } | null;
+            } | null;
+          }
+        ).ride;
+        const fullName = [driver?.user?.profile?.firstName, driver?.user?.profile?.lastName]
+          .filter(Boolean)
+          .join(' ');
+        const driverName =
+          driver?.profile?.fullLegalName?.trim() ||
+          fullName ||
+          driver?.user?.phoneNumber ||
+          driver?.driverCode ||
+          null;
+        const currentWalletBalance = driver?.commissionWallet
+          ? Number(driver.commissionWallet.balance.toString())
+          : 0;
+        const reserved = reservedMap.get(r.driverId) ?? 0;
+        const currentAvailableBalance = Math.max(
+          0,
+          Math.round((currentWalletBalance - reserved) * 100) / 100,
+        );
+        const amountNum = Number(r.amount.toString());
+
+        return {
+          id: r.id,
+          rideId: r.rideId,
+          rideCode: ride?.rideCode ?? null,
+          rideCompletedAt: ride?.completedAt ? ride.completedAt.toISOString() : null,
+          rideTotalFare: ride?.fare?.totalFare ? Number(ride.fare.totalFare.toString()) : null,
+          driverId: r.driverId,
+          driverCode: driver?.driverCode ?? null,
+          driverName,
+          driverPhone: driver?.user?.phoneNumber ?? null,
+          driverStatus: driver
+            ? driver.isSuspended
+              ? 'SUSPENDED'
+              : driver.verificationStatus
+            : null,
+          currentWalletBalance,
+          currentAvailableBalance,
+          canCollectNow: r.status === 'OPEN' && currentAvailableBalance >= amountNum,
+          kind: r.kind,
+          amount: amountNum,
+          balanceAtAttempt: Number(r.balanceAtAttempt.toString()),
+          status: r.status,
+          recoveryWalletTxnId: r.recoveryWalletTxnId,
+          recoveryLedgerGroupId: r.recoveryLedgerGroupId,
+          waiverReason: r.waiverReason,
+          resolvedBy: r.resolvedBy,
+          resolvedAt: r.resolvedAt ? r.resolvedAt.toISOString() : null,
+          createdAt: r.createdAt.toISOString(),
+        };
+      }),
       meta: {
         currentPage: page,
         totalPages: Math.max(1, Math.ceil(totalCount / limit)),
@@ -307,8 +416,7 @@ export class SettlementFailureRecoveryService {
         throw new FailureAlreadyResolvedError(failure.id, failure.status);
       }
 
-      const stepType =
-        failure.kind === 'COMMISSION' ? 'COMMISSION_DEBIT' : 'GST_RECOVERY_DEBIT';
+      const stepType = failure.kind === 'COMMISSION' ? 'COMMISSION_DEBIT' : 'GST_RECOVERY_DEBIT';
       const resolvedAt = new Date();
 
       await tx.commissionCollectionFailure.update({

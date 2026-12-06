@@ -356,7 +356,8 @@ describe('Phase 6 — Fiscal Documents, Gapless Series, Signed PDFs & CR-03 Temp
 
     // 6.4 Immutability trigger blocks direct SQL edit and DELETE
     await assert.rejects(
-      db().client.$executeRaw`UPDATE "fiscal_documents" SET "total_amount" = 1.00 WHERE "id" = ${doc1.id}::uuid`,
+      db().client
+        .$executeRaw`UPDATE "fiscal_documents" SET "total_amount" = 1.00 WHERE "id" = ${doc1.id}::uuid`,
       /immutable/i,
     );
     await assert.rejects(
@@ -548,5 +549,95 @@ describe('Phase 6 — Fiscal Documents, Gapless Series, Signed PDFs & CR-03 Temp
       headers: { authorization: `Bearer ${world.driver.accessToken}` },
     });
     assert.equal(badDriverQuery.statusCode, 400, badDriverQuery.payload);
+  });
+
+  it('6.8 enforces PRC-02/03/04 concurrency locks, series/template delete guards, safe retirement, and RBAC', async () => {
+    const admin = await loginAdmin('+919900060005', 'phase6-admin5@zaroorat.test');
+    const seeded = await seedLegalAndSeries(admin.accessToken, 'SGR');
+    const auth = { authorization: `Bearer ${admin.accessToken}` };
+
+    // Unused series can be created & permanently deleted
+    const unusedSeriesRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/document-series',
+      headers: auth,
+      payload: {
+        gstRegistrationId: seeded.gstRegistrationId,
+        documentType: 'CREDIT_NOTE',
+        financialYear: seeded.fy,
+        prefix: 'ZRT-JK-CN-TMP-',
+      },
+    });
+    assert.equal(unusedSeriesRes.statusCode, 201, unusedSeriesRes.payload);
+    const unusedSeriesId = unusedSeriesRes.json().data.id as string;
+
+    const delUnusedRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/admin/document-series/${unusedSeriesId}`,
+      headers: auth,
+    });
+    assert.equal(delUnusedRes.statusCode, 200, delUnusedRes.payload);
+    assert.equal(delUnusedRes.json().data.deleted, true);
+
+    // Concurrent preview approval -> activation on compliance template
+    const tplRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/compliance-templates',
+      headers: auth,
+      payload: {
+        documentType: 'PASSENGER_TAX_INVOICE',
+        name: 'Concurrent Safety Check Template',
+        fileName: 'concurrent.html',
+        content: '<p>{{invoice_number}} · {{total_amount}}</p>',
+      },
+    });
+    assert.equal(tplRes.statusCode, 201, tplRes.payload);
+    const tplId = tplRes.json().data.id as string;
+
+    const [ap1, ap2] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/admin/compliance-templates/${tplId}/approve-preview`,
+        headers: auth,
+      }),
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/admin/compliance-templates/${tplId}/approve-preview`,
+        headers: auth,
+      }),
+    ]);
+    assert.equal(ap1.statusCode, 200);
+    assert.equal(ap2.statusCode, 200);
+
+    const actRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/compliance-templates/${tplId}/activate`,
+      headers: auth,
+    });
+    assert.equal(actRes.statusCode, 200);
+
+    // Cannot delete active template
+    const delActiveTpl = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/admin/compliance-templates/${tplId}`,
+      headers: auth,
+    });
+    assert.equal(delActiveTpl.statusCode, 409, delActiveTpl.payload);
+
+    // Deactivate then delete unused template cleanly
+    const deactRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/compliance-templates/${tplId}/deactivate`,
+      headers: auth,
+    });
+    assert.equal(deactRes.statusCode, 200);
+    assert.equal(deactRes.json().data.isActive, false);
+
+    const delTplOk = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/admin/compliance-templates/${tplId}`,
+      headers: auth,
+    });
+    assert.equal(delTplOk.statusCode, 200);
   });
 });

@@ -87,10 +87,55 @@ export class RoleRepository extends BaseRepository {
     revokedAt: Date = new Date(),
     tx?: TransactionClient,
   ): Promise<number> {
-    const { count } = await (tx ?? this.client).userRoleAssignment.updateMany({
-      where: { userId, roleId, revokedAt: null },
-      data: { revokedAt },
+    return (tx ?? this.client).userRoleAssignment
+      .updateMany({
+        where: { userId, roleId, revokedAt: null },
+        data: { revokedAt },
+      })
+      .then((res) => res.count);
+  }
+  async countActiveAssignmentsByRoleIds(
+    roleIds: string[],
+    now: Date = new Date(),
+    tx?: TransactionClient,
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (roleIds.length === 0) return counts;
+    const rows = await (tx ?? this.client).userRoleAssignment.groupBy({
+      by: ['roleId'],
+      where: {
+        roleId: { in: roleIds },
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        user: { deletedAt: null, status: 'ACTIVE' },
+      },
+      _count: { _all: true },
     });
-    return count;
+    for (const row of rows) {
+      counts.set(row.roleId, row._count._all);
+    }
+    return counts;
+  }
+  async listActiveAssignedUserIds(
+    roleId: string,
+    now: Date = new Date(),
+    tx?: TransactionClient,
+  ): Promise<string[]> {
+    const rows = await (tx ?? this.client).userRoleAssignment.findMany({
+      where: {
+        roleId,
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        user: { deletedAt: null },
+      },
+      select: { userId: true },
+    });
+    return [...new Set(rows.map((r) => r.userId))];
+  }
+  async deleteRoleWithRelations(roleId: string, tx?: TransactionClient): Promise<void> {
+    const db = tx ?? this.client;
+    await db.rolePermission.deleteMany({ where: { roleId } });
+    await db.userRoleAssignment.deleteMany({ where: { roleId } });
+    await db.role.delete({ where: { id: roleId } });
   }
 }

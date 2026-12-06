@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
-import { container } from '@core/di';
 import { callerId } from '@core/auth';
 import { errorEnvelope, isCodedError } from '@core/errors/envelope.js';
 import {
@@ -20,7 +19,9 @@ function handleFiscalError(err: unknown, req: FastifyRequest, reply: FastifyRepl
   if (err instanceof ZodError) {
     reply
       .status(400)
-      .send(errorEnvelope('VALIDATION', 'Request validation failed', req.id, { details: err.issues }));
+      .send(
+        errorEnvelope('VALIDATION', 'Request validation failed', req.id, { details: err.issues }),
+      );
     return;
   }
   if (isCodedError(err) && (err.statusCode < 500 || err.statusCode === 503)) {
@@ -28,13 +29,16 @@ function handleFiscalError(err: unknown, req: FastifyRequest, reply: FastifyRepl
     return;
   }
   req.log.error({ err }, '[fiscal-documents] unhandled error');
-  reply.status(500).send(errorEnvelope('INTERNAL', 'Failed to process fiscal document request', req.id));
+  reply
+    .status(500)
+    .send(errorEnvelope('INTERNAL', 'Failed to process fiscal document request', req.id));
 }
 
 /// Public signed PDF download route (`/api/v1/fiscal-documents/:id/download?token=...`).
 /// Authenticated cryptographically via short-lived HMAC-SHA256 download token bound to documentId.
 export async function fiscalDocumentDownloadRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.setErrorHandler(handleFiscalError);
+  const { container } = await import('@core/di.js');
   const service = container.resolve<FiscalDocumentService>('fiscalDocumentService');
 
   /// Authenticated list of the caller's own issued fiscal documents & wallet recharge receipts.
@@ -66,6 +70,7 @@ export async function fiscalDocumentDownloadRoutes(fastify: FastifyInstance): Pr
 /// Returns only the requesting rider's or driver's issued fiscal documents with short-lived signed download paths.
 export async function rideFiscalDocumentRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.setErrorHandler(handleFiscalError);
+  const { container } = await import('@core/di.js');
   const service = container.resolve<FiscalDocumentService>('fiscalDocumentService');
 
   fastify.get('/:id/fiscal-documents', async (req, reply) => {

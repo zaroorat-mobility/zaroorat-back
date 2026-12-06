@@ -233,20 +233,16 @@ describe('Admin Dashboard Phase 2 — backend correctness (Integration)', () => 
     assert.equal(res.statusCode, 200, res.payload);
     const body = res.json();
 
-    // Revenue: recognised on its posting date
+    // Revenue: Commission + GST (platform fee excluded)
     assert.equal(body.platformRevenueYesterday, 100, "ride A's commission, posted yesterday");
     assert.equal(
       body.platformRevenueToday,
-      120,
-      "ride A's fee + ride B's commission, both posted today",
+      100,
+      "ride B's commission posted today (ride A's platform fee excluded)",
     );
-    // Ride value and collections: the ride's completion date, with all of its legs
+    // Ride value and collections: the ride's completion date, with ride commission legs
     assert.equal(body.grossRideValueYesterday, 1000);
-    assert.equal(
-      body.driverRideCollectionsYesterday,
-      880,
-      'ride A: 1000 − 100 − 20, fee attributed to its ride',
-    );
+    assert.equal(body.driverRideCollectionsYesterday, 900, 'ride A: 1000 − 100 commission');
     assert.equal(body.grossRideValueToday, 80);
     assert.equal(
       body.driverRideCollectionsToday,

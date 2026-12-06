@@ -4,6 +4,7 @@ import { container } from '@core/di';
 import { rateLimits } from '@config';
 import { AdminPaymentManagementController } from './payment-management.controller.js';
 import { AdminFinanceController } from './finance.controller.js';
+import { AdminPaymentOpsController } from './payment-ops.controller.js';
 import { AdminDriverMonetizationController } from './driver-monetization.controller.js';
 import { DocumentComplianceController } from './document-compliance.controller.js';
 import { handlePaymentError } from '@modules/payments/schemas/error-response.js';
@@ -56,6 +57,7 @@ export async function adminPaymentRoutes(fastify: FastifyInstance): Promise<void
     'adminPaymentManagementController',
   );
   const finance = container.resolve<AdminFinanceController>('adminFinanceController');
+  const ops = container.resolve<AdminPaymentOpsController>('adminPaymentOpsController');
   const monetization = container.resolve<AdminDriverMonetizationController>(
     'adminDriverMonetizationController',
   );
@@ -70,6 +72,38 @@ export async function adminPaymentRoutes(fastify: FastifyInstance): Promise<void
       fastify.rateLimit(rateLimits.payment),
     ],
   };
+  const canPayoutExecute = {
+    preHandler: [
+      fastify.authorize({ permissions: ['finance:execute', 'payouts:execute'] }),
+      fastify.rateLimit(rateLimits.payment),
+    ],
+  };
+  const canRefundProcess = {
+    preHandler: [
+      fastify.authorize({ permissions: ['finance:execute', 'refunds:process_any'] }),
+      fastify.rateLimit(rateLimits.payment),
+    ],
+  };
+  const canOpsRead = {
+    preHandler: [fastify.authorize({ permissions: ['operations:read'] })],
+  };
+  const canOpsWrite = {
+    preHandler: [
+      fastify.authorize({ permissions: ['operations:write'] }),
+      fastify.rateLimit(rateLimits.payment),
+    ],
+  };
+  const canDisputeRead = {
+    preHandler: [
+      fastify.authorize({ permissions: ['finance:read', 'operations:read', 'support:read'] }),
+    ],
+  };
+  const canDisputeTriage = {
+    preHandler: [
+      fastify.authorize({ permissions: ['finance:execute', 'operations:write', 'support:write'] }),
+      fastify.rateLimit(rateLimits.payment),
+    ],
+  };
   const canDocsRead = {
     preHandler: [fastify.authorize({ permissions: ['documents:read'] })],
   };
@@ -81,13 +115,22 @@ export async function adminPaymentRoutes(fastify: FastifyInstance): Promise<void
   // Two phases on purpose. Creating a payout records an INTENT and moves no
   // money; confirming it is what recognises an externally executed bank
   // transfer, debits the driver wallet and can mark the settlement PAID.
-  fastify.post('/payments/payouts', canFinanceExecute, (req, reply) =>
+  fastify.get('/payments/payouts', canFinanceRead, (req, reply) =>
+    payoutController.listPayouts(req, reply),
+  );
+  fastify.get('/payments/payouts/:id', canFinanceRead, (req, reply) =>
+    payoutController.getPayout(req, reply),
+  );
+  fastify.post('/payments/payouts', canPayoutExecute, (req, reply) =>
     payoutController.executePayout(req, reply),
   );
-  fastify.post('/payments/payouts/:id/confirm', canFinanceExecute, (req, reply) =>
+  fastify.post('/payments/payouts/batch-confirm', canPayoutExecute, (req, reply) =>
+    payoutController.batchConfirmPayouts(req, reply),
+  );
+  fastify.post('/payments/payouts/:id/confirm', canPayoutExecute, (req, reply) =>
     payoutController.confirmPayout(req, reply),
   );
-  fastify.post('/payments/payouts/:id/fail', canFinanceExecute, (req, reply) =>
+  fastify.post('/payments/payouts/:id/fail', canPayoutExecute, (req, reply) =>
     payoutController.failPayout(req, reply),
   );
 
@@ -108,23 +151,26 @@ export async function adminPaymentRoutes(fastify: FastifyInstance): Promise<void
   fastify.get('/finance/refunds/:id', canFinanceRead, (req, reply) =>
     finance.getRefund(req, reply),
   );
-  fastify.post('/finance/refunds', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/refunds', canRefundProcess, (req, reply) =>
     finance.createRefund(req, reply),
   );
-  fastify.post('/finance/refunds/:id/start-review', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/refunds/:id/start-review', canRefundProcess, (req, reply) =>
     finance.startRefundReview(req, reply),
   );
-  fastify.post('/finance/refunds/:id/approve', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/refunds/:id/approve', canRefundProcess, (req, reply) =>
     finance.approveRefund(req, reply),
   );
-  fastify.post('/finance/refunds/:id/reject', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/refunds/:id/reject', canRefundProcess, (req, reply) =>
     finance.rejectRefund(req, reply),
   );
-  fastify.post('/finance/refunds/:id/mark-processing', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/refunds/:id/mark-processing', canRefundProcess, (req, reply) =>
     finance.markRefundProcessing(req, reply),
   );
-  fastify.post('/finance/refunds/:id/mark-completed', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/refunds/:id/mark-completed', canRefundProcess, (req, reply) =>
     finance.markRefundCompleted(req, reply),
+  );
+  fastify.post('/finance/refunds/:id/retry', canRefundProcess, (req, reply) =>
+    finance.retryRefund(req, reply),
   );
 
   // ─── Settlements ──────────────────────────────────────────────────────────
@@ -144,16 +190,47 @@ export async function adminPaymentRoutes(fastify: FastifyInstance): Promise<void
     finance.updateSettlementStatus(req, reply),
   );
 
-  // ─── Driver ledger / search ───────────────────────────────────────────────
-  // Read-only views of commission wallets and driver subscriptions.
+  // ─── Driver ledger / monetization / recharge packs / plans ────────────────
   fastify.get('/finance/commission-wallets', canFinanceRead, (req, reply) =>
     monetization.listCommissionWallets(req, reply),
   );
   fastify.get('/finance/commission-wallets/:driverId/transactions', canFinanceRead, (req, reply) =>
     monetization.listCommissionWalletTransactions(req, reply),
   );
+  fastify.post('/finance/commission-wallets/:driverId/adjust', canFinanceExecute, (req, reply) =>
+    monetization.adjustCommissionWallet(req, reply),
+  );
+  fastify.get('/finance/commission-wallets/:driverId/reservations', canFinanceRead, (req, reply) =>
+    monetization.listDriverReservations(req, reply),
+  );
+  fastify.post(
+    '/finance/commission-wallets/:driverId/reservations/:rideId/release',
+    canFinanceExecute,
+    (req, reply) => monetization.releaseDriverReservation(req, reply),
+  );
+  fastify.get('/finance/recharge-options', canFinanceRead, (req, reply) =>
+    monetization.listRechargeOptions(req, reply),
+  );
+  fastify.post('/finance/recharge-options', canFinanceExecute, (req, reply) =>
+    monetization.createRechargeOption(req, reply),
+  );
+  fastify.patch('/finance/recharge-options/:id', canFinanceExecute, (req, reply) =>
+    monetization.updateRechargeOption(req, reply),
+  );
+  fastify.patch('/finance/recharge-options/:id/status', canFinanceExecute, (req, reply) =>
+    monetization.setRechargeOptionStatus(req, reply),
+  );
   fastify.get('/finance/subscription-plans', canFinanceRead, (req, reply) =>
     monetization.listSubscriptionPlans(req, reply),
+  );
+  fastify.post('/finance/subscription-plans', canFinanceExecute, (req, reply) =>
+    monetization.createSubscriptionPlan(req, reply),
+  );
+  fastify.patch('/finance/subscription-plans/:id', canFinanceExecute, (req, reply) =>
+    monetization.updateSubscriptionPlan(req, reply),
+  );
+  fastify.patch('/finance/subscription-plans/:id/status', canFinanceExecute, (req, reply) =>
+    monetization.setSubscriptionPlanStatus(req, reply),
   );
   fastify.get('/finance/driver-subscriptions', canFinanceRead, (req, reply) =>
     monetization.listDriverSubscriptions(req, reply),
@@ -161,27 +238,43 @@ export async function adminPaymentRoutes(fastify: FastifyInstance): Promise<void
   fastify.get('/finance/drivers/search', canFinanceRead, (req, reply) =>
     finance.searchDrivers(req, reply),
   );
+  fastify.get('/finance/drivers/:driverId/summary', canFinanceRead, (req, reply) =>
+    finance.getDriverSummary(req, reply),
+  );
   fastify.get('/finance/drivers/:driverId/ledger', canFinanceRead, (req, reply) =>
     finance.getDriverLedger(req, reply),
+  );
+  fastify.get('/finance/chargebacks', canFinanceRead, (req, reply) =>
+    finance.listChargebacks(req, reply),
   );
   fastify.get('/finance/drivers/:driverId/breakdown', canFinanceRead, (req, reply) =>
     finance.getDriverBreakdown(req, reply),
   );
+  fastify.get('/finance/driver-wallets', canFinanceRead, (req, reply) =>
+    finance.listDriverWallets(req, reply),
+  );
+  fastify.get('/finance/commissions', canFinanceRead, (req, reply) =>
+    finance.listCommissions(req, reply),
+  );
+  fastify.get('/finance/gst', canFinanceRead, (req, reply) => finance.listGstRecords(req, reply));
 
-  // ─── Disputes ─────────────────────────────────────────────────────────────
-  fastify.get('/finance/disputes', canFinanceRead, (req, reply) =>
+  // ─── Disputes (shared across Financial Operations and Operations) ──────────
+  fastify.get('/finance/disputes', canDisputeRead, (req, reply) =>
     finance.listDisputes(req, reply),
   );
-  fastify.get('/finance/disputes/:id', canFinanceRead, (req, reply) =>
+  fastify.get('/finance/disputes/:id', canDisputeRead, (req, reply) =>
     finance.getDispute(req, reply),
   );
-  fastify.post('/finance/disputes', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/disputes', canDisputeTriage, (req, reply) =>
     finance.createDispute(req, reply),
   );
-  fastify.post('/finance/disputes/:id/assign', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/disputes/:id/assign', canDisputeTriage, (req, reply) =>
     finance.assignDispute(req, reply),
   );
-  fastify.post('/finance/disputes/:id/status', canFinanceExecute, (req, reply) =>
+  fastify.post('/finance/disputes/:id/department', canDisputeTriage, (req, reply) =>
+    finance.assignDisputeDepartment(req, reply),
+  );
+  fastify.post('/finance/disputes/:id/status', canDisputeTriage, (req, reply) =>
     finance.updateDisputeStatus(req, reply),
   );
   fastify.post('/finance/disputes/:id/resolve', canFinanceExecute, (req, reply) =>
@@ -211,5 +304,30 @@ export async function adminPaymentRoutes(fastify: FastifyInstance): Promise<void
   );
   fastify.post('/documents/:documentId/review', canDocsVerify, (req, reply) =>
     documents.reviewDocument(req, reply),
+  );
+
+  // ─── Payment review cases, lookup & reconciliation runs ───────────────────
+  fastify.get('/finance/payment-review-cases', canFinanceRead, (req, reply) =>
+    ops.listReviewCases(req, reply),
+  );
+  fastify.get('/finance/payment-review-cases/:id', canFinanceRead, (req, reply) =>
+    ops.getReviewCase(req, reply),
+  );
+  fastify.post('/finance/payment-review-cases/:id/resolve', canFinanceExecute, (req, reply) =>
+    ops.resolveReviewCase(req, reply),
+  );
+  fastify.get('/finance/payments/lookup', canFinanceRead, (req, reply) =>
+    ops.lookupPayments(req, reply),
+  );
+  fastify.get('/finance/payments/reconciliation-runs', canFinanceRead, (req, reply) =>
+    ops.listReconciliationRuns(req, reply),
+  );
+
+  // ─── Payment outbox dead-letters ──────────────────────────────────────────
+  fastify.get('/payments/outbox/dead-letters', canOpsRead, (req, reply) =>
+    ops.listDeadLetters(req, reply),
+  );
+  fastify.post('/payments/outbox/:eventId/requeue', canOpsWrite, (req, reply) =>
+    ops.requeueDeadLetter(req, reply),
   );
 }

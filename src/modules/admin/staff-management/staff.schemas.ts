@@ -17,8 +17,17 @@ export const createStaffBodySchema = z.object({
     .max(100)
     .transform((value) => value.trim().toLowerCase()),
   phoneNumber: z.string().regex(E164_PATTERN, 'phoneNumber must be E.164'),
-  password: z.string().min(8).max(128),
+  password: z.string().min(8).max(128).optional(),
   role: staffRoleSchema,
+});
+
+export const passwordSetupVerifyQuerySchema = z.object({
+  token: z.string().trim().min(1),
+});
+
+export const passwordSetupCompleteBodySchema = z.object({
+  token: z.string().trim().min(1),
+  password: z.string().min(8).max(128),
 });
 
 export const updateStaffBodySchema = z

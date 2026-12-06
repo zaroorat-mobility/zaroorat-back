@@ -17,7 +17,14 @@ export const flagRenewalBodySchema = z.object({
 export const createVehicleTypeBodySchema = z.object({
   code: z.string().trim().min(2).max(50),
   name: z.string().trim().min(2).max(100),
-  category: z.string().trim().optional().default('car'),
+  category: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .optional()
+    .default('car')
+    .transform((v) => v.toLowerCase()),
   hasAc: z.boolean().default(false),
   badge: z
     .string()
@@ -54,15 +61,21 @@ export const createVehicleTypeBodySchema = z.object({
     .nullable()
     .optional()
     .transform((v) => (v && v.trim() ? v.trim() : null)),
-  passengerCapacity: z.coerce.number().int().min(1).max(20).default(4),
-  luggageCapacity: z.coerce.number().int().min(0).max(20).default(2),
+  passengerCapacity: z.coerce.number().int().min(1).max(50).default(4),
+  luggageCapacity: z.coerce.number().int().min(0).max(50).default(2),
   displayOrder: z.coerce.number().int().min(0).default(0),
   isActive: z.boolean().default(true),
 });
 
 export const updateVehicleTypeBodySchema = z.object({
   name: z.string().trim().min(2).max(100).optional(),
-  category: z.string().trim().optional(),
+  category: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .optional()
+    .transform((v) => (v ? v.toLowerCase() : v)),
   hasAc: z.boolean().optional(),
   badge: z
     .string()
@@ -99,8 +112,8 @@ export const updateVehicleTypeBodySchema = z.object({
     .nullable()
     .optional()
     .transform((v) => (v && v.trim() ? v.trim() : null)),
-  passengerCapacity: z.coerce.number().int().min(1).max(20).optional(),
-  luggageCapacity: z.coerce.number().int().min(0).max(20).optional(),
+  passengerCapacity: z.coerce.number().int().min(1).max(50).optional(),
+  luggageCapacity: z.coerce.number().int().min(0).max(50).optional(),
   displayOrder: z.coerce.number().int().min(0).optional(),
   isActive: z.boolean().optional(),
 });

@@ -119,6 +119,17 @@ export class SocketAuthService {
     if (!valid) throw new SocketUnauthenticatedError('This session is no longer authorised');
   }
 
+  async isPrincipalCurrent(principal: SocketPrincipal): Promise<boolean> {
+    try {
+      return (
+        principal.epoch === (await this.epochService.current(principal.userId)) &&
+        !(await this.redisService.sidBlacklist.isRevoked(principal.sid))
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private async resolveOperableDriverId(userId: string, roles: string[]): Promise<string | null> {
     if (!roles.includes('driver')) return null;
     if (!(await this.driverAccessRepository.isOperableDriver(userId))) return null;

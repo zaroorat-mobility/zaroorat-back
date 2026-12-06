@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { callerId } from '@core/auth';
+import { auditActor } from '../../audit/index.js';
 import { AdminTicketService } from './ticket.service.js';
 import {
   listSupportTicketsQuerySchema,
@@ -28,8 +29,7 @@ export class AdminTicketController {
 
   async create(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const body = createSupportTicketBodySchema.parse(req.body);
-    const actorId = callerId(req);
-    const ticket = await this.adminTicketService.create(body, actorId);
+    const ticket = await this.adminTicketService.create(body, auditActor(req));
     reply.status(201).send({ data: ticket });
   }
 

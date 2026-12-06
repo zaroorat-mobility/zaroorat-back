@@ -3,6 +3,11 @@ import { container } from '@core/di';
 import { rateLimits } from '@config';
 import { AuthService } from '../services/auth.service';
 import { AuthController } from '../controllers/auth.controller';
+import type { StaffInviteService } from '@modules/admin/staff-management/staff-invite.service.js';
+import {
+  passwordSetupCompleteBodySchema,
+  passwordSetupVerifyQuerySchema,
+} from '@modules/admin/staff-management/staff.schemas.js';
 import {
   deviceListResponse,
   errorResponseSchema,
@@ -340,5 +345,53 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     controller.verifyAdminOtp,
+  );
+  app.get(
+    '/admin/password-setup/verify',
+    {
+      config: { public: true },
+      preHandler: app.rateLimit(rateLimits.adminLogin),
+      schema: {
+        tags: ['Auth'],
+        summary: 'Verify newly provisioned admin password setup link',
+      },
+    },
+    async (request, reply) => {
+      const inviteService = container.hasRegistration('staffInviteService')
+        ? container.resolve<StaffInviteService>('staffInviteService')
+        : null;
+      if (!inviteService) {
+        return reply.status(503).send({
+          error: { code: 'SERVICE_UNAVAILABLE', message: 'Staff invite service unavailable' },
+        });
+      }
+      const { token } = passwordSetupVerifyQuerySchema.parse(request.query);
+      const data = await inviteService.verifySetupToken(token);
+      return reply.send({ data });
+    },
+  );
+  app.post(
+    '/admin/password-setup/complete',
+    {
+      config: { public: true },
+      preHandler: app.rateLimit(rateLimits.adminLogin),
+      schema: {
+        tags: ['Auth'],
+        summary: 'Complete newly provisioned admin initial password setup',
+      },
+    },
+    async (request, reply) => {
+      const inviteService = container.hasRegistration('staffInviteService')
+        ? container.resolve<StaffInviteService>('staffInviteService')
+        : null;
+      if (!inviteService) {
+        return reply.status(503).send({
+          error: { code: 'SERVICE_UNAVAILABLE', message: 'Staff invite service unavailable' },
+        });
+      }
+      const { token, password } = passwordSetupCompleteBodySchema.parse(request.body);
+      const data = await inviteService.completePasswordSetup(token, password);
+      return reply.send({ data });
+    },
   );
 }

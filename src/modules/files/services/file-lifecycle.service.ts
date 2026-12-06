@@ -100,6 +100,7 @@ export class FileLifecycleService {
     replacementFileId: string,
     tx: TransactionClient,
     requestId: string | null = null,
+    options?: { allowCrossOwner?: boolean },
   ): Promise<void> {
     if (previousFileId === replacementFileId) {
       throw new FileStateError('A file cannot supersede itself');
@@ -107,7 +108,7 @@ export class FileLifecycleService {
     const previous = await this.fileRepository.findById(previousFileId, tx);
     const replacement = await this.fileRepository.findById(replacementFileId, tx);
     if (!previous || !replacement) throw new FileNotFoundError();
-    if (previous.ownerUserId !== replacement.ownerUserId) {
+    if (!options?.allowCrossOwner && previous.ownerUserId !== replacement.ownerUserId) {
       throw new FileStateError('A replacement must belong to the same owner');
     }
     if (previous.purpose !== replacement.purpose) {

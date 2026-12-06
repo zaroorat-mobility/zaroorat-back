@@ -47,3 +47,25 @@ export type FailPayoutBody = z.infer<typeof failPayoutSchema>;
 export const payoutIdParamSchema = z.object({
   id: z.string().uuid(),
 });
+
+export const listPayoutsQuerySchema = z.object({
+  status: z.enum(['INITIATED', 'COMPLETED', 'FAILED']).optional(),
+  driverId: z.string().uuid().optional(),
+  settlementId: z.string().uuid().optional(),
+  gateway: z.string().trim().max(40).optional(),
+  search: z.string().trim().max(160).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+export const batchConfirmPayoutsSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        payoutId: z.string().uuid(),
+        externalReference: z.string().trim().min(1).max(140),
+      }),
+    )
+    .min(1)
+    .max(100),
+});

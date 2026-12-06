@@ -63,10 +63,21 @@ export const SOCKET_EVENT = {
 
   /// Server → all connected client apps. System branding / logo updated by admin.
   APP_BRANDING_UPDATED: 'app.branding.updated',
+  /// Server → all connected client apps. Vehicle category / fleet catalog changed in admin.
+  CATALOG_VEHICLE_TYPES_UPDATED: 'catalog.vehicle_types.updated',
+  /// Server → all connected client apps. Hourly rental packages or fares changed in admin.
+  CATALOG_RENTALS_UPDATED: 'catalog.rentals.updated',
+  /// Server → all connected client apps. Outstation plans changed in admin.
+  CATALOG_OUTSTATION_UPDATED: 'catalog.outstation.updated',
+  /// Server → all connected client apps. Home banners / promotions catalog changed in admin.
+  PROMOTIONS_UPDATED: 'promotions.updated',
   /// Server → all connected client apps. Admin saved payment settings (method
   /// switches, checkout email, gateway). Carries no data: the Driver App
   /// re-reads its recharge config over REST, so nothing is trusted from here.
   PAYMENT_SETTINGS_UPDATED: 'payments.settings.updated',
+  /// Server → affected admin user room/sockets when role assignment or role permissions change.
+  /// Invalidation hint only (never carries permission grants); client refreshes token + `/auth/me`.
+  AUTH_ACCESS_CHANGED: 'auth.access.changed',
 } as const;
 
 /// Client → server.

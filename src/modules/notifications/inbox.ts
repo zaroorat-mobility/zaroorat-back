@@ -77,6 +77,11 @@ export class NotificationInboxService {
     return { updated: count };
   }
 
+  async unreadCount(userId: string) {
+    const count = await this.notificationRepository.countUnread(userId);
+    return { unreadCount: count };
+  }
+
   async getPreferences(userId: string) {
     const rows = await this.notificationRepository.listPreferences(userId);
     const byKey = new Map(rows.map((r) => [`${r.category}:${r.channel}`, r]));
@@ -140,6 +145,11 @@ export class NotificationInboxController {
     reply.send({ data });
   }
 
+  async unreadCount(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const data = await this.notificationInboxService.unreadCount(callerId(req));
+    reply.send({ data });
+  }
+
   async getPreferences(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const data = await this.notificationInboxService.getPreferences(callerId(req));
     reply.send({ data });
@@ -181,6 +191,7 @@ export async function notificationInboxRoutes(fastify: FastifyInstance): Promise
   } as const;
 
   fastify.get('/', (req, reply) => controller.list(req, reply));
+  fastify.get('/unread-count', (req, reply) => controller.unreadCount(req, reply));
   fastify.post('/read-all', (req, reply) => controller.markAllRead(req, reply));
   fastify.get('/preferences', (req, reply) => controller.getPreferences(req, reply));
   fastify.put('/preferences', (req, reply) => controller.putPreferences(req, reply));

@@ -19,6 +19,8 @@ export const updatePaymentSettingsSchema = z.object({
           keyId: z.string().optional(),
           keySecret: z.string().optional(),
           webhookSecret: z.string().optional(),
+          previousWebhookSecret: z.string().optional(),
+          previousWebhookSecretExpiresAt: z.string().datetime().nullable().optional(),
         })
         .optional(),
       stripe: z
@@ -48,6 +50,7 @@ export const updatePaymentSettingsSchema = z.object({
           card: z.boolean().optional(),
         })
         .optional(),
+      pilotDriverIds: z.array(z.string().uuid()).optional(),
     })
     .optional(),
   expectedVersion: z.number().int().positive().optional(),
@@ -71,13 +74,13 @@ export const updateSmsSettingsSchema = z.object({
 });
 
 export const updatePushSettingsSchema = z.object({
-  provider: z.enum(['mock']).optional(),
+  provider: z.enum(['mock', 'fcm']).optional(),
   fcmServerKey: z.string().optional(),
   expectedVersion: z.number().int().positive().optional(),
 });
 
 export const updateEmailSettingsSchema = z.object({
-  provider: z.enum(['smtp']).optional(),
+  provider: z.enum(['smtp', 'mock']).optional(),
   smtpHost: z.string().min(1).optional(),
   smtpPort: z.number().int().min(1).max(65_535).optional(),
   smtpUser: z.string().optional(),

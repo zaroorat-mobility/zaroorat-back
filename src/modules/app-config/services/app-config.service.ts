@@ -8,6 +8,10 @@ import { vehicleConfig } from '@config/vehicle/vehicle.config.js';
 import { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import { FeatureFlagService } from '@modules/admin/system-settings/platform/services/feature-flag.service.js';
 import { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
+import {
+  DEFAULT_HOME_RIDE_TILES,
+  type HomeRideTileConfig,
+} from '@modules/admin/system-settings/platform/services/home-ride-tiles.helper.js';
 import { logger } from '@shared/logger/index.js';
 import { AppConfigRepository } from '../repositories/app-config.repository.js';
 import { AppConfigCache } from '../cache/app-config.cache.js';
@@ -23,9 +27,12 @@ import {
 
 export interface AppGeneralSettings {
   platformName: string;
+  customerAppName?: string;
+  driverAppName?: string;
   logoUrl: string;
   customerLogoUrl?: string;
   driverLogoUrl?: string;
+  homeRideTiles?: HomeRideTileConfig[];
   supportPhone: string;
   supportEmail: string;
   defaultLanguage: string;
@@ -41,6 +48,8 @@ export interface AppRideSettings {
   maxSearchRadiusMeters: number;
   cancellationGraceMinutes: number;
   defaultCancellationFee: number;
+  scheduledMinLeadMinutes?: number;
+  scheduledMaxAdvanceDays?: number;
 }
 
 export interface AppOtpSettings {
@@ -128,7 +137,10 @@ export function toColorScheme(scheme: ColorSchemeSlug): AppColorScheme {
 export const DEFAULT_PLATFORM_SETTINGS: AppPlatformSettings = Object.freeze({
   general: {
     platformName: 'Zaroorat',
+    customerAppName: 'Zaroorat Mobility',
+    driverAppName: 'Zaroorat Partner',
     logoUrl: '',
+    homeRideTiles: DEFAULT_HOME_RIDE_TILES.map((t) => ({ ...t })),
     supportPhone: '',
     supportEmail: '',
     defaultLanguage: 'en',
@@ -143,6 +155,8 @@ export const DEFAULT_PLATFORM_SETTINGS: AppPlatformSettings = Object.freeze({
     maxSearchRadiusMeters: geoConfig.maxSearchRadiusMeters,
     cancellationGraceMinutes: rideConfig.cancellationGraceMinutes,
     defaultCancellationFee: rideConfig.defaultCancellationFee,
+    scheduledMinLeadMinutes: rideConfig.scheduledMinLeadMinutes,
+    scheduledMaxAdvanceDays: rideConfig.scheduledMaxAdvanceDays,
   },
   otp: {
     enabled: true,

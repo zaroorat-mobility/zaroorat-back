@@ -2,6 +2,7 @@ import {
   GoogleMapsClient,
   type GoogleMapsConfig,
 } from '../../../integrations/google-maps/google-maps.client.js';
+import { ProviderHttpError } from '../../../integrations/provider-http-error.js';
 import type { Coordinate } from '../types/geo.types.js';
 import { offlineMatrixResult, offlineRoutingResult } from '../utils/offline-route.js';
 import type {
@@ -27,6 +28,44 @@ import {
   decodeEncodedPolyline,
   encodeCoordinatesToPolyline,
 } from '@shared/geo/polyline.util.js';
+
+interface GoogleRoutesV2Response {
+  routes?: Array<{
+    distanceMeters?: number;
+    duration?: string;
+    polyline?: { encodedPolyline?: string };
+  }>;
+}
+
+interface GoogleRouteMatrixElement {
+  originIndex?: number;
+  destinationIndex?: number;
+  distanceMeters?: number;
+  duration?: string;
+  condition?: string;
+  status?: { code?: number; message?: string };
+}
+
+function toRoutesWaypoint(coord: Coordinate) {
+  return {
+    waypoint: {
+      location: {
+        latLng: { latitude: coord.latitude, longitude: coord.longitude },
+      },
+    },
+  };
+}
+
+function parseProtobufDurationSeconds(duration?: string): number | null {
+  if (typeof duration !== 'string') return null;
+  const match = /^(\d+(?:\.\d+)?)s$/.exec(duration.trim());
+  if (!match) return null;
+  return Math.max(0, Math.round(Number(match[1])));
+}
+
+function isLegacyGoogleRoutingFallbackError(error: unknown): boolean {
+  return error instanceof ProviderHttpError && (error.status === 403 || error.status === 404);
+}
 
 interface GoogleDirectionsResponse {
   routes?: Array<{
@@ -305,63 +344,48 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
     };
   }
 
-  private async fetchOsrmRoute(
+  private async getLegacyDirections(
     origin: Coordinate,
     destination: Coordinate,
-  ): Promise<RoutingResult | null> {
-    const endpoints = [
-      `https://router.project-osrm.org/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=polyline`,
-      `https://routing.openstreetmap.de/routed-car/route/v1/driving/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=polyline`,
-    ];
+  ): Promise<RoutingResult> {
+    const response = await this.get<GoogleDirectionsResponse>('directions/json', {
+      origin: `${origin.latitude},${origin.longitude}`,
+      destination: `${destination.latitude},${destination.longitude}`,
+      mode: 'driving',
+    });
 
-    for (const url of endpoints) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(url, {
-          signal: controller.signal,
-          headers: { Accept: 'application/json' },
-        });
-        clearTimeout(timeoutId);
-
-        if (!res.ok) continue;
-        const json = (await res.json()) as {
-          routes?: Array<{
-            geometry?: string;
-            distance?: number;
-            duration?: number;
-          }>;
-        };
-        const route = json?.routes?.[0];
-        if (route && typeof route.geometry === 'string' && route.geometry.trim()) {
-          const encodedPolyline = route.geometry.trim();
-          const path = decodeEncodedPolyline(encodedPolyline);
-          if (path.length > 2) {
-            return {
-              distanceMeters: Math.round(route.distance ?? 0),
-              durationSeconds: Math.round(route.duration ?? 0),
-              providerName: 'osrm',
-              encodedPolyline,
-              path,
-            };
-          }
-        }
-      } catch {
-        // try next endpoint
-      }
+    if (response.status && response.status !== 'OK') {
+      const msg = response.error_message ? `: ${response.error_message}` : '';
+      throw new Error(`[GoogleMaps] getDirections failed (${response.status})${msg}`);
     }
-    return null;
+
+    if (!response.routes || response.routes.length === 0) {
+      throw new Error('[GoogleMaps] getDirections: no route found');
+    }
+
+    const route = response.routes[0]!;
+    const leg = route.legs?.[0];
+    if (leg?.distance?.value == null || leg?.duration?.value == null) {
+      throw new Error('[GoogleMaps] getDirections: route leg has no distance/duration');
+    }
+
+    const encodedPolyline = route.overview_polyline?.points;
+    const path = encodedPolyline
+      ? decodeEncodedPolyline(encodedPolyline)
+      : buildInterpolatedPath(origin, destination);
+
+    return {
+      distanceMeters: leg.distance.value,
+      durationSeconds: leg.duration.value,
+      providerName: this.providerName,
+      ...(encodedPolyline ? { encodedPolyline } : {}),
+      path,
+    };
   }
 
   async getDirections(origin: Coordinate, destination: Coordinate): Promise<RoutingResult> {
-    // The offline stand-in is gated on the environment alone. When active,
-    // attempt OSRM first to deliver genuine road geometry before synthetic fallback.
     const offline = offlineRoutingResult(origin, destination, this.providerName);
     if (offline) {
-      const osrm = await this.fetchOsrmRoute(origin, destination);
-      if (osrm) {
-        return osrm;
-      }
       const path = buildInterpolatedPath(origin, destination);
       return {
         ...offline,
@@ -370,65 +394,62 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
       };
     }
 
+    if (this.isCustomBaseUrl) {
+      return this.getLegacyDirections(origin, destination);
+    }
+
     try {
-      const response = await this.get<GoogleDirectionsResponse>('directions/json', {
-        origin: `${origin.latitude},${origin.longitude}`,
-        destination: `${destination.latitude},${destination.longitude}`,
-        mode: 'driving',
+      const response = await this.routes<GoogleRoutesV2Response>('directions/v2:computeRoutes', {
+        fieldMask: 'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline',
+        label: 'directions/v2:computeRoutes',
+        body: {
+          origin: toRoutesWaypoint(origin).waypoint,
+          destination: toRoutesWaypoint(destination).waypoint,
+          travelMode: 'DRIVE',
+          routingPreference: 'TRAFFIC_AWARE',
+          polylineQuality: 'OVERVIEW',
+          polylineEncoding: 'ENCODED_POLYLINE',
+        },
       });
 
-      if (response.status && response.status !== 'OK') {
-        const msg = response.error_message ? `: ${response.error_message}` : '';
-        logger.warn(
-          `[GoogleMaps] getDirections status: ${response.status}${msg}, attempting OSRM fallback`,
-        );
-        const osrm = await this.fetchOsrmRoute(origin, destination);
-        if (osrm) return osrm;
-        throw new Error(`[GoogleMaps] getDirections failed (${response.status})${msg}`);
-      }
-
-      if (!response.routes || response.routes.length === 0) {
-        const osrm = await this.fetchOsrmRoute(origin, destination);
-        if (osrm) return osrm;
+      const route = response.routes?.[0];
+      if (!route) {
         throw new Error('[GoogleMaps] getDirections: no route found');
       }
 
-      const route = response.routes[0]!;
-      const leg = route.legs?.[0];
-      if (!leg?.distance?.value || !leg?.duration?.value) {
-        throw new Error('[GoogleMaps] getDirections: route leg has no distance/duration');
+      const durationSeconds = parseProtobufDurationSeconds(route.duration);
+      if (route.distanceMeters == null || durationSeconds == null) {
+        throw new Error('[GoogleMaps] getDirections: route has no distance/duration');
       }
 
-      const encodedPolyline = route.overview_polyline?.points;
+      const encodedPolyline = route.polyline?.encodedPolyline?.trim() || undefined;
       const path = encodedPolyline
         ? decodeEncodedPolyline(encodedPolyline)
         : buildInterpolatedPath(origin, destination);
 
       return {
-        distanceMeters: leg.distance.value,
-        durationSeconds: leg.duration.value,
+        distanceMeters: Math.round(route.distanceMeters),
+        durationSeconds,
         providerName: this.providerName,
         ...(encodedPolyline ? { encodedPolyline } : {}),
         path,
       };
-    } catch (err) {
-      const osrm = await this.fetchOsrmRoute(origin, destination);
-      if (osrm) return osrm;
-      throw err;
+    } catch (error) {
+      if (isLegacyGoogleRoutingFallbackError(error)) {
+        logger.warn(
+          { status: (error as ProviderHttpError).status },
+          '[GoogleMaps] Routes v2 computeRoutes unavailable; falling back to Google Directions API',
+        );
+        return this.getLegacyDirections(origin, destination);
+      }
+      throw error;
     }
   }
 
-  async getDistanceMatrix(
+  private async getLegacyDistanceMatrix(
     origins: Coordinate[],
     destinations: Coordinate[],
   ): Promise<MatrixResult> {
-    if (origins.length === 0 || destinations.length === 0) {
-      return { status: 'no_drivers', cells: [], providerName: this.providerName };
-    }
-
-    const offline = offlineMatrixResult(origins, destinations, this.providerName);
-    if (offline) return offline;
-
     try {
       const response = await this.get<GoogleMatrixResponse>('distancematrix/json', {
         origins: origins.map((o) => `${o.latitude},${o.longitude}`).join('|'),
@@ -456,6 +477,93 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
       return { status: 'ok', cells, providerName: this.providerName };
     } catch (error) {
       logger.error({ error }, '[GoogleMaps] distancematrix failed');
+      return { status: 'unavailable', cells: [], providerName: this.providerName };
+    }
+  }
+
+  async getDistanceMatrix(
+    origins: Coordinate[],
+    destinations: Coordinate[],
+  ): Promise<MatrixResult> {
+    if (origins.length === 0 || destinations.length === 0) {
+      return { status: 'no_drivers', cells: [], providerName: this.providerName };
+    }
+
+    const offline = offlineMatrixResult(origins, destinations, this.providerName);
+    if (offline) return offline;
+
+    if (this.isCustomBaseUrl) {
+      return this.getLegacyDistanceMatrix(origins, destinations);
+    }
+
+    try {
+      const elements = await this.routes<GoogleRouteMatrixElement[]>(
+        'distanceMatrix/v2:computeRouteMatrix',
+        {
+          fieldMask: 'originIndex,destinationIndex,duration,distanceMeters,status,condition',
+          label: 'distanceMatrix/v2:computeRouteMatrix',
+          body: {
+            origins: origins.map(toRoutesWaypoint),
+            destinations: destinations.map(toRoutesWaypoint),
+            travelMode: 'DRIVE',
+            routingPreference: 'TRAFFIC_AWARE',
+          },
+        },
+      );
+
+      if (!Array.isArray(elements) || elements.length === 0) {
+        return { status: 'unavailable', cells: [], providerName: this.providerName };
+      }
+
+      const cells: MatrixCell[][] = origins.map(() =>
+        destinations.map(() => ({
+          distanceMeters: 0,
+          durationSeconds: 0,
+          status: 'ZERO_RESULTS' as const,
+        })),
+      );
+
+      for (const el of elements) {
+        const originIndex = el.originIndex ?? 0;
+        const destIndex = el.destinationIndex ?? 0;
+        if (
+          originIndex < 0 ||
+          originIndex >= origins.length ||
+          destIndex < 0 ||
+          destIndex >= destinations.length
+        ) {
+          continue;
+        }
+        const durationSeconds = parseProtobufDurationSeconds(el.duration);
+        const routeExists =
+          el.condition === 'ROUTE_EXISTS' ||
+          (el.condition === undefined &&
+            typeof el.distanceMeters === 'number' &&
+            durationSeconds !== null &&
+            (!el.status?.code || el.status.code === 0));
+        cells[originIndex]![destIndex] = routeExists
+          ? {
+              distanceMeters: Math.round(el.distanceMeters ?? 0),
+              durationSeconds: durationSeconds ?? 0,
+              status: 'OK',
+            }
+          : {
+              distanceMeters: 0,
+              durationSeconds: 0,
+              status: 'ZERO_RESULTS',
+            };
+      }
+
+      return { status: 'ok', cells, providerName: this.providerName };
+    } catch (error) {
+      if (isLegacyGoogleRoutingFallbackError(error)) {
+        logger.warn(
+          { status: (error as ProviderHttpError).status },
+          '[GoogleMaps] Routes v2 computeRouteMatrix unavailable; falling back to Google Distance Matrix API',
+        );
+        return this.getLegacyDistanceMatrix(origins, destinations);
+      }
+      logger.error({ error }, '[GoogleMaps] computeRouteMatrix failed');
       return { status: 'unavailable', cells: [], providerName: this.providerName };
     }
   }

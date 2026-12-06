@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseService } from '@core/database';
-import { Prisma } from '../../../generated/prisma';
+import { Prisma, type OutstationTripMode, type RideServiceType } from '../../../generated/prisma';
 import type { TransactionClient } from '@core/database/TransactionManager';
 import { Decimal, type Ride, type RideStatus } from '../types';
 import type { NewRidePaymentMethod } from '../constants/ride.constants.js';
@@ -24,6 +24,11 @@ export interface CreateRideInput {
   dropLng?: Decimal | null;
   dropAddress?: string | null;
   isScheduled?: boolean;
+  serviceType?: RideServiceType;
+  rentalPackageId?: string | null;
+  outstationRatePlanId?: string | null;
+  tripMode?: OutstationTripMode | null;
+  returnAt?: Date | null;
   mapProvider?: string | null;
   mapConfigVersion?: number | null;
   /// 004-driver-subscription-wallet. Pinned at acceptance — spec.md FR-031.
@@ -65,7 +70,9 @@ export class RideRepository {
         "vehicle_id", "vehicle_type_id", "status", "payment_method",
         "payment_status", "pickup_location", "pickup_address",
         "drop_location", "drop_address", "accepted_at",
-        "wait_time_min", "is_scheduled", "map_provider", "map_config_version",
+        "wait_time_min", "is_scheduled", "service_type", "rental_package_id",
+        "outstation_rate_plan_id", "trip_mode", "return_at",
+        "map_provider", "map_config_version",
         "driver_payment_model", "driver_subscription_id", "commission_amount",
         "commission_snapshot", "passenger_gst_snapshot", "gst_recovery_snapshot",
         "passenger_name", "passenger_phone", "pickup_notes",
@@ -84,6 +91,11 @@ export class RideRepository {
         },
         ${input.dropAddress ?? null}, now(),
         0, ${input.isScheduled ?? false},
+        ${input.serviceType ?? 'INSTANT'}::"RideServiceType",
+        ${input.rentalPackageId ? Prisma.sql`${input.rentalPackageId}::uuid` : Prisma.sql`NULL`},
+        ${input.outstationRatePlanId ? Prisma.sql`${input.outstationRatePlanId}::uuid` : Prisma.sql`NULL`},
+        ${input.tripMode ? Prisma.sql`${input.tripMode}::"OutstationTripMode"` : Prisma.sql`NULL`},
+        ${input.returnAt ?? null},
         ${input.mapProvider ?? null}, ${input.mapConfigVersion ?? null},
         ${input.driverPaymentModel ?? null},
         ${input.driverSubscriptionId ? Prisma.sql`${input.driverSubscriptionId}::uuid` : Prisma.sql`NULL`},

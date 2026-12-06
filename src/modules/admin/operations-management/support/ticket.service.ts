@@ -1,13 +1,96 @@
 import { DatabaseService } from '@core/database';
 import { Prisma } from '../../../../generated/prisma/index.js';
-import { recordAdminAction } from '../../audit/index.js';
+import { recordAdminAction, type AuditActor } from '../../audit/index.js';
 import type { PrismaTx } from '../operations.types.js';
 import {
   SupportTicketNotFoundError,
   SupportAgentNotFoundError,
   SupportCategoryNotFoundError,
+  RideNotFoundError,
+  OperationsConflictError,
   OperationsValidationError,
 } from '../operations.errors.js';
+
+const KNOWN_SUPPORT_CATEGORIES: Record<
+  string,
+  { code: string; name: string; defaultPriority: 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT' }
+> = {
+  DRIVER_COMPLAINT: {
+    code: 'DRIVER_COMPLAINT',
+    name: 'Driver Behavior / Conduct',
+    defaultPriority: 'HIGH',
+  },
+  RIDER_BEHAVIOUR: {
+    code: 'RIDER_BEHAVIOUR',
+    name: 'Rider Behavior / Conduct',
+    defaultPriority: 'NORMAL',
+  },
+  SAFETY: {
+    code: 'SAFETY',
+    name: 'Safety & Incident Report',
+    defaultPriority: 'URGENT',
+  },
+  SOS_RELATED: {
+    code: 'SOS_RELATED',
+    name: 'SOS & Emergency',
+    defaultPriority: 'URGENT',
+  },
+  PAYMENT: {
+    code: 'PAYMENT',
+    name: 'Fare & Payment Dispute',
+    defaultPriority: 'NORMAL',
+  },
+  RIDE_ISSUE: {
+    code: 'RIDE_ISSUE',
+    name: 'Ride & Route Issue',
+    defaultPriority: 'NORMAL',
+  },
+  VEHICLE_CONDITION: {
+    code: 'VEHICLE_CONDITION',
+    name: 'Vehicle Condition',
+    defaultPriority: 'NORMAL',
+  },
+  LOST_ITEM: {
+    code: 'LOST_ITEM',
+    name: 'Lost & Found Item',
+    defaultPriority: 'NORMAL',
+  },
+  APP_ISSUE: {
+    code: 'APP_ISSUE',
+    name: 'Technical / App Bug',
+    defaultPriority: 'LOW',
+  },
+  BILLING_REFUND: {
+    code: 'BILLING_REFUND',
+    name: 'Refund Request',
+    defaultPriority: 'NORMAL',
+  },
+  OTHER: {
+    code: 'OTHER',
+    name: 'Other Support Issue',
+    defaultPriority: 'NORMAL',
+  },
+};
+
+const UI_CATEGORY_TO_CODE: Record<string, string> = {
+  'driver behaviour': 'DRIVER_COMPLAINT',
+  'driver behavior': 'DRIVER_COMPLAINT',
+  'rider behaviour': 'RIDER_BEHAVIOUR',
+  'rider behavior': 'RIDER_BEHAVIOUR',
+  safety: 'SAFETY',
+  'sos related': 'SOS_RELATED',
+  payment: 'PAYMENT',
+  'fare dispute': 'RIDE_ISSUE',
+  'vehicle condition': 'VEHICLE_CONDITION',
+  'lost item': 'LOST_ITEM',
+  'app issue': 'APP_ISSUE',
+  other: 'OTHER',
+};
+
+function toAuditActor(actorOrId?: string | AuditActor): Partial<AuditActor> {
+  if (!actorOrId) return {};
+  return typeof actorOrId === 'string' ? { actorId: actorOrId } : actorOrId;
+}
 import type {
   ListSupportTicketsQuery,
   CreateSupportTicketBody,
@@ -290,74 +373,276 @@ export class AdminTicketService {
     return this.mapToDetailDto(ticket);
   }
 
+  private async resolveRideReference(rideRef: string) {
+    const trimmed = rideRef.trim();
+    const isUuid = UUID_REGEX.test(trimmed);
+    const ride = await this.client.ride.findFirst({
+      where: isUuid ? { OR: [{ id: trimmed }, { rideCode: trimmed }] } : { rideCode: trimmed },
+      select: {
+        id: true,
+        rideCode: true,
+        customerId: true,
+        driver: {
+          select: {
+            id: true,
+            userId: true,
+          },
+        },
+      },
+    });
+    if (!ride) {
+      throw new RideNotFoundError(`Associated ride '${trimmed}' was not found`);
+    }
+    return ride;
+  }
+
+  private async resolveTargetUserId(
+    body: CreateSupportTicketBody,
+    resolvedRide: Awaited<ReturnType<AdminTicketService['resolveRideReference']>> | null,
+    actorId?: string,
+  ): Promise<string> {
+    if (body.userId) {
+      const user = await this.client.user.findUnique({
+        where: { id: body.userId },
+        select: { id: true },
+      });
+      if (!user) {
+        throw new OperationsValidationError(`Referenced user '${body.userId}' was not found`);
+      }
+      return user.id;
+    }
+
+    if (body.driverId) {
+      const driver = await this.client.driver.findUnique({
+        where: { id: body.driverId },
+        select: { id: true, userId: true },
+      });
+      if (!driver) {
+        throw new OperationsValidationError(`Referenced driver '${body.driverId}' was not found`);
+      }
+      return driver.userId;
+    }
+
+    if (body.userPhoneNumber?.trim()) {
+      const phone = body.userPhoneNumber.trim();
+      const user = await this.client.user.findFirst({
+        where: { phoneNumber: phone },
+        select: { id: true },
+      });
+      if (!user) {
+        throw new OperationsValidationError(
+          `No customer or driver account found with phone '${phone}'`,
+        );
+      }
+      return user.id;
+    }
+
+    if (resolvedRide) {
+      if (body.raisedBy === 'driver') {
+        if (!resolvedRide.driver?.userId) {
+          throw new OperationsValidationError(
+            `Ride '${resolvedRide.rideCode}' does not have an assigned driver`,
+          );
+        }
+        return resolvedRide.driver.userId;
+      }
+      return resolvedRide.customerId;
+    }
+
+    const raisedByName = body.raisedByName?.trim();
+    if (body.raisedBy === 'driver' && raisedByName) {
+      const tokens = raisedByName.split(/\s+/).filter(Boolean);
+      const firstToken = tokens[0] ?? raisedByName;
+      const matches = await this.client.driver.findMany({
+        where: {
+          OR: [
+            { profile: { fullLegalName: { equals: raisedByName, mode: 'insensitive' } } },
+            {
+              user: {
+                profile: {
+                  firstName: { contains: firstToken, mode: 'insensitive' },
+                },
+              },
+            },
+          ],
+        },
+        select: { userId: true },
+        take: 3,
+      });
+      if (matches.length === 1) {
+        return matches[0]!.userId;
+      }
+      if (matches.length > 1) {
+        throw new OperationsValidationError(
+          `Multiple drivers match '${raisedByName}'. Select the exact driver or link a valid ride/phone number.`,
+        );
+      }
+      throw new OperationsValidationError(
+        `No verified driver found matching '${raisedByName}'. Select a valid driver, enter their phone number, or link a valid ride ID.`,
+      );
+    }
+
+    if (body.raisedBy === 'rider' && raisedByName) {
+      const tokens = raisedByName.split(/\s+/).filter(Boolean);
+      const firstToken = tokens[0] ?? raisedByName;
+      const matches = await this.client.user.findMany({
+        where: {
+          driver: null,
+          profile: {
+            firstName: { contains: firstToken, mode: 'insensitive' },
+            ...(tokens.length > 1
+              ? { lastName: { contains: tokens.slice(1).join(' '), mode: 'insensitive' } }
+              : {}),
+          },
+        },
+        select: { id: true },
+        take: 3,
+      });
+      if (matches.length === 1) {
+        return matches[0]!.id;
+      }
+      if (matches.length > 1) {
+        throw new OperationsValidationError(
+          `Multiple customers match '${raisedByName}'. Select the exact customer or provide their phone number / ride ID.`,
+        );
+      }
+      throw new OperationsValidationError(
+        `No customer account found matching '${raisedByName}'. Select a valid customer, enter their phone number, or link a valid ride ID.`,
+      );
+    }
+
+    if (actorId) {
+      const actorUser = await this.client.user.findUnique({
+        where: { id: actorId },
+        select: { id: true },
+      });
+      if (actorUser) {
+        return actorUser.id;
+      }
+    }
+
+    throw new OperationsValidationError(
+      'A valid customer, driver, phone number, or associated ride is required to create a ticket',
+    );
+  }
+
   async create(
     body: CreateSupportTicketBody,
-    actorId?: string,
+    actorOrId?: string | AuditActor,
   ): Promise<AdminSupportTicketDetailDto> {
-    let targetUserId = body.userId;
+    const actor = toAuditActor(actorOrId);
+    const resolvedRide = body.rideId?.trim() ? await this.resolveRideReference(body.rideId) : null;
+    const targetUserId = await this.resolveTargetUserId(body, resolvedRide, actor.actorId);
 
-    if (!targetUserId && body.userPhoneNumber) {
-      const user = await this.client.user.findFirst({
-        where: { phoneNumber: body.userPhoneNumber },
-      });
-      if (user) {
-        targetUserId = user.id;
-      }
-    }
-
-    if (!targetUserId) {
-      // Find default user or throw
-      const firstUser = await this.client.user.findFirst();
-      if (firstUser) {
-        targetUserId = firstUser.id;
-      } else {
-        throw new OperationsValidationError('A valid userId is required to create a ticket');
-      }
-    }
-
-    let categoryId = body.categoryId;
-    if (!categoryId && body.categoryCode) {
-      const category = await this.client.supportCategory.findFirst({
-        where: { code: body.categoryCode },
-      });
-      if (category) {
-        categoryId = category.id;
-      } else {
-        throw new SupportCategoryNotFoundError(`Support category '${body.categoryCode}' not found`);
-      }
-    }
+    const priority = body.priority ?? 'NORMAL';
+    const slaMinutesByPriority: Record<string, number> = {
+      URGENT: 15,
+      HIGH: 60,
+      NORMAL: 240,
+      LOW: 1440,
+    };
 
     const ticketNumber = await generateUniqueTicketNumber(this.client);
 
     const created = await this.client.$transaction(async (tx: PrismaTx) => {
+      if (typeof (tx as { $executeRaw?: unknown }).$executeRaw === 'function') {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`support_ticket_create:${targetUserId}`}))`;
+      }
+
+      const duplicate = await tx.supportTicket.findFirst({
+        where: {
+          userId: targetUserId,
+          rideId: resolvedRide?.id ?? null,
+          subject: { equals: body.subject.trim(), mode: 'insensitive' },
+          status: { in: ['OPEN', 'IN_PROGRESS', 'WAITING_CUSTOMER', 'REOPENED'] },
+          createdAt: { gte: new Date(Date.now() - 60_000) },
+        },
+        select: { id: true, ticketNumber: true },
+      });
+
+      if (duplicate) {
+        throw new OperationsConflictError(
+          `A matching active complaint (${duplicate.ticketNumber}) was just submitted. Please review it in the Complaint Queue.`,
+        );
+      }
+
+      let categoryId = body.categoryId ?? null;
+      let slaResolutionMins = slaMinutesByPriority[priority] ?? 240;
+
+      if (categoryId) {
+        const existingCat = await tx.supportCategory.findUnique({
+          where: { id: categoryId },
+          include: { slaPolicy: true },
+        });
+        if (!existingCat) {
+          throw new SupportCategoryNotFoundError(`Support category '${categoryId}' not found`);
+        }
+        if (existingCat.slaPolicy?.resolutionMins) {
+          slaResolutionMins = existingCat.slaPolicy.resolutionMins;
+        }
+      } else if (body.categoryCode?.trim()) {
+        const rawCode = body.categoryCode.trim();
+        const mappedCode = UI_CATEGORY_TO_CODE[rawCode.toLowerCase()] ?? rawCode.toUpperCase();
+        let category = await tx.supportCategory.findFirst({
+          where: {
+            OR: [{ code: mappedCode }, { name: { equals: rawCode, mode: 'insensitive' } }],
+          },
+          include: { slaPolicy: true },
+        });
+        if (!category) {
+          const catalogEntry = KNOWN_SUPPORT_CATEGORIES[mappedCode];
+          if (catalogEntry) {
+            category = await tx.supportCategory.create({
+              data: {
+                code: catalogEntry.code,
+                name: catalogEntry.name,
+                defaultPriority: catalogEntry.defaultPriority,
+                isActive: true,
+              },
+              include: { slaPolicy: true },
+            });
+          } else {
+            throw new SupportCategoryNotFoundError(`Support category '${rawCode}' not found`);
+          }
+        }
+        categoryId = category.id;
+        if (category.slaPolicy?.resolutionMins) {
+          slaResolutionMins = category.slaPolicy.resolutionMins;
+        }
+      }
+
+      const slaDueAt = new Date(Date.now() + slaResolutionMins * 60_000);
+
       const ticket = await tx.supportTicket.create({
         data: {
           ticketNumber,
-          userId: targetUserId!,
-          categoryId: categoryId ?? null,
-          rideId: body.rideId ?? null,
-          subject: body.subject,
-          description: body.description ?? null,
-          priority: body.priority ?? 'NORMAL',
+          userId: targetUserId,
+          categoryId,
+          rideId: resolvedRide?.id ?? null,
+          subject: body.subject.trim(),
+          description: body.description?.trim() ?? null,
+          priority,
           channel: body.channel ?? 'APP',
           status: 'OPEN',
+          slaDueAt,
         },
       });
 
-      if (body.description) {
+      if (body.description?.trim()) {
+        const isAdminOrigin = body.raisedBy === 'admin';
         await tx.supportTicketMessage.create({
           data: {
             ticketId: ticket.id,
-            authorType: 'CUSTOMER',
-            authorId: targetUserId,
-            body: body.description,
+            authorType: isAdminOrigin ? 'AGENT' : 'CUSTOMER',
+            authorId: isAdminOrigin ? (actor.actorId ?? targetUserId) : targetUserId,
+            body: body.description.trim(),
             isInternal: false,
           },
         });
       }
 
       await recordAdminAction(tx, {
-        actorId,
+        ...actor,
         action: 'CREATE',
         entityType: 'support_ticket',
         entityId: ticket.id,
@@ -371,6 +656,8 @@ export class AdminTicketService {
           priority: ticket.priority,
           channel: ticket.channel,
           status: ticket.status,
+          raisedBy: body.raisedBy ?? null,
+          raisedByName: body.raisedByName ?? null,
         },
       });
 
@@ -548,6 +835,14 @@ export class AdminTicketService {
 
       if (body.authorType === 'CUSTOMER' && ticket.status === 'WAITING_CUSTOMER') {
         updateData.status = 'IN_PROGRESS';
+      } else if (
+        body.authorType !== 'CUSTOMER' &&
+        !body.isInternal &&
+        (ticket.status === 'OPEN' ||
+          ticket.status === 'IN_PROGRESS' ||
+          ticket.status === 'REOPENED')
+      ) {
+        updateData.status = 'WAITING_CUSTOMER';
       }
 
       if (Object.keys(updateData).length > 0) {

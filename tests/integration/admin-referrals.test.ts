@@ -801,4 +801,225 @@ describe('admin referral & rewards (integration)', () => {
       assert.equal((await milestoneRow(milestone.id)).isActive, false);
     });
   });
+
+  describe('REF-01: manual referral and reward codes', () => {
+    async function loginOpsAdminWithReferralsWrite() {
+      const seed = await loginAs(app, '+919876545299');
+      await grantRole(seed.userId, 'admin');
+      await db().client.user.update({
+        where: { id: seed.userId },
+        data: {
+          email: 'ops-referrals@zaroorat.test',
+          passwordHash: hashPassword(ADMIN_PASSWORD),
+          isEmailVerified: true,
+        },
+      });
+      const loggedIn = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/admin/login',
+        payload: { email: 'ops-referrals@zaroorat.test', password: ADMIN_PASSWORD },
+      });
+      assert.equal(loggedIn.statusCode, 200, loggedIn.payload);
+      return { authorization: `Bearer ${loggedIn.json().accessToken}` };
+    }
+
+    it('supports manual creation, SuperAdmin editing, format/duplicate checks, RBAC, and history preservation for rider and driver codes', async () => {
+      const superHeader = await loginAdmin();
+      const opsHeader = await loginOpsAdminWithReferralsWrite();
+      const now = new Date();
+      const later = new Date(now.getTime() + 60 * 24 * 60 * 60 * 1000);
+
+      // 1. Create Rider & Driver programs with manual codes
+      const riderProgramRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/referral-programs',
+        headers: superHeader,
+        payload: {
+          code: 'rider_prog_26',
+          name: 'Manual Rider Program',
+          audience: 'RIDER',
+          qualifyingEvent: 'SIGNUP',
+          validFrom: now.toISOString(),
+          validTo: later.toISOString(),
+          isActive: true,
+        },
+      });
+      assert.equal(riderProgramRes.statusCode, 201, riderProgramRes.payload);
+      const riderProgramId = riderProgramRes.json().data.id as string;
+      assert.equal(riderProgramRes.json().data.code, 'RIDER_PROG_26');
+
+      const driverProgramRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/referral-programs',
+        headers: superHeader,
+        payload: {
+          code: 'DRIVER_REWARD_500',
+          name: 'Manual Driver Rewards',
+          audience: 'DRIVER',
+          referrerReward: 500,
+          refereeReward: 200,
+          rewardWallet: 'DRIVER',
+          qualifyingEvent: 'DRIVER_APPROVED',
+          validFrom: now.toISOString(),
+          validTo: later.toISOString(),
+          isActive: true,
+        },
+      });
+      assert.equal(driverProgramRes.statusCode, 201, driverProgramRes.payload);
+      const driverProgramId = driverProgramRes.json().data.id as string;
+      assert.equal(driverProgramRes.json().data.code, 'DRIVER_REWARD_500');
+
+      const riderOwner = await loginAs(app, '+919876545210');
+      const riderReferee = await loginAs(app, '+919876545211');
+      const driverOwner = await loginAs(app, '+919876545212');
+      await db().client.driver.create({
+        data: {
+          userId: driverOwner.userId,
+          driverCode: 'DRV-MANUAL-01',
+          verificationStatus: 'VERIFIED',
+        },
+      });
+
+      // 2. Reject invalid format & non-existent entities
+      const badFormat = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/referral-codes',
+        headers: superHeader,
+        payload: { userId: riderOwner.userId, programId: riderProgramId, code: 'x!' },
+      });
+      assert.equal(badFormat.statusCode, 400, badFormat.payload);
+
+      // 3. Create manual Rider code via ops admin (referrals:write)
+      const createdRiderCode = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/referral-codes',
+        headers: opsHeader,
+        payload: {
+          userId: riderOwner.userId,
+          programId: riderProgramId,
+          code: 'rider_manual_10',
+          maxUses: 15,
+        },
+      });
+      assert.equal(createdRiderCode.statusCode, 201, createdRiderCode.payload);
+      const riderCodeRow = createdRiderCode.json().data;
+      assert.equal(riderCodeRow.code, 'RIDER_MANUAL_10');
+      assert.equal(riderCodeRow.maxUses, 15);
+
+      // Synced UserProfile.referralCode for Rider
+      const ownerProfile = await db().client.userProfile.findUnique({
+        where: { userId: riderOwner.userId },
+      });
+      assert.equal(ownerProfile?.referralCode, 'RIDER_MANUAL_10');
+
+      // 4. Prevent case-insensitive duplicate code & duplicate (userId, programId)
+      const dupCode = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/referral-codes',
+        headers: superHeader,
+        payload: {
+          userId: riderReferee.userId,
+          programId: riderProgramId,
+          code: 'RIDER_manual_10',
+        },
+      });
+      assert.equal(dupCode.statusCode, 409, dupCode.payload);
+
+      const dupUserProgram = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/referral-codes',
+        headers: superHeader,
+        payload: {
+          userId: riderOwner.userId,
+          programId: riderProgramId,
+          code: 'RIDER_ALT_CODE',
+        },
+      });
+      assert.equal(dupUserProgram.statusCode, 409, dupUserProgram.payload);
+
+      // 5. List eligible Driver owners endpoint & create manual Driver code
+      const ownersRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/referral-codes/owners?audience=DRIVER&search=DRV-MANUAL-01',
+        headers: opsHeader,
+      });
+      assert.equal(ownersRes.statusCode, 200, ownersRes.payload);
+      assert.equal(ownersRes.json().data.length, 1);
+      assert.equal(ownersRes.json().data[0].userId, driverOwner.userId);
+
+      const createdDriverCode = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/referral-codes',
+        headers: superHeader,
+        payload: {
+          userId: driverOwner.userId,
+          programId: driverProgramId,
+          code: 'DRV_VIP_500',
+          maxUses: 25,
+        },
+      });
+      assert.equal(createdDriverCode.statusCode, 201, createdDriverCode.payload);
+      const driverCodeRow = createdDriverCode.json().data;
+      assert.equal(driverCodeRow.code, 'DRV_VIP_500');
+
+      // 6. Verify referral usage & historical record creation against the manual rider code
+      const applyRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/referrals/rider/apply',
+        headers: { authorization: `Bearer ${riderReferee.accessToken}` },
+        payload: { code: 'rider_manual_10' },
+      });
+      assert.equal(applyRes.statusCode, 201, applyRes.payload);
+      const appliedReferralId = applyRes.json().data.referralId as string;
+
+      // 7. Non-SuperAdmin admin cannot edit existing referral code or program code
+      const opsEditCode = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/admin/referral-codes/${riderCodeRow.id}`,
+        headers: opsHeader,
+        payload: { code: 'UNAUTHORIZED_EDIT' },
+      });
+      assert.equal(opsEditCode.statusCode, 403, opsEditCode.payload);
+
+      const opsEditProgCode = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/admin/referral-programs/${driverProgramId}`,
+        headers: opsHeader,
+        payload: { code: 'UNAUTHORIZED_PROG' },
+      });
+      assert.equal(opsEditProgCode.statusCode, 403, opsEditProgCode.payload);
+
+      // 8. SuperAdmin CAN edit existing referral code and program code without breaking historical records
+      const superEditCode = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/admin/referral-codes/${riderCodeRow.id}`,
+        headers: superHeader,
+        payload: { code: 'RIDER_MANUAL_V2', maxUses: 30 },
+      });
+      assert.equal(superEditCode.statusCode, 200, superEditCode.payload);
+      assert.equal(superEditCode.json().data.code, 'RIDER_MANUAL_V2');
+      assert.equal(superEditCode.json().data.maxUses, 30);
+
+      const superEditProg = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/admin/referral-programs/${driverProgramId}`,
+        headers: superHeader,
+        payload: { code: 'DRIVER_REWARD_V2' },
+      });
+      assert.equal(superEditProg.statusCode, 200, superEditProg.payload);
+      assert.equal(superEditProg.json().data.code, 'DRIVER_REWARD_V2');
+      assert.equal(superEditProg.json().data.referrerReward, 500);
+      assert.equal(superEditProg.json().data.refereeReward, 200);
+
+      // Historical referral & rider profile stay intact after edit
+      const preservedReferral = await db().client.referral.findUniqueOrThrow({
+        where: { id: appliedReferralId },
+      });
+      assert.equal(preservedReferral.referralCodeId, riderCodeRow.id);
+      const updatedProfile = await db().client.userProfile.findUnique({
+        where: { userId: riderOwner.userId },
+      });
+      assert.equal(updatedProfile?.referralCode, 'RIDER_MANUAL_V2');
+    });
+  });
 });

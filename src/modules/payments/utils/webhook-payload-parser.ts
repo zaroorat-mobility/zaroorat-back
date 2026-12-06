@@ -8,7 +8,8 @@ export type GatewayWebhookPayload = Record<string, unknown> | null | undefined;
 export type WebhookPayment = Pick<
   ProviderPayment,
   'id' | 'orderId' | 'amountPaise' | 'currency' | 'status'
->;
+> &
+  Partial<Pick<ProviderPayment, 'feePaise' | 'taxPaise' | 'errorCode' | 'errorDescription'>>;
 
 export interface ParsedWebhookEvent {
   eventId: string | null;
@@ -28,6 +29,24 @@ export interface ParsedWebhookEvent {
   payment: WebhookPayment | null;
   /// Razorpay `order.paid` only: `payload.order.entity.amount_paid`.
   orderAmountPaidPaise?: number;
+  /// Razorpay `refund.*` event entity (`refund.created`, `refund.processed`, `refund.failed`).
+  refund?: {
+    id: string;
+    paymentId: string;
+    amountPaise: number;
+    currency: string;
+    status: string;
+  } | null;
+  /// Razorpay `payment.dispute.*` chargeback entity.
+  chargeback?: {
+    id: string;
+    paymentId: string;
+    amountPaise: number;
+    currency: string;
+    reasonCode: string | null;
+    status: string;
+    evidenceDueAt: Date | null;
+  } | null;
 }
 
 function pick(source: GatewayWebhookPayload, ...path: string[]): unknown {
@@ -66,13 +85,31 @@ function gatePayment(fields: {
   amount: unknown;
   currency: unknown;
   status: ProviderPaymentStatus | null;
+  fee?: unknown;
+  tax?: unknown;
+  errorCode?: unknown;
+  errorDescription?: unknown;
 }): WebhookPayment | null {
   const amountPaise = asMinorUnits(fields.amount);
   const currency = asCurrency(fields.currency);
   if (!fields.id || !fields.orderId || amountPaise === null || !currency || !fields.status) {
     return null;
   }
-  return { id: fields.id, orderId: fields.orderId, amountPaise, currency, status: fields.status };
+  const feePaise = asMinorUnits(fields.fee);
+  const taxPaise = asMinorUnits(fields.tax);
+  const errorCode = asNonEmptyString(fields.errorCode);
+  const errorDescription = asNonEmptyString(fields.errorDescription);
+  return {
+    id: fields.id,
+    orderId: fields.orderId,
+    amountPaise,
+    currency,
+    status: fields.status,
+    ...(feePaise !== null ? { feePaise } : {}),
+    ...(taxPaise !== null ? { taxPaise } : {}),
+    ...(errorCode !== null ? { errorCode } : {}),
+    ...(errorDescription !== null ? { errorDescription } : {}),
+  };
 }
 
 /// Both epoch-seconds and epoch-milliseconds arrive from different providers
@@ -137,6 +174,16 @@ export function parseStripeWebhook(payload: GatewayWebhookPayload): ParsedWebhoo
 const RAZORPAY_SUCCESS_EVENTS = new Set(['payment.captured', 'order.paid']);
 const RAZORPAY_FAILURE_EVENTS = new Set(['payment.failed']);
 
+const RAZORPAY_REFUND_EVENTS = new Set(['refund.created', 'refund.processed', 'refund.failed']);
+const RAZORPAY_DISPUTE_EVENTS = new Set([
+  'payment.dispute.created',
+  'payment.dispute.under_review',
+  'payment.dispute.action_required',
+  'payment.dispute.won',
+  'payment.dispute.lost',
+  'payment.dispute.closed',
+]);
+
 export function parseRazorpayWebhook(
   payload: GatewayWebhookPayload,
   eventIdHeader: string | null,
@@ -165,6 +212,10 @@ export function parseRazorpayWebhook(
     amount: entity('amount'),
     currency: entity('currency'),
     status,
+    fee: entity('fee'),
+    tax: entity('tax'),
+    errorCode: entity('error_code'),
+    errorDescription: entity('error_description'),
   });
   // `order.paid` must also carry a well-formed `amount_paid`, which the gate
   // compares with the expected amount.
@@ -172,18 +223,71 @@ export function parseRazorpayWebhook(
     eventType === 'order.paid'
       ? asMinorUnits(pick(payload, 'payload', 'order', 'entity', 'amount_paid'))
       : undefined;
+
+  let refund: ParsedWebhookEvent['refund'] = null;
+  if (RAZORPAY_REFUND_EVENTS.has(eventType)) {
+    const rEntity = (key: string) => pick(payload, 'payload', 'refund', 'entity', key);
+    const rfId = asNonEmptyString(rEntity('id'));
+    const rfPaymentId = asNonEmptyString(rEntity('payment_id'));
+    const rfAmount = asMinorUnits(rEntity('amount'));
+    const rfCurrency = asCurrency(rEntity('currency')) ?? 'INR';
+    const rfStatus = asNonEmptyString(rEntity('status')) ?? eventType.replace('refund.', '');
+    if (rfId && rfPaymentId && rfAmount !== null) {
+      refund = {
+        id: rfId,
+        paymentId: rfPaymentId,
+        amountPaise: rfAmount,
+        currency: rfCurrency,
+        status: rfStatus,
+      };
+    }
+  }
+
+  let chargeback: ParsedWebhookEvent['chargeback'] = null;
+  if (RAZORPAY_DISPUTE_EVENTS.has(eventType)) {
+    const dEntity = (key: string) => pick(payload, 'payload', 'dispute', 'entity', key);
+    const cbId = asNonEmptyString(dEntity('id'));
+    const cbPaymentId = asNonEmptyString(dEntity('payment_id')) ?? paymentId;
+    const cbAmount = asMinorUnits(dEntity('amount')) ?? asMinorUnits(entity('amount'));
+    const cbCurrency = asCurrency(dEntity('currency')) ?? asCurrency(entity('currency')) ?? 'INR';
+    const cbStatus =
+      asNonEmptyString(dEntity('status')) ?? eventType.replace('payment.dispute.', '');
+    const respondBySec = normaliseTimestamp(dEntity('respond_by'));
+    if (cbId && cbPaymentId && cbAmount !== null) {
+      chargeback = {
+        id: cbId,
+        paymentId: cbPaymentId,
+        amountPaise: cbAmount,
+        currency: cbCurrency,
+        reasonCode: asNonEmptyString(dEntity('reason_code')),
+        status: cbStatus,
+        evidenceDueAt: respondBySec ? new Date(respondBySec * 1000) : null,
+      };
+    }
+  }
+
   return {
     // Falls back to `orderId:paymentId` only when the header is missing
     // (e.g. a hand-built test payload) — a real Razorpay delivery always
     // carries the header, and this fallback is not itself a substitute for
     // the header's guarantee.
-    eventId: eventIdHeader ?? (orderId && paymentId ? `${orderId}:${paymentId}` : paymentId),
+    eventId:
+      eventIdHeader ??
+      (chargeback
+        ? `${chargeback.paymentId}:${chargeback.id}:${chargeback.status}`
+        : refund
+          ? `${refund.paymentId}:${refund.id}`
+          : orderId && paymentId
+            ? `${orderId}:${paymentId}`
+            : paymentId),
     eventType,
     intentReference: orderId,
-    gatewayTxnId: paymentId,
+    gatewayTxnId: paymentId ?? refund?.paymentId ?? chargeback?.paymentId ?? null,
     timestampSeconds: normaliseTimestamp(pick(payload, 'created_at')),
     outcome,
     payment: amountPaid === null ? null : payment,
     ...(amountPaid != null ? { orderAmountPaidPaise: amountPaid } : {}),
+    refund,
+    chargeback,
   };
 }

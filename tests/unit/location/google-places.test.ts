@@ -37,15 +37,7 @@ function stubFetch(status: number, body: unknown): Call[] {
   return calls;
 }
 
-const ENV_KEYS = [
-  'MAP_PROVIDER',
-  'GOOGLE_MAPS_API_KEY',
-  'GOOGLE_MAPS_CLIENT_SDK_KEY',
-  'MAPPLS_REST_API_KEY',
-  'MAPPLS_CLIENT_ID',
-  'MAPPLS_CLIENT_SECRET',
-  'MAPPLS_CLIENT_SDK_KEY',
-] as const;
+const ENV_KEYS = ['MAP_PROVIDER', 'GOOGLE_MAPS_API_KEY', 'GOOGLE_MAPS_CLIENT_SDK_KEY'] as const;
 const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
 
 before(() => {
@@ -342,6 +334,30 @@ describe('MapProviderService place search', () => {
       () => service.getPlaceDetails('ChIJphoenix', 'google'),
       MapProviderAuthError,
     );
+  });
+
+  it('replaces a cached startup Google provider when Admin Panel settings change the API key', async () => {
+    const calls = stubFetch(200, { suggestions: [] });
+    let storedKey = 'new-admin-key-1';
+    const systemSettingService = {
+      getCategorySettings: async () =>
+        new Map([
+          [MAP_SETTING_KEYS.PRIMARY_PROVIDER, { value: 'google', isSecret: false, version: 1 }],
+          [MAP_SETTING_KEYS.GOOGLE_API_KEY, { value: storedKey, isSecret: true, version: 1 }],
+        ]),
+    };
+
+    const service = new MapProviderService({
+      providersRegistry: { google: new GoogleMapsProvider({ apiKey: 'stale-startup-env-key' }) },
+      systemSettingService: systemSettingService as never,
+    });
+
+    await service.autocomplete('pune', PUNE);
+    assert.equal(calls[0]?.headers['X-Goog-Api-Key'], 'new-admin-key-1');
+
+    storedKey = 'rotated-admin-key-2';
+    await service.autocomplete('pune', PUNE);
+    assert.equal(calls[1]?.headers['X-Goog-Api-Key'], 'rotated-admin-key-2');
   });
 });
 

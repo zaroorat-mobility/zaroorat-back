@@ -4,6 +4,7 @@ import { Prisma, type ReferralProgramAudience } from '../../../../generated/pris
 import { lockForAudit, recordAdminAction, type AuditActor } from '../../audit/index.js';
 import { generateUniqueCode } from '../code/code.util.js';
 import {
+  ReferralCodeForbiddenError,
   ReferralProgramConflictError,
   ReferralProgramNotFoundError,
   ReferralMilestoneNotFoundError,
@@ -232,14 +233,27 @@ export class AdminReferralProgramService {
     });
 
     let code = body.code?.trim().toUpperCase();
-    if (!code) code = generateUniqueCode(body.name, audience === 'DRIVER' ? 'DREF' : 'REF');
-    const existing = await this.databaseService.client.referralProgram.findUnique({
-      where: { code },
-    });
-    if (existing) {
-      if (body.code)
+    if (code) {
+      const existing = await this.databaseService.client.referralProgram.findFirst({
+        where: { code: { equals: code, mode: 'insensitive' } },
+      });
+      if (existing) {
         throw new ReferralProgramConflictError(`Program code "${code}" already exists`);
-      code = generateUniqueCode(body.name, audience === 'DRIVER' ? 'DREF' : 'REF');
+      }
+    } else {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const candidate = generateUniqueCode(body.name, audience === 'DRIVER' ? 'DREF' : 'REF');
+        const clash = await this.databaseService.client.referralProgram.findFirst({
+          where: { code: { equals: candidate, mode: 'insensitive' } },
+        });
+        if (!clash) {
+          code = candidate;
+          break;
+        }
+      }
+      if (!code) {
+        throw new ReferralProgramConflictError('Unable to allocate a unique program code');
+      }
     }
 
     // FR-026 / BD-7. One active program per audience.
@@ -288,7 +302,12 @@ export class AdminReferralProgramService {
     });
   }
 
-  async update(id: string, body: UpdateProgramBody, actor: AuditActor): Promise<ProgramDto> {
+  async update(
+    id: string,
+    body: UpdateProgramBody,
+    actor: AuditActor,
+    options: { isSuperAdmin?: boolean } = {},
+  ): Promise<ProgramDto> {
     return this.databaseService.transactionManager.execute(async (tx) => {
       await lockForAudit(tx, 'referral_programs', id);
       const existing = await tx.referralProgram.findUnique({ where: { id } });
@@ -309,10 +328,22 @@ export class AdminReferralProgramService {
         isActive: body.isActive ?? existing.isActive,
       });
 
-      if (body.code) {
-        const code = body.code.trim().toUpperCase();
-        const clash = await tx.referralProgram.findFirst({ where: { code, id: { not: id } } });
-        if (clash) throw new ReferralProgramConflictError(`Program code "${code}" already exists`);
+      let nextCode: string | undefined;
+      if (body.code !== undefined) {
+        nextCode = body.code.trim().toUpperCase();
+        if (nextCode !== existing.code) {
+          if (options.isSuperAdmin === false) {
+            throw new ReferralCodeForbiddenError(
+              'SuperAdmin (system_admin) permissions are required to edit an existing program code',
+            );
+          }
+          const clash = await tx.referralProgram.findFirst({
+            where: { code: { equals: nextCode, mode: 'insensitive' }, id: { not: id } },
+          });
+          if (clash) {
+            throw new ReferralProgramConflictError(`Program code "${nextCode}" already exists`);
+          }
+        }
       }
 
       const willBeActive = body.isActive ?? existing.isActive;
@@ -323,7 +354,7 @@ export class AdminReferralProgramService {
       const row = await tx.referralProgram.update({
         where: { id },
         data: {
-          ...(body.code !== undefined ? { code: body.code.trim().toUpperCase() } : {}),
+          ...(nextCode !== undefined ? { code: nextCode } : {}),
           ...(body.name !== undefined ? { name: body.name } : {}),
           ...(body.audience !== undefined ? { audience: body.audience } : {}),
           ...(body.referrerReward !== undefined ? { referrerReward: body.referrerReward } : {}),

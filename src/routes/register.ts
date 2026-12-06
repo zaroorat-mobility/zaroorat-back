@@ -19,7 +19,12 @@ import { appConfigRoutes } from '@modules/app-config';
 import { supportRoutes } from '@modules/support';
 import { notificationInboxRoutes } from '@modules/notifications';
 import { promotionRoutes } from '@modules/promotions/routes/promotion.routes.js';
-import { fiscalDocumentDownloadRoutes, rideFiscalDocumentRoutes } from '@modules/pricing';
+import {
+  fiscalDocumentDownloadRoutes,
+  outstationCatalogRoutes,
+  rentalCatalogRoutes,
+  rideFiscalDocumentRoutes,
+} from '@modules/pricing';
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
   await app.register(healthRoute, { prefix: '/api/v1' });
@@ -46,6 +51,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   await app.register(supportRoutes, { prefix: '/api/v1/support' });
   await app.register(notificationInboxRoutes, { prefix: '/api/v1/notifications' });
   await app.register(promotionRoutes, { prefix: '/api/v1/promotions' });
+  await app.register(rentalCatalogRoutes, { prefix: '/api/v1/rentals' });
+  await app.register(outstationCatalogRoutes, { prefix: '/api/v1/outstation' });
   // Admin routes declare domain-scoped bare paths (`/drivers/:id/verify`,
   // `/payments/payouts`, `/surge-zones`). Mounted at `/api/v1` those would
   // collide with the real drivers/vehicles/payments modules above and expose

@@ -13,7 +13,8 @@ export type GateProvider =
   | { kind: 'unknown' }
   | {
       kind: 'payment';
-      payment: Pick<ProviderPayment, 'id' | 'orderId' | 'amountPaise' | 'currency' | 'status'>;
+      payment: Pick<ProviderPayment, 'id' | 'orderId' | 'amountPaise' | 'currency' | 'status'> &
+        Partial<Pick<ProviderPayment, 'feePaise' | 'taxPaise' | 'errorCode' | 'errorDescription'>>;
       /// `order.paid` only: `payload.order.entity.amount_paid`, which must also
       /// equal the expected amount.
       orderAmountPaidPaise?: number;

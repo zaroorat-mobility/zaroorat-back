@@ -4,6 +4,7 @@ export interface SegmentRules {
   cityCodes?: string[];
   vehicleTypeIds?: string[];
   firstRideOnly?: boolean;
+  maxEligibleRides?: number | null;
   userIds?: string[];
 }
 
@@ -26,6 +27,7 @@ export interface ResolvedPromo {
   minFare: number;
   couponId: string | null;
   discountAmount: number;
+  campaignIds?: string[];
 }
 
 export interface PromoQuoteResult {
@@ -48,6 +50,7 @@ export interface ClientPromotionView {
   applicableCity: string | null;
   applicableVehicleType: string | null;
   firstRideOnly: boolean;
+  maxEligibleRides: number | null;
   validFrom: string;
   validTo: string;
   isCoupon: boolean;

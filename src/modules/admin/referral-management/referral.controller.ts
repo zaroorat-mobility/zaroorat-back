@@ -4,12 +4,15 @@ import { AdminReferralProgramService } from './program/program.service.js';
 import { AdminReferralCodeService } from './code/code.service.js';
 import { AdminReferralHistoryService } from './history/history.service.js';
 import {
+  createCodeBodySchema,
   createMilestoneBodySchema,
   createProgramBodySchema,
   idParamSchema,
+  listCodeOwnersQuerySchema,
   listCodesQuerySchema,
   listProgramsQuerySchema,
   listReferralsQuerySchema,
+  updateCodeBodySchema,
   updateMilestoneBodySchema,
   updateProgramBodySchema,
 } from './schemas.js';
@@ -41,7 +44,12 @@ export class AdminReferralController {
   async updateProgram(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
     const body = updateProgramBodySchema.parse(req.body ?? {});
-    reply.send({ data: await this.adminReferralProgramService.update(id, body, auditActor(req)) });
+    const isSuperAdmin = req.auth?.roles.includes('system_admin') ?? false;
+    reply.send({
+      data: await this.adminReferralProgramService.update(id, body, auditActor(req), {
+        isSuperAdmin,
+      }),
+    });
   }
 
   async activateProgram(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -87,6 +95,31 @@ export class AdminReferralController {
   async listCodes(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const query = listCodesQuerySchema.parse(req.query);
     reply.send(await this.adminReferralCodeService.list(query));
+  }
+
+  async listCodeOwners(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = listCodeOwnersQuerySchema.parse(req.query);
+    reply.send({ data: await this.adminReferralCodeService.listOwners(query) });
+  }
+
+  async getCode(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = idParamSchema.parse(req.params);
+    reply.send({ data: await this.adminReferralCodeService.getById(id) });
+  }
+
+  async createCode(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const body = createCodeBodySchema.parse(req.body ?? {});
+    reply.status(201).send({
+      data: await this.adminReferralCodeService.create(body, auditActor(req)),
+    });
+  }
+
+  async updateCode(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = idParamSchema.parse(req.params);
+    const body = updateCodeBodySchema.parse(req.body ?? {});
+    reply.send({
+      data: await this.adminReferralCodeService.update(id, body, auditActor(req)),
+    });
   }
 
   async activateCode(req: FastifyRequest, reply: FastifyReply): Promise<void> {

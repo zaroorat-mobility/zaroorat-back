@@ -40,12 +40,14 @@ const SCHEDULES_BEFORE_S9: Record<string, string> = {
   'driver-doc-expiration': 'drivers-maintenance',
   'payment-reconciliation': 'payments-maintenance',
   'payment-intent-reconciliation': 'payments-maintenance',
+  'payment-provider-sweep': 'payments-maintenance',
   'refund-reconciliation': 'payments-maintenance',
   'payment-collection-sweep': 'payments-maintenance',
   'payment-receivable-writeoff': 'payments-maintenance',
   'driver-settlement': 'payments-maintenance',
   'referral-pending-reward-sweep': 'payments-maintenance',
   'subscription-expiry': 'subscriptions-maintenance',
+  'subscription-reconciliation': 'subscriptions-maintenance',
   'notification-reconciliation': 'notifications-maintenance',
 };
 const HANDLERS_BEFORE_S9: Record<string, string> = {
@@ -60,12 +62,14 @@ const HANDLERS_BEFORE_S9: Record<string, string> = {
   'driver-doc-expiration': 'docExpirationJob',
   'payment-reconciliation': 'reconciliationJob',
   'payment-intent-reconciliation': 'paymentIntentReconciliationJob',
+  'payment-provider-sweep': 'providerSweepJob',
   'refund-reconciliation': 'refundReconciliationJob',
   'payment-collection-sweep': 'collectionSweepJob',
   'payment-receivable-writeoff': 'receivableWriteOffJob',
   'driver-settlement': 'settlementJob',
   'referral-pending-reward-sweep': 'referralPendingRewardSweepJob',
   'subscription-expiry': 'subscriptionExpiryJob',
+  'subscription-reconciliation': 'subscriptionReconciliationJob',
   'notification-reconciliation': 'notificationReconciliationJob',
 };
 

@@ -1,8 +1,12 @@
+import { randomBytes } from 'node:crypto';
+import { container } from '@core/di';
 import { DatabaseService, TransactionManager } from '@core/database';
+import type { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import type { TransactionClient } from '@core/database/TransactionManager';
 import type { User, UserRoleAssignment, Role } from '@core/database/types';
 import {
   END_USER_ROLE_SLUGS,
+  SYSTEM_ADMIN_ROLE_SLUG,
   type StaffRoleSlug,
   isAssignableStaffRoleSlug,
   isStaffRoleSlug,
@@ -14,9 +18,17 @@ import type { AuthService } from '@modules/auth/services/auth.service.js';
 import type { SessionService } from '@modules/auth/services/session/session.service.js';
 import type { EpochService } from '@modules/auth/services/token/epoch.service.js';
 import { hashPassword } from '@modules/auth/utils/password.js';
+import { room, type RealtimeGateway } from '@modules/realtime/index.js';
 import { UserProfileRepository } from '@modules/users/repositories/user-profile.repository.js';
 import { recordAdminAction, type AuditActor } from '../audit/index.js';
-import { StaffConflictError, StaffForbiddenError, StaffNotFoundError } from './staff.errors.js';
+import type { AdminRbacService } from '../rbac-management/rbac.service.js';
+import type { StaffInviteNotificationSummary, StaffInviteService } from './staff-invite.service.js';
+import {
+  StaffConflictError,
+  StaffForbiddenError,
+  StaffNotFoundError,
+  StaffValidationError,
+} from './staff.errors.js';
 import type { CreateStaffBody, ListStaffQuery, UpdateStaffBody } from './staff.schemas.js';
 
 type StaffUserRow = User & {
@@ -73,7 +85,14 @@ export class AdminStaffService {
     private readonly authService: AuthService,
     private readonly sessionService: SessionService,
     private readonly epochService: EpochService,
+    private readonly staffInviteService: StaffInviteService,
+    private readonly adminRbacService: AdminRbacService,
+    private readonly realtimeGateway?: RealtimeGateway,
   ) {}
+
+  async listAssignableRoles() {
+    return this.adminRbacService.listRoles();
+  }
 
   async list(query: ListStaffQuery): Promise<{
     data: StaffUserDto[];
@@ -104,7 +123,11 @@ export class AdminStaffService {
     return this.toDto(row);
   }
 
-  async create(input: CreateStaffBody, actor: AuditActor): Promise<StaffUserDto> {
+  async create(
+    input: CreateStaffBody,
+    actor: AuditActor,
+    portalBaseUrl?: string,
+  ): Promise<StaffUserDto & { notification?: StaffInviteNotificationSummary }> {
     const emailTaken = await this.userRepository.findActiveByEmail(input.email);
     if (emailTaken) throw new StaffConflictError('That email is already in use');
     const phoneTaken = await this.userRepository.findActiveByPhone(input.phoneNumber);
@@ -115,16 +138,23 @@ export class AdminStaffService {
     }
     const role = await this.roleRepository.findBySlug(input.role);
     if (!role) throw new StaffConflictError(`Unknown staff role '${input.role}'`);
+    if (input.password) {
+      await this.assertPasswordPolicy(input.password);
+    }
+
+    // Never leave an account without a strong hash: if created via invite-link flow,
+    // seal it with an unguessable internal random credential until setup-password completes.
+    const rawCredential = input.password ?? randomBytes(48).toString('hex');
 
     const created = await this.transactionManager.execute(async (tx) => {
       const user = await this.userRepository.create(
         {
           phoneNumber: input.phoneNumber,
           email: input.email,
-          passwordHash: hashPassword(input.password),
+          passwordHash: hashPassword(rawCredential),
           status: 'ACTIVE',
           isPhoneVerified: true,
-          isEmailVerified: true,
+          isEmailVerified: Boolean(input.password),
         },
         tx,
       );
@@ -145,18 +175,79 @@ export class AdminStaffService {
         entityType: 'staff_user',
         entityId: user.id,
         summary: `Staff account created with role ${role.slug}`,
-        after: { roles: [role.slug], status: 'ACTIVE' },
+        after: {
+          roles: [role.slug],
+          status: 'ACTIVE',
+          setupMode: input.password ? 'temporary_password' : 'invite_link',
+        },
         result: 'SUCCESS',
       });
       return user.id;
     });
 
-    return this.getById(created);
+    const dto = await this.getById(created);
+    const notification = await this.staffInviteService.sendNewAdminNotifications({
+      userId: dto.id,
+      fullName: dto.name,
+      email: dto.email,
+      phoneNumber: dto.phone,
+      roleSlug: role.slug,
+      roleName: role.name,
+      ...(portalBaseUrl ? { portalBaseUrl } : {}),
+    });
+
+    return { ...dto, notification };
+  }
+
+  async resendInvite(
+    id: string,
+    actor: AuditActor,
+    portalBaseUrl?: string,
+  ): Promise<StaffInviteNotificationSummary> {
+    const row = await this.findStaffRow(id);
+    if (!row || !row.email) throw new StaffNotFoundError();
+    const roleSlug = pickStaffRole(staffRoleSlugs(row)) ?? 'admin';
+    const role = await this.roleRepository.findBySlug(roleSlug);
+
+    const notification = await this.staffInviteService.sendNewAdminNotifications({
+      userId: row.id,
+      fullName: displayName(row.profile, row.email),
+      email: row.email,
+      phoneNumber: row.phoneNumber,
+      roleSlug,
+      roleName: role?.name ?? roleSlug,
+      ...(portalBaseUrl ? { portalBaseUrl } : {}),
+    });
+
+    await this.transactionManager.execute(async (tx) => {
+      await recordAdminAction(tx, {
+        ...actor,
+        action: 'UPDATE',
+        entityType: 'staff_user',
+        entityId: row.id,
+        summary: `Password setup link re-sent to ${row.email}`,
+        after: {
+          setupLinkIssued: notification.setupLinkIssued,
+          emailSent: notification.emailSent,
+          smsSent: notification.smsSent,
+        },
+        result: 'SUCCESS',
+      });
+    });
+
+    return notification;
   }
 
   async update(id: string, input: UpdateStaffBody, actor: AuditActor): Promise<StaffUserDto> {
     const row = await this.findStaffRow(id);
     if (!row) throw new StaffNotFoundError();
+    const previousStaffRoles = staffRoleSlugs(row);
+    if (previousStaffRoles.includes(SYSTEM_ADMIN_ROLE_SLUG)) {
+      const actorRoles = await this.roleRepository.findActiveRoleSlugs(actor.actorId);
+      if (!actorRoles.includes(SYSTEM_ADMIN_ROLE_SLUG)) {
+        throw new StaffForbiddenError('Super Admin accounts can only be modified by a Super Admin');
+      }
+    }
 
     if (input.email && input.email !== row.email) {
       const emailTaken = await this.userRepository.findActiveByEmail(input.email);
@@ -181,9 +272,11 @@ export class AdminStaffService {
       throw new StaffConflictError(`Unknown staff role '${input.role}'`);
     }
 
-    const previousStaffRoles = staffRoleSlugs(row);
     const roleChanges = !!nextRole && pickStaffRole(previousStaffRoles) !== nextRole.slug;
     const passwordReset = !!input.password;
+    if (input.password) {
+      await this.assertPasswordPolicy(input.password);
+    }
     // Either change retires every access token the user holds (invalidateTokens).
     const invalidates = roleChanges || passwordReset;
     const changedFields = [
@@ -224,20 +317,24 @@ export class AdminStaffService {
       }
 
       if (roleChanges && nextRole) {
-        // Through AuthService, so this change publishes account.role.* like every other
-        // role change, and EpochInvalidationConsumer retires stale claims durably.
+        // AdminStaffService invalidates the epoch atomically inside and right after
+        // the transaction, so the outbox consumer skips a delayed second bump.
         for (const slug of previousStaffRoles) {
           await this.authService.revokeRoleInTransaction(
             id,
             slug,
-            { revokedBy: actor.actorId, reason: 'staff_role_changed' },
+            {
+              revokedBy: actor.actorId,
+              reason: 'staff_role_changed',
+              epochAlreadyInvalidated: true,
+            },
             tx,
           );
         }
         await this.authService.grantRoleInTransaction(
           id,
           nextRole.slug,
-          { grantedBy: actor.actorId },
+          { grantedBy: actor.actorId, epochAlreadyInvalidated: true },
           tx,
         );
       }
@@ -271,7 +368,15 @@ export class AdminStaffService {
     });
 
     // After commit: retires a token refreshed between the two bumps with pre-change roles.
-    if (invalidates) await this.invalidateTokens(id);
+    if (invalidates) {
+      await this.invalidateTokens(id);
+      if (roleChanges && nextRole) {
+        this.realtimeGateway?.emitAccessChangedToUser(id, {
+          reason: 'role_changed',
+          roleSlug: nextRole.slug,
+        });
+      }
+    }
     return this.getById(id);
   }
 
@@ -282,13 +387,22 @@ export class AdminStaffService {
     const row = await this.findStaffRow(id);
     if (!row) throw new StaffNotFoundError();
     const previousStaffRoles = staffRoleSlugs(row);
+    if (previousStaffRoles.includes(SYSTEM_ADMIN_ROLE_SLUG)) {
+      throw new StaffForbiddenError(
+        'Super Admin accounts cannot be deleted from panel user management',
+      );
+    }
 
     await this.transactionManager.execute(async (tx: TransactionClient) => {
       for (const slug of previousStaffRoles) {
         await this.authService.revokeRoleInTransaction(
           id,
           slug,
-          { revokedBy: actor.actorId, reason: 'staff_removed' },
+          {
+            revokedBy: actor.actorId,
+            reason: 'staff_removed',
+            epochAlreadyInvalidated: true,
+          },
           tx,
         );
       }
@@ -313,6 +427,8 @@ export class AdminStaffService {
     });
 
     await this.invalidateTokens(id);
+    this.realtimeGateway?.emitAccessChangedToUser(id, { reason: 'account_removed' });
+    this.realtimeGateway?.disconnectRooms(room.user(id));
   }
 
   /// Retires every access token the user holds by bumping their epoch, which
@@ -321,6 +437,30 @@ export class AdminStaffService {
   /// written aborts the change instead of leaving old claims valid (fail closed); and
   /// after commit, so a token refreshed between the two, whose roles were read before
   /// the change committed, is retired too.
+  private async assertPasswordPolicy(password: string): Promise<void> {
+    let minLen = 8;
+    try {
+      if (container.hasRegistration('systemSettingService')) {
+        const raw = await container
+          .resolve<SystemSettingService>('systemSettingService')
+          .getSettingValue('security.policy');
+        if (raw) {
+          const parsed = JSON.parse(raw) as { passwordMinLength?: unknown };
+          if (typeof parsed.passwordMinLength === 'number' && parsed.passwordMinLength >= 8) {
+            minLen = Math.floor(parsed.passwordMinLength);
+          }
+        }
+      }
+    } catch {
+      // Safe fallback to schema minimum 8 when DI/DB is unavailable
+    }
+    if (password.length < minLen) {
+      throw new StaffValidationError(
+        `Password must be at least ${minLen} characters per platform security policy`,
+      );
+    }
+  }
+
   private async invalidateTokens(userId: string): Promise<void> {
     await this.epochService.bump(userId);
   }

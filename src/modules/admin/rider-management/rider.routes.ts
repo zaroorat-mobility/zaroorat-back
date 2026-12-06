@@ -7,6 +7,10 @@ export async function adminRiderRoutes(fastify: FastifyInstance): Promise<void> 
   const canRead = { preHandler: fastify.authorize({ permissions: ['riders:read'] }) };
   const canWrite = { preHandler: fastify.authorize({ permissions: ['riders:write'] }) };
 
+  fastify.get('/riders/overview', canRead, (req, reply) => controller.overview(req, reply));
+  fastify.get('/riders/deletion-requests', canRead, (req, reply) =>
+    controller.listDeletionRequests(req, reply),
+  );
   fastify.get('/riders', canRead, (req, reply) => controller.list(req, reply));
   fastify.get('/riders/:id', canRead, (req, reply) => controller.getById(req, reply));
   fastify.post('/riders/:id/suspend', canWrite, (req, reply) => controller.suspend(req, reply));
