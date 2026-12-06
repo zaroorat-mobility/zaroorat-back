@@ -6,8 +6,8 @@ export type IntegrationHealthStatus = 'HEALTHY' | 'WARNING' | 'CRITICAL' | 'DOWN
 export type PaymentGatewayName = 'mock' | 'razorpay' | 'stripe';
 export type PaymentEnvironment = 'sandbox' | 'live';
 export type SmsProviderName = 'mock' | 'airtel';
-export type PushProviderName = 'mock';
-export type EmailProviderName = 'smtp';
+export type PushProviderName = 'mock' | 'fcm';
+export type EmailProviderName = 'smtp' | 'mock';
 
 export interface PaymentProviderView {
   enabled: boolean;
@@ -28,7 +28,13 @@ export interface PaymentSettingsView {
   /// created with (`PaymentIntent.gateway`), unaffected by a later change here.
   activeProvider: PaymentGatewayName;
   providers: {
-    razorpay: PaymentProviderView & { keyId: string; keySecret: string; webhookSecret: string };
+    razorpay: PaymentProviderView & {
+      keyId: string;
+      keySecret: string;
+      webhookSecret: string;
+      previousWebhookSecret: string;
+      previousWebhookSecretExpiresAt: string | null;
+    };
     stripe: PaymentProviderView & { secretKey: string; webhookSecret: string };
   };
   /// The company email sent with every driver payment ('' = not set) and the
@@ -36,6 +42,7 @@ export interface PaymentSettingsView {
   driverPayments: {
     checkoutEmail: string;
     methods: { netbanking: boolean; wallet: boolean; card: boolean };
+    pilotDriverIds: string[];
   };
 }
 
@@ -52,6 +59,8 @@ export interface UpdatePaymentSettingsBody {
       keyId?: string;
       keySecret?: string;
       webhookSecret?: string;
+      previousWebhookSecret?: string;
+      previousWebhookSecretExpiresAt?: string | null;
     };
     stripe?: {
       enabled?: boolean;
@@ -64,6 +73,7 @@ export interface UpdatePaymentSettingsBody {
     /// '' clears it, which blocks driver payments until one is set again.
     checkoutEmail?: string;
     methods?: { netbanking?: boolean; wallet?: boolean; card?: boolean };
+    pilotDriverIds?: string[];
   };
   expectedVersion?: number;
 }
@@ -186,7 +196,5 @@ export interface MapClientConfigView {
   primaryProvider: string;
   providers: {
     google: MapClientConfigProviderView;
-    mappls: MapClientConfigProviderView;
-    ola?: MapClientConfigProviderView;
   };
 }

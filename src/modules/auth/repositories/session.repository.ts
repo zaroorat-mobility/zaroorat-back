@@ -88,6 +88,37 @@ export class SessionRepository extends BaseRepository {
     });
     return count;
   }
+  async revokeMatchingAdminSessions(
+    userId: string,
+    sessionCreatedAt: Date,
+    revokedAt: Date = new Date(),
+    tx?: TransactionClient,
+  ): Promise<number> {
+    const windowMs = 10_000;
+    const { count } = await (tx ?? this.client).adminSession.updateMany({
+      where: {
+        userId,
+        revokedAt: null,
+        startedAt: {
+          gte: new Date(sessionCreatedAt.getTime() - windowMs),
+          lte: new Date(sessionCreatedAt.getTime() + windowMs),
+        },
+      },
+      data: { revokedAt },
+    });
+    return count;
+  }
+  async revokeAllAdminSessionsByUser(
+    userId: string,
+    revokedAt: Date = new Date(),
+    tx?: TransactionClient,
+  ): Promise<number> {
+    const { count } = await (tx ?? this.client).adminSession.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt },
+    });
+    return count;
+  }
   async touchLastSeen(id: string, at: Date = new Date()): Promise<void> {
     await this.client.userSession.update({ where: { id }, data: { lastSeenAt: at } });
   }

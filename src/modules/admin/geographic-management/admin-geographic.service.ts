@@ -765,12 +765,6 @@ export class AdminGeographicService {
     Array<{ id: string; code: string; name: string; state: string | null; isActive: boolean }>
   > {
     const { data } = await this.listCities({ activeOnly: true });
-    if (data.length === 0) {
-      return [
-        { id: 'GLOBAL', code: 'GLOBAL', name: 'All cities (global)', state: null, isActive: true },
-        { id: 'SGR', code: 'SGR', name: 'Srinagar', state: 'Jammu & Kashmir', isActive: true },
-      ];
-    }
     return data.map((c) => ({
       id: c.id,
       code: c.code,

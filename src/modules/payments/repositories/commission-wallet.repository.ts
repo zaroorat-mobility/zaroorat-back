@@ -15,6 +15,17 @@ export class CommissionWalletRepository {
     tx?: TransactionClient,
   ): Promise<DriverCommissionWallet> {
     const client = tx ?? this.db.client;
+    if (typeof (client.driverCommissionWallet as { upsert?: unknown }).upsert === 'function') {
+      return client.driverCommissionWallet.upsert({
+        where: { driverId },
+        update: {},
+        create: {
+          driverId,
+          balance: new Decimal(0),
+          currency: 'INR',
+        },
+      });
+    }
     const existing = await client.driverCommissionWallet.findUnique({ where: { driverId } });
     if (existing) return existing;
     return client.driverCommissionWallet.create({

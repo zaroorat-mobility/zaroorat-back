@@ -9,6 +9,7 @@ export interface LedgerItemInput {
   accountRefId?: string | null;
   direction: 'DEBIT' | 'CREDIT';
   amount: Decimal;
+  currency?: string;
   referenceType?: string | null;
   referenceId?: string | null;
   description?: string | null;
@@ -20,17 +21,21 @@ export class LedgerRepository {
     tx: TransactionClient,
     customGroupUuid?: string,
   ): Promise<PaymentLedgerEntry[]> {
-    let debitSum = new Decimal(0);
-    let creditSum = new Decimal(0);
+    const totalsByCurrency = new Map<string, { debit: Decimal; credit: Decimal }>();
     for (const item of items) {
+      const ccy = item.currency ?? 'INR';
+      const entry = totalsByCurrency.get(ccy) ?? { debit: new Decimal(0), credit: new Decimal(0) };
       if (item.direction === 'DEBIT') {
-        debitSum = debitSum.add(item.amount);
+        entry.debit = entry.debit.add(item.amount);
       } else {
-        creditSum = creditSum.add(item.amount);
+        entry.credit = entry.credit.add(item.amount);
       }
+      totalsByCurrency.set(ccy, entry);
     }
-    if (!debitSum.equals(creditSum)) {
-      throw new LedgerImbalanceError(debitSum.toNumber(), creditSum.toNumber());
+    for (const { debit, credit } of totalsByCurrency.values()) {
+      if (!debit.equals(credit)) {
+        throw new LedgerImbalanceError(debit.toNumber(), credit.toNumber());
+      }
     }
     const groupUuid = customGroupUuid ?? randomUUID();
     const created: PaymentLedgerEntry[] = [];
@@ -42,7 +47,7 @@ export class LedgerRepository {
           accountRefId: item.accountRefId ?? null,
           direction: item.direction,
           amount: item.amount,
-          currency: 'INR',
+          currency: item.currency ?? 'INR',
           referenceType: item.referenceType ?? null,
           referenceId: item.referenceId ?? null,
           description: item.description ?? null,

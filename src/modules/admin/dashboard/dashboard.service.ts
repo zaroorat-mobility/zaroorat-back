@@ -3,6 +3,7 @@ import { redis } from '@core/cache/client.js';
 import { geoConfig, realtimeConfig } from '@config';
 import { allManagedQueues, resolveQueue } from '../../../jobs/queues/index.js';
 import type { RealtimeGateway } from '@modules/realtime/index.js';
+import { resolveVehicleTypeMapIconUrl } from '@modules/vehicles';
 import { LIVE_RIDE_STATUSES } from '@modules/rides/constants/ride.constants.js';
 import type { Prisma } from '../../../generated/prisma/index.js';
 import {
@@ -17,10 +18,18 @@ import {
   DashboardActivityItemDto,
   DashboardActivityType,
   DashboardHealthDto,
+  DashboardMapOverlaysDto,
+  DashboardMapZoneOverlayDto,
+  DashboardHeatmapPointDto,
   GpsFreshness,
 } from './dashboard.dto.js';
 import { calculateFinancials, calculatePercentageChange } from './financial.calculator.js';
-import { REPORTING_TIME_ZONE, comparisonWindows, istDateKey } from './dashboard.periods.js';
+import {
+  REPORTING_TIME_ZONE,
+  comparisonWindows,
+  istDateKey,
+  resolvePeriodWindows,
+} from './dashboard.periods.js';
 import {
   aggregateHealth,
   probeGps,
@@ -33,7 +42,10 @@ import {
   type ActivityCursor,
   type ActivityQuery,
   type ActivitySource,
+  type DateRangeQuery,
+  type FinancialAnalyticsQuery,
   type LiveDriversQuery,
+  type MapOverlaysQuery,
 } from './dashboard.schemas.js';
 
 export interface DashboardLiveStatsDto {
@@ -49,8 +61,7 @@ export interface DashboardEarningStatDto {
   platformRevenue: number;
   earnings: number; // backward-compatibility alias for platformRevenue
   rideCommission: number;
-  subscriptionRevenue: number;
-  platformFees: number;
+  gstAmount: number;
   grossRideValue: number;
   ridesCount: number;
 }
@@ -151,12 +162,56 @@ function vehicleModeWhere(mode: VehicleMode): Prisma.DriverWhereInput {
 function afterCursor(
   cursor: ActivityCursor | null,
   source: ActivitySource,
-  field: 'createdAt' | 'approvedAt',
+  field: 'createdAt' | 'approvedAt' | 'updatedAt',
 ): Record<string, unknown> {
   if (!cursor) return {};
   if (source < cursor.source) return { [field]: { lte: cursor.at } };
   if (source > cursor.source) return { [field]: { lt: cursor.at } };
   return { OR: [{ [field]: { lt: cursor.at } }, { [field]: cursor.at, id: { lt: cursor.rawId } }] };
+}
+
+function dateRangeWhere(
+  range: { currentStart: Date; bucketEnd: Date } | null,
+  field: 'createdAt' | 'approvedAt' | 'updatedAt',
+): Record<string, unknown> {
+  if (!range) return {};
+  return { [field]: { gte: range.currentStart, lt: range.bucketEnd } };
+}
+
+function parseGeoJsonPaths(geojson: string | null): Array<Array<{ lat: number; lng: number }>> {
+  if (!geojson) return [];
+  try {
+    const parsed = JSON.parse(geojson) as {
+      type?: string;
+      coordinates?: unknown;
+    };
+    if (parsed.type === 'Polygon' && Array.isArray(parsed.coordinates)) {
+      const rings = parsed.coordinates as number[][][];
+      return rings
+        .filter((ring) => Array.isArray(ring) && ring.length >= 3)
+        .map((ring) =>
+          ring
+            .filter((pt) => Array.isArray(pt) && pt.length >= 2)
+            .map(([lng, lat]) => ({ lat: Number(lat), lng: Number(lng) })),
+        )
+        .filter((ring) => ring.length >= 3);
+    }
+    if (parsed.type === 'MultiPolygon' && Array.isArray(parsed.coordinates)) {
+      const polys = parsed.coordinates as number[][][][];
+      return polys
+        .map((poly) => poly?.[0] ?? [])
+        .filter((ring) => Array.isArray(ring) && ring.length >= 3)
+        .map((ring) =>
+          ring
+            .filter((pt) => Array.isArray(pt) && pt.length >= 2)
+            .map(([lng, lat]) => ({ lat: Number(lat), lng: Number(lng) })),
+        )
+        .filter((ring) => ring.length >= 3);
+    }
+  } catch {
+    return [];
+  }
+  return [];
 }
 
 function compareActivity(a: DashboardActivityItemDto, b: DashboardActivityItemDto): number {
@@ -240,9 +295,9 @@ export class AdminDashboardService {
    * Current snapshots, each compared with the same IST time of day yesterday
    * where history exists to reconstruct it.
    */
-  public async getOverview(): Promise<DashboardOverviewDto> {
-    const w = comparisonWindows(new Date());
-    const x = w.sameTimeYesterday;
+  public async getOverview(range?: DateRangeQuery): Promise<DashboardOverviewDto> {
+    const p = resolvePeriodWindows(new Date(), range?.startDate, range?.endDate);
+    const x = comparisonWindows(p.now).sameTimeYesterday;
 
     const [
       driverStatuses,
@@ -268,12 +323,12 @@ export class AdminDashboardService {
       this.client.driver.count({ where: { deletedAt: null } }),
       this.client.$queryRaw<Array<{ today_completed: number; yesterday_completed: number }>>`
         SELECT
-          COUNT(*) FILTER (WHERE "completed_at" >= ${w.todayStart} AND "completed_at" < ${w.now})::int AS today_completed,
-          COUNT(*) FILTER (WHERE "completed_at" >= ${w.yesterdayStart} AND "completed_at" < ${x})::int AS yesterday_completed
+          COUNT(*) FILTER (WHERE "completed_at" >= ${p.currentStart} AND "completed_at" < ${p.currentEnd})::int AS today_completed,
+          COUNT(*) FILTER (WHERE "completed_at" >= ${p.previousStart} AND "completed_at" < ${p.previousEnd})::int AS yesterday_completed
         FROM "rides"
         WHERE "status" = 'COMPLETED'::"RideStatus"
-          AND "completed_at" >= ${w.yesterdayStart}
-          AND "completed_at" < ${w.now}
+          AND "completed_at" >= ${p.previousStart}
+          AND "completed_at" < ${p.currentEnd}
       `,
       // Drivers on duty at X: a shift opens on setOnline and closes on every
       // path to OFFLINE (setOffline, heartbeat timeout, suspension).
@@ -328,23 +383,68 @@ export class AdminDashboardService {
       pendingVerifications,
       pendingVerificationsChangePct: null,
       registeredDrivers,
-      calculatedAt: w.now.toISOString(),
+      calculatedAt: p.now.toISOString(),
     };
   }
 
   /**
-   * Operations Financials API.
-   * Platform revenue is recognised on its ledger posting date. Gross ride value
-   * and driver ride collections belong to the ride's completion date: the
-   * commission/fee legs of a ride are attributed to that ride even when they are
-   * posted later (a WALLET ride's legs post when payment is collected).
-   * Today [todayStart, now) is compared with yesterday [yesterdayStart, same time).
+   * Resolves the active GST percentage from database tax configuration
+   * without hardcoding any fallback rate. Returns null when unconfigured.
    */
-  public async getFinancials(): Promise<DashboardFinancialsDto> {
-    const w = comparisonWindows(new Date());
-    const x = w.sameTimeYesterday;
+  private async resolveActiveGstRatePct(now: Date): Promise<number | null> {
+    try {
+      const globalScope = await this.client.taxConfigurationScope.findFirst({
+        where: {
+          taxKind: 'PASSENGER_RIDE_GST',
+          scopeLevel: 'GLOBAL',
+          isEnforced: true,
+          effectiveFrom: { lte: now },
+          OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
+          config: { isEnabled: true },
+        },
+        include: { config: true },
+      });
+      if (globalScope) return Number(globalScope.config.ratePct);
 
-    const [ledgerRows, rideRows] = await Promise.all([
+      const fallbackScope = await this.client.taxConfigurationScope.findFirst({
+        where: {
+          taxKind: 'PASSENGER_RIDE_GST',
+          isEnforced: true,
+          effectiveFrom: { lte: now },
+          OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
+          config: { isEnabled: true },
+        },
+        orderBy: { effectiveFrom: 'desc' },
+        include: { config: true },
+      });
+      if (fallbackScope) return Number(fallbackScope.config.ratePct);
+
+      const commTax = await this.client.taxConfigurationScope.findFirst({
+        where: {
+          taxKind: 'COMMISSION_GST',
+          isEnforced: true,
+          effectiveFrom: { lte: now },
+          OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
+          config: { isEnabled: true },
+        },
+        orderBy: { effectiveFrom: 'desc' },
+        include: { config: true },
+      });
+      return commTax ? Number(commTax.config.ratePct) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Operations Financials API.
+   * Excludes Subscriptions and Platform Fees (DASH-03).
+   * Tracks Ride Commission and GST separately and sums them accurately into totals (DASH-04).
+   */
+  public async getFinancials(range?: DateRangeQuery): Promise<DashboardFinancialsDto> {
+    const p = resolvePeriodWindows(new Date(), range?.startDate, range?.endDate);
+
+    const [ledgerRows, rideRows, gstRatePct] = await Promise.all([
       this.client.$queryRaw<
         Array<{
           period: 'today' | 'yesterday';
@@ -354,116 +454,134 @@ export class AdminDashboardService {
         }>
       >`
         SELECT
-          CASE WHEN ple."created_at" >= ${w.todayStart} THEN 'today' ELSE 'yesterday' END AS period,
+          CASE WHEN ple."created_at" >= ${p.currentStart} THEN 'today' ELSE 'yesterday' END AS period,
           ple."account" AS account,
           ple."direction" AS direction,
           COALESCE(SUM(ple."amount"), 0) AS total
         FROM "payment_ledger_entries" ple
-        WHERE ple."account" IN ('PLATFORM_COMMISSION', 'SUBSCRIPTION_REVENUE', 'PLATFORM_FEE')
+        WHERE ple."account" IN ('PLATFORM_COMMISSION', 'TAX_PAYABLE')
           AND (
-            (ple."created_at" >= ${w.yesterdayStart} AND ple."created_at" < ${x})
-            OR (ple."created_at" >= ${w.todayStart} AND ple."created_at" < ${w.now})
+            (ple."created_at" >= ${p.previousStart} AND ple."created_at" < ${p.previousEnd})
+            OR (ple."created_at" >= ${p.currentStart} AND ple."created_at" < ${p.currentEnd})
           )
         GROUP BY 1, 2, 3
       `,
-      // A ride's legs are posted at or after its completion, so ledger rows
-      // before yesterdayStart cannot belong to these rides.
       this.client.$queryRaw<
         Array<{
           period: 'today' | 'yesterday';
           gross: unknown;
           deductions: unknown;
+          unposted_gst: unknown;
         }>
       >`
         WITH completed AS (
           SELECT
             r."id",
-            CASE WHEN r."completed_at" >= ${w.todayStart} THEN 'today' ELSE 'yesterday' END AS period
+            CASE WHEN r."completed_at" >= ${p.currentStart} THEN 'today' ELSE 'yesterday' END AS period
           FROM "rides" r
           WHERE r."status" = 'COMPLETED'::"RideStatus"
             AND (
-              (r."completed_at" >= ${w.yesterdayStart} AND r."completed_at" < ${x})
-              OR (r."completed_at" >= ${w.todayStart} AND r."completed_at" < ${w.now})
+              (r."completed_at" >= ${p.previousStart} AND r."completed_at" < ${p.previousEnd})
+              OR (r."completed_at" >= ${p.currentStart} AND r."completed_at" < ${p.currentEnd})
             )
         ),
         ride_legs AS (
           SELECT
             ple."reference_id" AS ride_id,
-            SUM(CASE WHEN ple."direction" = 'CREDIT' THEN ple."amount" ELSE -ple."amount" END) AS deductions
+            SUM(CASE WHEN ple."account" = 'PLATFORM_COMMISSION' THEN (CASE WHEN ple."direction" = 'CREDIT' THEN ple."amount" ELSE -ple."amount" END) ELSE 0 END) AS deductions,
+            BOOL_OR(ple."account" = 'TAX_PAYABLE') AS has_tax_ledger
           FROM "payment_ledger_entries" ple
-          WHERE ple."account" IN ('PLATFORM_COMMISSION', 'PLATFORM_FEE')
+          WHERE ple."account" IN ('PLATFORM_COMMISSION', 'TAX_PAYABLE')
             AND ple."reference_type" = 'RIDE'
-            AND ple."created_at" >= ${w.yesterdayStart}
+            AND ple."created_at" >= ${p.previousStart}
             AND ple."reference_id" IN (SELECT "id" FROM completed)
           GROUP BY 1
         )
         SELECT
           c.period,
           COALESCE(SUM(f."total_fare"), 0) AS gross,
-          COALESCE(SUM(l.deductions), 0) AS deductions
+          COALESCE(SUM(l.deductions), 0) AS deductions,
+          COALESCE(SUM(CASE WHEN COALESCE(l.has_tax_ledger, false) THEN 0 ELSE COALESCE(f."tax_amount", 0) END), 0) AS unposted_gst
         FROM completed c
         LEFT JOIN "ride_fares" f ON f."ride_id" = c."id"
         LEFT JOIN ride_legs l ON l.ride_id = c."id"
         GROUP BY 1
       `,
+      this.resolveActiveGstRatePct(p.now),
     ]);
 
     const ledgerTotals = {
-      today: { commission: 0, fees: 0, subscription: 0 },
-      yesterday: { commission: 0, fees: 0, subscription: 0 },
+      today: { commission: 0, gst: 0 },
+      yesterday: { commission: 0, gst: 0 },
     };
 
     for (const row of ledgerRows) {
-      const p = row.period;
-      if (!ledgerTotals[p]) continue;
+      const periodKey = row.period;
+      if (!ledgerTotals[periodKey]) continue;
       const signed = (row.direction === 'CREDIT' ? 1 : -1) * Number(row.total);
 
       if (row.account === 'PLATFORM_COMMISSION') {
-        ledgerTotals[p].commission += signed;
-      } else if (row.account === 'PLATFORM_FEE') {
-        ledgerTotals[p].fees += signed;
-      } else if (row.account === 'SUBSCRIPTION_REVENUE') {
-        ledgerTotals[p].subscription += signed;
+        ledgerTotals[periodKey].commission += signed;
+      } else if (row.account === 'TAX_PAYABLE') {
+        ledgerTotals[periodKey].gst += signed;
       }
     }
 
-    const rides = { today: { gross: 0, deductions: 0 }, yesterday: { gross: 0, deductions: 0 } };
+    const rides = {
+      today: { gross: 0, deductions: 0, unpostedGst: 0 },
+      yesterday: { gross: 0, deductions: 0, unpostedGst: 0 },
+    };
     for (const row of rideRows) {
       if (row.period === 'today' || row.period === 'yesterday') {
-        rides[row.period] = { gross: Number(row.gross), deductions: Number(row.deductions) };
+        rides[row.period] = {
+          gross: Number(row.gross),
+          deductions: Number(row.deductions),
+          unpostedGst: Number(row.unposted_gst),
+        };
       }
     }
 
-    const revenue = (p: 'today' | 'yesterday') =>
-      calculateFinancials({
-        grossRideValue: rides[p].gross,
-        rideCommission: ledgerTotals[p].commission,
-        platformFees: ledgerTotals[p].fees,
-        subscriptionRevenue: ledgerTotals[p].subscription,
-      }).platformRevenue;
     const round2 = (n: number) => Math.round(n * 100) / 100;
-    const collections = (p: 'today' | 'yesterday') => round2(rides[p].gross - rides[p].deductions);
+    const calc = (periodKey: 'today' | 'yesterday') =>
+      calculateFinancials({
+        grossRideValue: rides[periodKey].gross,
+        rideCommission: ledgerTotals[periodKey].commission,
+        gstAmount: ledgerTotals[periodKey].gst + rides[periodKey].unpostedGst,
+      });
 
-    const platformRevenueToday = revenue('today');
-    const platformRevenueYesterday = revenue('yesterday');
-    const grossRideValueToday = round2(rides.today.gross);
-    const grossRideValueYesterday = round2(rides.yesterday.gross);
-    const driverRideCollectionsToday = collections('today');
-    const driverRideCollectionsYesterday = collections('yesterday');
+    const todayFin = calc('today');
+    const yesterdayFin = calc('yesterday');
+
+    const driverRideCollectionsToday = round2(rides.today.gross - rides.today.deductions);
+    const driverRideCollectionsYesterday = round2(
+      rides.yesterday.gross - rides.yesterday.deductions,
+    );
 
     return {
-      platformRevenueToday,
-      platformRevenueYesterday,
+      platformRevenueToday: todayFin.platformRevenue,
+      platformRevenueYesterday: yesterdayFin.platformRevenue,
       platformRevenueChangePct: calculatePercentageChange(
-        platformRevenueToday,
-        platformRevenueYesterday,
+        todayFin.platformRevenue,
+        yesterdayFin.platformRevenue,
       ),
 
-      grossRideValueToday,
-      grossRideValueYesterday,
+      rideCommissionToday: todayFin.rideCommission,
+      rideCommissionYesterday: yesterdayFin.rideCommission,
+      rideCommissionChangePct: calculatePercentageChange(
+        todayFin.rideCommission,
+        yesterdayFin.rideCommission,
+      ),
+
+      gstAmountToday: todayFin.gstAmount,
+      gstAmountYesterday: yesterdayFin.gstAmount,
+      gstAmountChangePct: calculatePercentageChange(todayFin.gstAmount, yesterdayFin.gstAmount),
+      gstRatePct,
+
+      grossRideValueToday: todayFin.grossRideValue,
+      grossRideValueYesterday: yesterdayFin.grossRideValue,
       grossRideValueChangePct: calculatePercentageChange(
-        grossRideValueToday,
-        grossRideValueYesterday,
+        todayFin.grossRideValue,
+        yesterdayFin.grossRideValue,
       ),
 
       driverRideCollectionsToday,
@@ -475,7 +593,9 @@ export class AdminDashboardService {
 
       currency: 'INR',
       reportingTimeZone: REPORTING_TIME_ZONE,
-      calculatedAt: w.now.toISOString(),
+      periodStart: p.currentStart.toISOString(),
+      periodEnd: p.currentEnd.toISOString(),
+      calculatedAt: p.now.toISOString(),
     };
   }
 
@@ -510,7 +630,7 @@ export class AdminDashboardService {
           ple."direction" AS direction,
           COALESCE(SUM(ple."amount"), 0) AS total
         FROM "payment_ledger_entries" ple
-        WHERE ple."account" IN ('PLATFORM_COMMISSION', 'SUBSCRIPTION_REVENUE', 'PLATFORM_FEE')
+        WHERE ple."account" IN ('PLATFORM_COMMISSION', 'TAX_PAYABLE')
           AND ple."created_at" >= ${trendStart}
         GROUP BY 1, 2, 3
         ORDER BY 1 ASC
@@ -561,8 +681,7 @@ export class AdminDashboardService {
         dateKey: string;
         platformRevenue: number;
         rideCommission: number;
-        subscriptionRevenue: number;
-        platformFees: number;
+        gstAmount: number;
         grossRideValue: number;
         ridesCount: number;
       }
@@ -577,8 +696,7 @@ export class AdminDashboardService {
         dateKey,
         platformRevenue: 0,
         rideCommission: 0,
-        subscriptionRevenue: 0,
-        platformFees: 0,
+        gstAmount: 0,
         grossRideValue: 0,
         ridesCount: 0,
       });
@@ -591,10 +709,8 @@ export class AdminDashboardService {
       const signed = row.direction === 'CREDIT' ? amount : row.direction === 'DEBIT' ? -amount : 0;
       if (row.account === 'PLATFORM_COMMISSION') {
         bucket.rideCommission += signed;
-      } else if (row.account === 'SUBSCRIPTION_REVENUE') {
-        bucket.subscriptionRevenue += signed;
-      } else if (row.account === 'PLATFORM_FEE') {
-        bucket.platformFees += signed;
+      } else if (row.account === 'TAX_PAYABLE') {
+        bucket.gstAmount += signed;
       }
     }
 
@@ -607,17 +723,15 @@ export class AdminDashboardService {
 
     return Array.from(buckets.values()).map((b) => {
       const netCommission = Math.round(b.rideCommission * 100) / 100;
-      const netSubscription = Math.round(b.subscriptionRevenue * 100) / 100;
-      const netFees = Math.round(b.platformFees * 100) / 100;
-      const netRevenue = Math.round((netCommission + netSubscription + netFees) * 100) / 100;
+      const netGst = Math.round(b.gstAmount * 100) / 100;
+      const netRevenue = Math.round((netCommission + netGst) * 100) / 100;
 
       return {
         date: b.date,
         platformRevenue: netRevenue,
         earnings: netRevenue, // backward-compatibility alias for platformRevenue
         rideCommission: netCommission,
-        subscriptionRevenue: netSubscription,
-        platformFees: netFees,
+        gstAmount: netGst,
         grossRideValue: b.grossRideValue,
         ridesCount: b.ridesCount,
       };
@@ -626,15 +740,32 @@ export class AdminDashboardService {
 
   /**
    * Financial Analytics API (finance:read).
-   * Daily IST series over the range: platform revenue by ledger posting date
-   * (net CREDIT − DEBIT, signs preserved) and gross ride value by ride completion date.
+   * Daily IST series over the selected preset or custom IST date range:
+   * Commission + GST by ledger posting date and gross ride value by ride completion date.
    */
   public async getFinancialAnalytics(
-    range: AnalyticsRange = '7d',
+    input: AnalyticsRange | FinancialAnalyticsQuery = '7d',
   ): Promise<DashboardFinancialAnalyticsDto> {
-    const daysCount = range === '90d' ? 90 : range === '30d' ? 30 : 7;
-    const w = comparisonWindows(new Date());
-    const startCutoff = new Date(w.todayStart.getTime() - (daysCount - 1) * DAY_MS);
+    const query: FinancialAnalyticsQuery =
+      typeof input === 'string' ? { range: input } : { ...input, range: input.range ?? '7d' };
+    const range: AnalyticsRange = query.range ?? '7d';
+    const now = new Date();
+    const w = comparisonWindows(now);
+
+    let startCutoff: Date;
+    let bucketEnd: Date;
+    let daysCount: number;
+
+    if (query.startDate || query.endDate) {
+      const p = resolvePeriodWindows(now, query.startDate, query.endDate);
+      startCutoff = p.currentStart;
+      bucketEnd = p.bucketEnd;
+      daysCount = Math.min(366, Math.max(1, p.daysCount));
+    } else {
+      daysCount = range === '90d' ? 90 : range === '30d' ? 30 : 7;
+      startCutoff = new Date(w.todayStart.getTime() - (daysCount - 1) * DAY_MS);
+      bucketEnd = w.tomorrowStart;
+    }
 
     const [ledgerRows, fareRows] = await Promise.all([
       this.client.$queryRaw<
@@ -651,9 +782,9 @@ export class AdminDashboardService {
           ple."direction" AS direction,
           COALESCE(SUM(ple."amount"), 0) AS total
         FROM "payment_ledger_entries" ple
-        WHERE ple."account" IN ('PLATFORM_COMMISSION', 'SUBSCRIPTION_REVENUE', 'PLATFORM_FEE')
+        WHERE ple."account" IN ('PLATFORM_COMMISSION', 'TAX_PAYABLE')
           AND ple."created_at" >= ${startCutoff}
-          AND ple."created_at" < ${w.tomorrowStart}
+          AND ple."created_at" < ${bucketEnd}
         GROUP BY 1, 2, 3
       `,
       this.client.$queryRaw<
@@ -661,17 +792,26 @@ export class AdminDashboardService {
           day_key: string;
           rides_count: number | bigint;
           gross_ride_value: unknown;
+          unposted_gst: unknown;
         }>
       >`
         SELECT
           TO_CHAR((r."completed_at" AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day_key,
           COUNT(r."id")::int AS rides_count,
-          COALESCE(SUM(f."total_fare"), 0) AS gross_ride_value
+          COALESCE(SUM(f."total_fare"), 0) AS gross_ride_value,
+          COALESCE(SUM(
+            CASE WHEN EXISTS (
+              SELECT 1 FROM "payment_ledger_entries" ple
+              WHERE ple."reference_type" = 'RIDE'
+                AND ple."reference_id" = r."id"
+                AND ple."account" = 'TAX_PAYABLE'
+            ) THEN 0 ELSE COALESCE(f."tax_amount", 0) END
+          ), 0) AS unposted_gst
         FROM "rides" r
         LEFT JOIN "ride_fares" f ON f."ride_id" = r."id"
         WHERE r."status" = 'COMPLETED'::"RideStatus"
           AND r."completed_at" >= ${startCutoff}
-          AND r."completed_at" < ${w.tomorrowStart}
+          AND r."completed_at" < ${bucketEnd}
         GROUP BY 1
       `,
     ]);
@@ -684,8 +824,7 @@ export class AdminDashboardService {
         dateKey: string;
         platformRevenue: number;
         rideCommission: number;
-        subscriptionRevenue: number;
-        platformFees: number;
+        gstAmount: number;
       }
     >();
 
@@ -717,8 +856,7 @@ export class AdminDashboardService {
         dateKey,
         platformRevenue: 0,
         rideCommission: 0,
-        subscriptionRevenue: 0,
-        platformFees: 0,
+        gstAmount: 0,
       });
 
       grossTrendMap.set(dateKey, {
@@ -736,26 +874,27 @@ export class AdminDashboardService {
       const signed = (row.direction === 'CREDIT' ? 1 : -1) * Number(row.total);
       if (row.account === 'PLATFORM_COMMISSION') {
         bucket.rideCommission += signed;
-      } else if (row.account === 'PLATFORM_FEE') {
-        bucket.platformFees += signed;
-      } else if (row.account === 'SUBSCRIPTION_REVENUE') {
-        bucket.subscriptionRevenue += signed;
+      } else if (row.account === 'TAX_PAYABLE') {
+        bucket.gstAmount += signed;
+      }
+    }
+
+    for (const row of fareRows) {
+      const grossBucket = grossTrendMap.get(row.day_key);
+      if (grossBucket) {
+        grossBucket.ridesCount = Number(row.rides_count);
+        grossBucket.grossRideValue = Math.round(Number(row.gross_ride_value) * 100) / 100;
+      }
+      const platformBucket = platformTrendMap.get(row.day_key);
+      if (platformBucket) {
+        platformBucket.gstAmount += Number(row.unposted_gst ?? 0);
       }
     }
 
     for (const b of platformTrendMap.values()) {
       b.rideCommission = Math.round(b.rideCommission * 100) / 100;
-      b.platformFees = Math.round(b.platformFees * 100) / 100;
-      b.subscriptionRevenue = Math.round(b.subscriptionRevenue * 100) / 100;
-      b.platformRevenue =
-        Math.round((b.rideCommission + b.platformFees + b.subscriptionRevenue) * 100) / 100;
-    }
-
-    for (const row of fareRows) {
-      const bucket = grossTrendMap.get(row.day_key);
-      if (!bucket) continue;
-      bucket.ridesCount = Number(row.rides_count);
-      bucket.grossRideValue = Math.round(Number(row.gross_ride_value) * 100) / 100;
+      b.gstAmount = Math.round(b.gstAmount * 100) / 100;
+      b.platformRevenue = Math.round((b.rideCommission + b.gstAmount) * 100) / 100;
     }
 
     return {
@@ -768,11 +907,11 @@ export class AdminDashboardService {
   }
 
   /**
-   * Operational Analytics API (operations:read): today's demand outcomes and
-   * rides by hour, in IST.
+   * Operational Analytics API (operations:read): demand outcomes and
+   * rides by hour, in IST, for today or a selected date range.
    */
-  public async getAnalytics(): Promise<DashboardAnalyticsDto> {
-    const w = comparisonWindows(new Date());
+  public async getAnalytics(range?: DateRangeQuery): Promise<DashboardAnalyticsDto> {
+    const p = resolvePeriodWindows(new Date(), range?.startDate, range?.endDate);
 
     const [statusCounts, noDriverRows, hourCounts] = await Promise.all([
       this.client.$queryRaw<Array<{ completed: number; cancelled: number; ongoing: number }>>`
@@ -781,24 +920,24 @@ export class AdminDashboardService {
           COUNT(*) FILTER (WHERE "status" IN ('CANCELLED_BY_CUSTOMER'::"RideStatus", 'CANCELLED_BY_DRIVER'::"RideStatus", 'CANCELLED_BY_SYSTEM'::"RideStatus"))::int AS cancelled,
           COUNT(*) FILTER (WHERE "status" IN ('ACCEPTED'::"RideStatus", 'DRIVER_ARRIVING'::"RideStatus", 'DRIVER_ARRIVED'::"RideStatus", 'IN_PROGRESS'::"RideStatus", 'DRIVER_AT_DROPOFF'::"RideStatus"))::int AS ongoing
         FROM "rides"
-        WHERE "created_at" >= ${w.todayStart}
-          AND "created_at" < ${w.tomorrowStart}
+        WHERE "created_at" >= ${p.currentStart}
+          AND "created_at" < ${p.bucketEnd}
       `,
       // A request no driver accepted before it timed out (RequestExpiryJob).
       this.client.$queryRaw<Array<{ count: number }>>`
         SELECT COUNT(*)::int AS count
         FROM "ride_requests"
         WHERE "status" = 'EXPIRED'::"RideRequestStatus"
-          AND "created_at" >= ${w.todayStart}
-          AND "created_at" < ${w.tomorrowStart}
+          AND "created_at" >= ${p.currentStart}
+          AND "created_at" < ${p.bucketEnd}
       `,
       this.client.$queryRaw<Array<{ hour_val: number; count: number }>>`
         SELECT
           EXTRACT(HOUR FROM ((r."created_at" AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Kolkata'))::int AS hour_val,
           COUNT(*)::int AS count
         FROM "rides" r
-        WHERE r."created_at" >= ${w.todayStart}
-          AND r."created_at" < ${w.tomorrowStart}
+        WHERE r."created_at" >= ${p.currentStart}
+          AND r."created_at" < ${p.bucketEnd}
         GROUP BY 1
       `,
     ]);
@@ -836,10 +975,10 @@ export class AdminDashboardService {
         ongoingPct: pct(ongoing),
       },
       ridesByHour,
-      periodStart: w.todayStart.toISOString(),
-      periodEnd: w.tomorrowStart.toISOString(),
+      periodStart: p.currentStart.toISOString(),
+      periodEnd: p.bucketEnd.toISOString(),
       reportingTimeZone: REPORTING_TIME_ZONE,
-      calculatedAt: w.now.toISOString(),
+      calculatedAt: p.now.toISOString(),
     };
   }
 
@@ -963,7 +1102,7 @@ export class AdminDashboardService {
         driverNumber: d.driverCode,
         fullName,
         phoneNumber: d.user?.phoneNumber || '',
-        avatarUrl: d.profile?.profilePhoto || null,
+        avatarUrl: d.profile?.profilePhoto || d.user?.profile?.profileImageFileId || null,
         status,
         mode: vehicleType ? classifyVehicleMode(vehicleType.name, vehicleType.code) : null,
         vehicle: vehicle
@@ -973,6 +1112,7 @@ export class AdminDashboardService {
               model: vehicle.model,
               typeCode: vehicleType?.code ?? '',
               typeName: vehicleType?.name ?? '',
+              iconUrl: resolveVehicleTypeMapIconUrl(vehicleType),
             }
           : null,
         location,
@@ -1044,7 +1184,8 @@ export class AdminDashboardService {
   /**
    * Operational Activity Timeline API.
    * Sources: ride completions/cancellations (ride_status_events), driver
-   * registrations and KYC approvals (drivers), and — only for callers who may
+   * registrations/KYC approvals/rejections (drivers), vehicles added (vehicles),
+   * settled payments (payment_transactions), and — only for callers who may
    * read the audit log — admin actions (admin_activity_logs) without their
    * before/after metadata. Keyset-paginated by (timestamp, id).
    */
@@ -1056,18 +1197,33 @@ export class AdminDashboardService {
     const take = limit + 1;
     const cursor = query.cursor ? parseActivityCursor(query.cursor) : null;
     const wants = (...types: DashboardActivityType[]) => !query.type || types.includes(query.type);
+    const activeRange =
+      query.startDate || query.endDate
+        ? resolvePeriodWindows(new Date(), query.startDate, query.endDate)
+        : null;
 
     const rideToStatuses: string[] = [
       ...(wants('RIDE_COMPLETED') ? ['COMPLETED'] : []),
       ...(wants('RIDE_CANCELLED') ? [...CANCELLED_RIDE_STATUSES] : []),
     ];
 
-    const [rideEvents, registeredDrivers, approvedDrivers, adminLogs] = await Promise.all([
+    const [
+      rideEvents,
+      registeredDrivers,
+      approvedDrivers,
+      rejectedDrivers,
+      addedVehicles,
+      settledPayments,
+      adminLogs,
+    ] = await Promise.all([
       rideToStatuses.length > 0
         ? this.client.rideStatusEvent.findMany({
             where: {
-              toStatus: { in: rideToStatuses },
-              ...afterCursor(cursor, 'ride', 'createdAt'),
+              AND: [
+                { toStatus: { in: rideToStatuses } },
+                afterCursor(cursor, 'ride', 'createdAt'),
+                dateRangeWhere(activeRange, 'createdAt'),
+              ],
             },
             include: {
               ride: {
@@ -1086,7 +1242,12 @@ export class AdminDashboardService {
         : [],
       wants('DRIVER_REGISTERED')
         ? this.client.driver.findMany({
-            where: afterCursor(cursor, 'reg', 'createdAt'),
+            where: {
+              AND: [
+                afterCursor(cursor, 'reg', 'createdAt'),
+                dateRangeWhere(activeRange, 'createdAt'),
+              ],
+            },
             select: {
               id: true,
               driverCode: true,
@@ -1100,7 +1261,11 @@ export class AdminDashboardService {
       wants('KYC_APPROVED')
         ? this.client.driver.findMany({
             where: {
-              AND: [{ approvedAt: { not: null } }, afterCursor(cursor, 'kyc', 'approvedAt')],
+              AND: [
+                { approvedAt: { not: null } },
+                afterCursor(cursor, 'kyc', 'approvedAt'),
+                dateRangeWhere(activeRange, 'approvedAt'),
+              ],
             },
             select: {
               id: true,
@@ -1112,9 +1277,75 @@ export class AdminDashboardService {
             take,
           })
         : [],
+      wants('DRIVER_REJECTED')
+        ? this.client.driver.findMany({
+            where: {
+              AND: [
+                { verificationStatus: 'REJECTED' },
+                afterCursor(cursor, 'driver_reject', 'updatedAt'),
+                dateRangeWhere(activeRange, 'updatedAt'),
+              ],
+            },
+            select: {
+              id: true,
+              driverCode: true,
+              rejectionReason: true,
+              updatedAt: true,
+              profile: { select: { fullLegalName: true } },
+            },
+            orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+            take,
+          })
+        : [],
+      wants('VEHICLE_ADDED')
+        ? this.client.vehicle.findMany({
+            where: {
+              AND: [
+                afterCursor(cursor, 'vehicle', 'createdAt'),
+                dateRangeWhere(activeRange, 'createdAt'),
+              ],
+            },
+            select: {
+              id: true,
+              registrationNumber: true,
+              make: true,
+              model: true,
+              createdAt: true,
+              vehicleType: { select: { name: true } },
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take,
+          })
+        : [],
+      wants('PAYMENT_SETTLED')
+        ? this.client.paymentTransaction.findMany({
+            where: {
+              AND: [
+                { status: 'SUCCEEDED' },
+                afterCursor(cursor, 'payment', 'createdAt'),
+                dateRangeWhere(activeRange, 'createdAt'),
+              ],
+            },
+            select: {
+              id: true,
+              amount: true,
+              currency: true,
+              gateway: true,
+              createdAt: true,
+              ride: { select: { rideCode: true } },
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take,
+          })
+        : [],
       options.includeAdminActions && wants('ADMIN_ACTION')
         ? this.client.adminActivityLog.findMany({
-            where: afterCursor(cursor, 'admin', 'createdAt'),
+            where: {
+              AND: [
+                afterCursor(cursor, 'admin', 'createdAt'),
+                dateRangeWhere(activeRange, 'createdAt'),
+              ],
+            },
             select: {
               id: true,
               action: true,
@@ -1193,6 +1424,55 @@ export class AdminDashboardService {
       });
     }
 
+    for (const d of rejectedDrivers) {
+      const driverName = d.profile?.fullLegalName || d.driverCode;
+      items.push({
+        id: `driver_reject:${d.id}`,
+        type: 'DRIVER_REJECTED',
+        title: 'Driver Verification Rejected',
+        description: `${driverName} was rejected${d.rejectionReason ? ` (${d.rejectionReason})` : ''}`,
+        entityType: 'driver',
+        entityId: d.id,
+        actorName: 'System / Admin',
+        timestamp: d.updatedAt.toISOString(),
+        timeAgoText: timeAgo(d.updatedAt),
+        metadata: { driverCode: d.driverCode, reason: d.rejectionReason ?? null },
+      });
+    }
+
+    for (const v of addedVehicles) {
+      const label = [v.make, v.model].filter(Boolean).join(' ') || v.vehicleType.name;
+      items.push({
+        id: `vehicle:${v.id}`,
+        type: 'VEHICLE_ADDED',
+        title: 'Vehicle Registered',
+        description: `${v.registrationNumber} (${label}) added to fleet`,
+        entityType: 'vehicle',
+        entityId: v.id,
+        actorName: 'System',
+        timestamp: v.createdAt.toISOString(),
+        timeAgoText: timeAgo(v.createdAt),
+        metadata: { registrationNumber: v.registrationNumber },
+      });
+    }
+
+    for (const tx of settledPayments) {
+      const amount = Number(tx.amount);
+      const rideCode = tx.ride?.rideCode;
+      items.push({
+        id: `payment:${tx.id}`,
+        type: 'PAYMENT_SETTLED',
+        title: rideCode ? `Payment Settled (#${rideCode})` : 'Payment Settled',
+        description: `${tx.currency} ${amount.toFixed(2)} settled via ${tx.gateway ?? 'Gateway'}`,
+        entityType: 'payment',
+        entityId: tx.id,
+        actorName: tx.gateway ?? 'Payment Gateway',
+        timestamp: tx.createdAt.toISOString(),
+        timeAgoText: timeAgo(tx.createdAt),
+        metadata: { amount, currency: tx.currency, rideCode: rideCode ?? null },
+      });
+    }
+
     for (const log of adminLogs) {
       const actorName =
         [log.actor?.profile?.firstName, log.actor?.profile?.lastName].filter(Boolean).join(' ') ||
@@ -1220,6 +1500,180 @@ export class AdminDashboardService {
       hasMore,
       nextCursor: hasMore && last ? `${last.timestamp}|${last.id}` : null,
       calculatedAt: new Date(nowMs).toISOString(),
+    };
+  }
+
+  /**
+   * Dashboard Map Overlays (operations:read).
+   * Returns real ride/request pickup coordinates for the Heatmap layer and
+   * Geographic Management service/surge zone polygons for the Zones layer.
+   */
+  public async getMapOverlays(query: MapOverlaysQuery): Promise<DashboardMapOverlaysDto> {
+    const now = new Date();
+    const wantsHeatmap = query.layer === 'all' || query.layer === 'heatmap';
+    const wantsZones = query.layer === 'all' || query.layer === 'zones';
+
+    let since: Date;
+    let until: Date;
+    if (query.startDate || query.endDate) {
+      const p = resolvePeriodWindows(now, query.startDate, query.endDate);
+      since = p.currentStart;
+      until = p.bucketEnd;
+    } else {
+      since = new Date(now.getTime() - DAY_MS);
+      until = now;
+    }
+
+    const [rideHeatmapRows, requestHeatmapRows, serviceZoneRows, surgeZoneRows] = await Promise.all(
+      [
+        wantsHeatmap
+          ? this.client.$queryRaw<Array<{ lat: number; lng: number; weight: number }>>`
+              SELECT
+                ST_Y(r."pickup_location"::geometry)::float8 AS lat,
+                ST_X(r."pickup_location"::geometry)::float8 AS lng,
+                CASE
+                  WHEN r."status" IN ('ACCEPTED'::"RideStatus", 'DRIVER_ARRIVING'::"RideStatus", 'IN_PROGRESS'::"RideStatus") THEN 2.0
+                  ELSE 1.0
+                END::float8 AS weight
+              FROM "rides" r
+              WHERE r."created_at" >= ${since}
+                AND r."created_at" < ${until}
+                AND r."pickup_location" IS NOT NULL
+              ORDER BY r."created_at" DESC
+              LIMIT 400
+            `
+          : Promise.resolve([]),
+        wantsHeatmap
+          ? this.client.$queryRaw<Array<{ lat: number; lng: number; weight: number }>>`
+              SELECT
+                rr."pickup_lat"::float8 AS lat,
+                rr."pickup_lng"::float8 AS lng,
+                GREATEST(COALESCE(rr."surge_multiplier"::float8, 1.0), 1.0)::float8 AS weight
+              FROM "ride_requests" rr
+              WHERE rr."created_at" >= ${since}
+                AND rr."created_at" < ${until}
+              ORDER BY rr."created_at" DESC
+              LIMIT 250
+            `
+          : Promise.resolve([]),
+        wantsZones
+          ? this.client.$queryRaw<
+              Array<{
+                id: string;
+                code: string;
+                name: string;
+                zone_type: 'SERVICE' | 'AIRPORT' | 'RESTRICTED';
+                allows_pickup: boolean;
+                allows_dropoff: boolean;
+                city_code: string;
+                city_name: string;
+                max_multiplier: number | null;
+                geojson: string | null;
+              }>
+            >`
+              SELECT
+                sz."id",
+                sz."code",
+                sz."name",
+                sz."zone_type"::text AS zone_type,
+                sz."allows_pickup",
+                sz."allows_dropoff",
+                c."code" AS city_code,
+                c."name" AS city_name,
+                MAX(CASE WHEN sw."is_active" = true AND sw."starts_at" <= ${now} AND (sw."ends_at" IS NULL OR sw."ends_at" > ${now}) THEN sw."multiplier"::float8 ELSE NULL END) AS max_multiplier,
+                ST_AsGeoJSON(sz."boundary"::geometry, 6) AS geojson
+              FROM "service_zones" sz
+              JOIN "cities" c ON c."id" = sz."city_id" AND c."is_active" = true
+              LEFT JOIN "surge_windows" sw ON sw."service_zone_id" = sz."id"
+              WHERE sz."is_active" = true
+                AND sz."boundary" IS NOT NULL
+              GROUP BY sz."id", c."code", c."name"
+              ORDER BY sz."priority" DESC, sz."created_at" ASC
+              LIMIT 200
+            `
+          : Promise.resolve([]),
+        wantsZones
+          ? this.client.$queryRaw<
+              Array<{
+                id: string;
+                name: string;
+                city_code: string;
+                max_multiplier: number | null;
+                geojson: string | null;
+              }>
+            >`
+              SELECT
+                s."id",
+                s."name",
+                s."city_code",
+                MAX(CASE WHEN sw."is_active" = true AND sw."starts_at" <= ${now} AND (sw."ends_at" IS NULL OR sw."ends_at" > ${now}) THEN sw."multiplier"::float8 ELSE NULL END) AS max_multiplier,
+                ST_AsGeoJSON(s."boundary"::geometry, 6) AS geojson
+              FROM "surge_zones" s
+              LEFT JOIN "surge_windows" sw ON sw."zone_id" = s."id"
+              WHERE s."is_active" = true
+                AND s."boundary" IS NOT NULL
+              GROUP BY s."id"
+              ORDER BY s."created_at" ASC
+              LIMIT 100
+            `
+          : Promise.resolve([]),
+      ],
+    );
+
+    const heatmapPoints: DashboardHeatmapPointDto[] = [...rideHeatmapRows, ...requestHeatmapRows]
+      .filter(
+        (pt) =>
+          Number.isFinite(pt.lat) &&
+          Number.isFinite(pt.lng) &&
+          Math.abs(pt.lat) <= 90 &&
+          Math.abs(pt.lng) <= 180,
+      )
+      .map((pt) => ({
+        lat: Number(pt.lat),
+        lng: Number(pt.lng),
+        weight: Number(pt.weight) || 1,
+      }));
+
+    const zones: DashboardMapZoneOverlayDto[] = [];
+
+    for (const row of serviceZoneRows) {
+      const paths = parseGeoJsonPaths(row.geojson);
+      if (paths.length === 0) continue;
+      zones.push({
+        id: row.id,
+        kind: row.max_multiplier && row.max_multiplier > 1 ? 'SURGE' : row.zone_type,
+        code: row.code,
+        name: row.name,
+        cityCode: row.city_code,
+        cityName: row.city_name,
+        allowsPickup: Boolean(row.allows_pickup),
+        allowsDropoff: Boolean(row.allows_dropoff),
+        surgeMultiplier: row.max_multiplier != null ? Number(row.max_multiplier) : null,
+        paths,
+      });
+    }
+
+    for (const row of surgeZoneRows) {
+      const paths = parseGeoJsonPaths(row.geojson);
+      if (paths.length === 0) continue;
+      zones.push({
+        id: `surge:${row.id}`,
+        kind: 'SURGE',
+        code: row.city_code,
+        name: row.name,
+        cityCode: row.city_code,
+        cityName: row.city_code,
+        allowsPickup: true,
+        allowsDropoff: true,
+        surgeMultiplier: row.max_multiplier != null ? Number(row.max_multiplier) : null,
+        paths,
+      });
+    }
+
+    return {
+      heatmapPoints,
+      zones,
+      calculatedAt: now.toISOString(),
     };
   }
 

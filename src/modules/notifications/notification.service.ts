@@ -1,3 +1,10 @@
+import { container } from '@core/di';
+import { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
+import {
+  SMS_SETTING_KEYS,
+  SMS_SETTINGS_CATEGORY,
+} from '@modules/admin/system-settings/integrations/constants/integration-settings.constants.js';
+import { AirtelProvider } from '../../integrations/airtel/airtel.client.js';
 import type { SmsProvider, SmsSendResult } from './providers/sms.provider';
 import type { PushProvider, PushSendResult } from './providers/push.provider';
 import type { NotificationConfig } from './notification.config';
@@ -38,8 +45,69 @@ export class NotificationService {
       ...(data ? { data } : {}),
     });
   }
+  private async resolveRuntimeSmsProvider(): Promise<{
+    provider: SmsProvider;
+    otpTemplateId?: string | undefined;
+  }> {
+    try {
+      if (container.hasRegistration('systemSettingService')) {
+        const s = await container
+          .resolve<SystemSettingService>('systemSettingService')
+          .getCategorySettings(SMS_SETTINGS_CATEGORY);
+        const dbProvider = s.get(SMS_SETTING_KEYS.PROVIDER)?.value?.trim().toLowerCase();
+        const dbOtpTemplate = s.get(SMS_SETTING_KEYS.AIRTEL_OTP_TEMPLATE_ID)?.value?.trim();
+        if (dbProvider === 'airtel') {
+          const apiKey =
+            s.get(SMS_SETTING_KEYS.AIRTEL_API_KEY)?.value ?? this.notificationConfig.airtel?.apiKey;
+          const username =
+            s.get(SMS_SETTING_KEYS.AIRTEL_USERNAME)?.value ??
+            this.notificationConfig.airtel?.username;
+          const password =
+            s.get(SMS_SETTING_KEYS.AIRTEL_PASSWORD)?.value ??
+            this.notificationConfig.airtel?.password;
+          const customerId =
+            s.get(SMS_SETTING_KEYS.AIRTEL_CUSTOMER_ID)?.value ??
+            this.notificationConfig.airtel?.customerId;
+          const senderId =
+            s.get(SMS_SETTING_KEYS.AIRTEL_SENDER_ID)?.value ??
+            this.notificationConfig.airtel?.senderId;
+          const entityId =
+            s.get(SMS_SETTING_KEYS.AIRTEL_ENTITY_ID)?.value ??
+            this.notificationConfig.airtel?.entityId;
+          const timeoutMs = Number(
+            s.get(SMS_SETTING_KEYS.TIMEOUT_MS)?.value ??
+              this.notificationConfig.airtel?.timeoutMs ??
+              5000,
+          );
+          if ((apiKey && apiKey.trim()) || (username?.trim() && password?.trim())) {
+            return {
+              provider: new AirtelProvider({
+                ...(apiKey ? { apiKey } : {}),
+                ...(username ? { username } : {}),
+                ...(password ? { password } : {}),
+                ...(customerId ? { customerId } : {}),
+                ...(senderId ? { senderId } : {}),
+                ...(entityId ? { entityId } : {}),
+                ...(this.notificationConfig.airtel?.apiUrl
+                  ? { apiUrl: this.notificationConfig.airtel.apiUrl }
+                  : {}),
+                timeoutMs,
+              }),
+              otpTemplateId: dbOtpTemplate,
+            };
+          }
+        }
+        return { provider: this.smsProvider, otpTemplateId: dbOtpTemplate };
+      }
+    } catch {
+      // Safe fallback to boot-time injected provider
+    }
+    return { provider: this.smsProvider };
+  }
+
   async sendSms(to: string, body: string, options?: SendSmsOptions): Promise<SmsSendResult> {
-    return this.smsProvider.sendSms({
+    const { provider } = await this.resolveRuntimeSmsProvider();
+    return provider.sendSms({
       to,
       body,
       ...(options?.templateId ? { templateId: options.templateId } : {}),
@@ -62,11 +130,7 @@ export class NotificationService {
     const body =
       this.notificationConfig.driverDocRejectedMessage ??
       `Your document ${docType} has been rejected. Reason: ${reason}. Please re-upload in the Zaroorat Partner App.`;
-    return this.smsProvider.sendSms({
-      to,
-      body,
-      ...(templateId ? { templateId } : {}),
-    });
+    return this.sendSms(to, body, templateId ? { templateId } : undefined);
   }
 
   /// Sends an SMS to the driver when their profile is verified and activated by an admin.
@@ -76,11 +140,7 @@ export class NotificationService {
     const body =
       this.notificationConfig.driverActivatedMessage ??
       'Congratulations! Your Zaroorat Driver profile is now verified and activated. You can start accepting rides.';
-    return this.smsProvider.sendSms({
-      to,
-      body,
-      ...(templateId ? { templateId } : {}),
-    });
+    return this.sendSms(to, body, templateId ? { templateId } : undefined);
   }
 
   /// Sends an SMS when an admin finally rejects a driver application.
@@ -103,17 +163,15 @@ export class NotificationService {
         error: 'TEMPLATE_NOT_CONFIGURED: AIRTEL_DRIVER_APPLICATION_REJECTED_MESSAGE is not set',
       };
     }
-    return this.smsProvider.sendSms({
-      to,
-      body,
-      ...(templateId ? { templateId } : {}),
-    });
+    return this.sendSms(to, body, templateId ? { templateId } : undefined);
   }
 
   async sendOtp(to: string, code: string, options?: SendOtpOptions): Promise<SmsSendResult> {
+    const { provider, otpTemplateId: dbOtpTemplate } = await this.resolveRuntimeSmsProvider();
     const isDriver = options?.userType === 'driver';
     const templateId =
       options?.templateId ||
+      dbOtpTemplate ||
       (isDriver
         ? (this.notificationConfig.driverOtpTemplateId ?? this.notificationConfig.otpTemplateId)
         : (this.notificationConfig.customerOtpTemplateId ?? this.notificationConfig.otpTemplateId));
@@ -128,7 +186,7 @@ export class NotificationService {
       ? rawTemplate.replace(/\{otp\}/g, code).replace(/\{#var#\}/g, code)
       : `Your OTP is ${code}. Do not share it with anyone.`;
 
-    return this.smsProvider.sendSms({
+    return provider.sendSms({
       to,
       body,
       variables: { otp: code },

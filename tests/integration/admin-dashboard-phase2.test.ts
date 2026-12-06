@@ -394,15 +394,17 @@ describe('Admin Dashboard Phase 2 — Overview & Financials (Integration)', () =
     const body = res.json();
 
     assert.equal(body.grossRideValueToday, 1000, 'Gross ride value is ₹1,000');
+    assert.equal(body.rideCommissionToday, 100);
+    assert.equal(body.gstAmountToday, 0);
     assert.equal(
       body.platformRevenueToday,
-      319,
-      'Platform Revenue = Commission (100) + Fee (20) + Subscription (199) = 319',
+      100,
+      'Platform Revenue = Commission (100) + GST (0) = 100 (subscriptions and platform fees excluded)',
     );
     assert.equal(
       body.driverRideCollectionsToday,
-      880,
-      'Driver Collections = Gross (1000) - Ride Deductions (100+20) = 880 (excl subscription)',
+      900,
+      'Driver Collections = Gross (1000) - Ride Commission (100) = 900',
     );
   });
 

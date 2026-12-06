@@ -1,5 +1,6 @@
 import { DatabaseService } from '@core/database';
 import { LEDGER_ACCOUNTS } from '../../constants/payment.constants.js';
+import { Decimal } from '../../types/index.js';
 
 export interface ReconciliationInvariantResult {
   id: number;
@@ -21,8 +22,14 @@ export interface StaleReservationSweepResult {
   alertedCompletedRideIds: string[];
 }
 
-function round2(v: number): number {
-  return Math.round(v * 100) / 100;
+function decVal(v: unknown): Decimal {
+  if (v == null) return new Decimal(0);
+  if (v instanceof Decimal) return v;
+  return new Decimal(String(v));
+}
+
+function roundDec2(v: Decimal): Decimal {
+  return v.toDecimalPlaces(2);
 }
 
 /// Phase 4 (Rev 5 §4.4 & §4.6): Evaluates all 6 daily pricing/financial reconciliation
@@ -47,11 +54,14 @@ export class PricingReconciliationService {
         _sum: { amount: true },
       }),
     ]);
-    const totalWalletBalance = Number(walletAgg._sum.balance ?? 0);
-    const totalLedgerNet = round2(
-      Number(ledgerCredits._sum.amount ?? 0) - Number(ledgerDebits._sum.amount ?? 0),
+    const totalWalletDec = roundDec2(decVal(walletAgg._sum.balance));
+    const totalLedgerNetDec = roundDec2(
+      decVal(ledgerCredits._sum.amount).sub(decVal(ledgerDebits._sum.amount)),
     );
-    const inv1Drift = round2(totalWalletBalance - totalLedgerNet);
+    const inv1DriftDec = roundDec2(totalWalletDec.sub(totalLedgerNetDec));
+    const totalWalletBalance = totalWalletDec.toNumber();
+    const totalLedgerNet = totalLedgerNetDec.toNumber();
+    const inv1Drift = inv1DriftDec.toNumber();
 
     // Invariant 2: Active Reservations <-> Active Path B Rides
     const staleReservations = await client.driverWalletReservation.findMany({
@@ -125,7 +135,7 @@ export class PricingReconciliationService {
     ]);
     const openCommRideSet = new Set(openCommFailures.map((f) => f.rideId));
     const missingWalletTxnOnPosted = postedCommSteps.filter(
-      (s) => Number(s.amount) > 0 && !s.walletTxnId,
+      (s) => decVal(s.amount).gt(0) && !s.walletTxnId,
     ).length;
     const unbackedFailedCommSteps = failedCommSteps.filter(
       (s) => !openCommRideSet.has(s.rideId),
@@ -138,7 +148,9 @@ export class PricingReconciliationService {
       select: { rideId: true, amount: true },
     });
     const postedGstRideIds = postedGstSteps.map((s) => s.rideId);
-    const expectedTaxPayable = round2(postedGstSteps.reduce((acc, s) => acc + Number(s.amount), 0));
+    const expectedTaxDec = roundDec2(
+      postedGstSteps.reduce((acc, s) => acc.add(decVal(s.amount)), new Decimal(0)),
+    );
     const actualTaxLedgerAgg =
       postedGstRideIds.length > 0
         ? await client.paymentLedgerEntry.aggregate({
@@ -151,8 +163,10 @@ export class PricingReconciliationService {
             _sum: { amount: true },
           })
         : { _sum: { amount: null } };
-    const actualTaxPayable = round2(Number(actualTaxLedgerAgg._sum.amount ?? 0));
-    const inv5Drift = round2(actualTaxPayable - expectedTaxPayable);
+    const actualTaxDec = roundDec2(decVal(actualTaxLedgerAgg._sum.amount));
+    const inv5Drift = roundDec2(actualTaxDec.sub(expectedTaxDec)).toNumber();
+    const expectedTaxPayable = expectedTaxDec.toNumber();
+    const actualTaxPayable = actualTaxDec.toNumber();
 
     // Invariant 6: Mode A Clearing Account vs. Open GST Recovery Failures
     // Net Dr Balance(DRIVER_GST_RECOVERY_CLEARING) == SUM(OPEN commission_collection_failures where kind='GST_RECOVERY')
@@ -170,11 +184,13 @@ export class PricingReconciliationService {
         _sum: { amount: true },
       }),
     ]);
-    const netClearingDr = round2(
-      Number(clearingDebits._sum.amount ?? 0) - Number(clearingCredits._sum.amount ?? 0),
+    const netClearingDrDec = roundDec2(
+      decVal(clearingDebits._sum.amount).sub(decVal(clearingCredits._sum.amount)),
     );
-    const totalOpenGstFailures = round2(Number(openGstFailuresAgg._sum.amount ?? 0));
-    const inv6Drift = round2(netClearingDr - totalOpenGstFailures);
+    const totalOpenGstFailuresDec = roundDec2(decVal(openGstFailuresAgg._sum.amount));
+    const inv6Drift = roundDec2(netClearingDrDec.sub(totalOpenGstFailuresDec)).toNumber();
+    const netClearingDr = netClearingDrDec.toNumber();
+    const totalOpenGstFailures = totalOpenGstFailuresDec.toNumber();
 
     const invariants: ReconciliationInvariantResult[] = [
       {

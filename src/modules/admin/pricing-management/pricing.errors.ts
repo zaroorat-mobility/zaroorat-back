@@ -101,3 +101,57 @@ export class SurgeWindowNotFoundError extends PricingAdminError {
     this.name = 'SurgeWindowNotFoundError';
   }
 }
+
+export class RentalPackageNotFoundError extends PricingAdminError {
+  constructor(id?: string) {
+    super(
+      id ? `Rental package '${id}' was not found` : 'Rental package was not found',
+      'RENTAL_PACKAGE_NOT_FOUND',
+      404,
+    );
+    this.name = 'RentalPackageNotFoundError';
+  }
+}
+
+export class RentalPackageConflictError extends PricingAdminError {
+  constructor(message: string) {
+    super(message, 'RENTAL_PACKAGE_CONFLICT', 409);
+    this.name = 'RentalPackageConflictError';
+  }
+}
+
+export class RentalFareNotFoundError extends PricingAdminError {
+  constructor(id?: string) {
+    super(
+      id ? `Rental package fare '${id}' was not found` : 'Rental package fare was not found',
+      'RENTAL_FARE_NOT_FOUND',
+      404,
+    );
+    this.name = 'RentalFareNotFoundError';
+  }
+}
+
+export class RentalFareConflictError extends PricingAdminError {
+  constructor(message: string) {
+    super(message, 'RENTAL_FARE_CONFLICT', 409);
+    this.name = 'RentalFareConflictError';
+  }
+}
+
+export class OutstationPlanNotFoundError extends PricingAdminError {
+  constructor(id?: string) {
+    super(
+      id ? `Outstation rate plan '${id}' was not found` : 'Outstation rate plan was not found',
+      'OUTSTATION_PLAN_NOT_FOUND',
+      404,
+    );
+    this.name = 'OutstationPlanNotFoundError';
+  }
+}
+
+export class OutstationPlanConflictError extends PricingAdminError {
+  constructor(message: string) {
+    super(message, 'OUTSTATION_PLAN_CONFLICT', 409);
+    this.name = 'OutstationPlanConflictError';
+  }
+}

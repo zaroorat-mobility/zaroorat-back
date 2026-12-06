@@ -3,9 +3,10 @@ import { callerId } from '@core/auth';
 import { auditActor } from '../audit/index.js';
 import { VehicleVerificationService } from '@modules/vehicles/services/vehicle-verification.service.js';
 import { VehicleTypeService } from '@modules/vehicles/services/vehicle-type.service.js';
-import { toVehicleTypeView } from '@modules/vehicles/controllers/vehicle-type.controller.js';
+import { toAdminVehicleTypeView } from '@modules/vehicles/controllers/vehicle-type.controller.js';
 import { reviewVehicleSchema } from '@modules/vehicles/schemas/vehicle.schemas.js';
 import { toVehicleView } from '@modules/vehicles/controllers/vehicle.controller.js';
+import { SOCKET_EVENT, emitPublicInvalidation } from '@modules/realtime/index.js';
 import { AdminVehicleService } from './vehicle.service.js';
 import {
   flagRenewalBodySchema,
@@ -91,18 +92,30 @@ export class AdminVehicleManagementController {
   // ───── FLEET / SERVICE TYPES CATALOG MANAGEMENT ─────
 
   async listVehicleTypes(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const types = await this.vehicleTypeService.listAll(true);
-    reply.send({ data: types.map((type) => toVehicleTypeView(type)) });
+    const items = await this.vehicleTypeService.listAllWithDetails(true);
+    reply.send({
+      data: items.map(({ vehicleType, metadata }) => toAdminVehicleTypeView(vehicleType, metadata)),
+    });
+  }
+
+  private emitCatalogChange(action: string, vehicleTypeId: string | null = null): void {
+    emitPublicInvalidation(SOCKET_EVENT.CATALOG_VEHICLE_TYPES_UPDATED, {
+      action,
+      vehicleTypeId,
+      timestamp: Date.now(),
+    });
   }
 
   async createVehicleType(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const body = createVehicleTypeBodySchema.parse(req.body);
     const created = await this.vehicleTypeService.createVehicleType(body);
+    const { vehicleType, metadata } = await this.vehicleTypeService.getWithAdminDetails(created);
     req.log.info(
-      { vehicleTypeId: created.id, code: created.code },
+      { vehicleTypeId: vehicleType.id, code: vehicleType.code },
       '[admin-vehicles] vehicle type created',
     );
-    reply.status(201).send({ data: toVehicleTypeView(created) });
+    this.emitCatalogChange('created', vehicleType.id);
+    reply.status(201).send({ data: toAdminVehicleTypeView(vehicleType, metadata) });
   }
 
   async updateVehicleType(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -112,24 +125,29 @@ export class AdminVehicleManagementController {
       id,
       body as Parameters<typeof this.vehicleTypeService.updateVehicleType>[1],
     );
+    const { vehicleType, metadata } = await this.vehicleTypeService.getWithAdminDetails(updated);
     req.log.info({ vehicleTypeId: id }, '[admin-vehicles] vehicle type updated');
-    reply.send({ data: toVehicleTypeView(updated) });
+    this.emitCatalogChange('updated', id);
+    reply.send({ data: toAdminVehicleTypeView(vehicleType, metadata) });
   }
 
   async toggleVehicleType(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = vehicleIdParamSchema.parse(req.params);
     const updated = await this.vehicleTypeService.toggleActive(id);
+    const { vehicleType, metadata } = await this.vehicleTypeService.getWithAdminDetails(updated);
     req.log.info(
-      { vehicleTypeId: id, isActive: updated.isActive },
+      { vehicleTypeId: id, isActive: vehicleType.isActive },
       '[admin-vehicles] vehicle type active status toggled',
     );
-    reply.send({ data: toVehicleTypeView(updated) });
+    this.emitCatalogChange('toggled', id);
+    reply.send({ data: toAdminVehicleTypeView(vehicleType, metadata) });
   }
 
   async reorderVehicleTypes(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const body = reorderVehicleTypesBodySchema.parse(req.body);
     await this.vehicleTypeService.reorder(body.orderings);
     req.log.info({ count: body.orderings.length }, '[admin-vehicles] vehicle types reordered');
+    this.emitCatalogChange('reordered', null);
     reply.send({ success: true });
   }
 
@@ -137,6 +155,7 @@ export class AdminVehicleManagementController {
     const { id } = vehicleIdParamSchema.parse(req.params);
     await this.vehicleTypeService.deleteVehicleType(id);
     req.log.info({ vehicleTypeId: id }, '[admin-vehicles] vehicle type deleted');
+    this.emitCatalogChange('deleted', id);
     reply.status(200).send({ success: true });
   }
 }

@@ -124,6 +124,13 @@ export class CommissionWalletController {
       reply.send({ data: options });
       return;
     }
-    reply.send({ data: { options, ...(await this.paymentService.intent.checkoutConfig()) } });
+    reply.send({
+      data: {
+        options,
+        minRecharge: paymentConfig.commissionWalletMinRecharge,
+        maxRecharge: paymentConfig.commissionWalletMaxRecharge,
+        ...(await this.paymentService.intent.checkoutConfig()),
+      },
+    });
   }
 }

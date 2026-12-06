@@ -85,14 +85,12 @@ describe('admin map provider configuration (integration)', () => {
     assert.equal(typeof body.data.primaryProvider, 'string');
     assert.equal(body.data.fallbackProviders, undefined);
     assert.ok(body.data.providers.google);
-    assert.ok(body.data.providers.mappls);
-    // The Ola provider was retired.
+    // Retired providers (Ola Maps and Mappls) are absent.
     assert.equal(body.data.providers.ola, undefined);
+    assert.equal(body.data.providers.mappls, undefined);
 
     // Secrets must never appear in the payload (not even masked)
     assert.equal(body.data.providers.google.apiKey, undefined);
-    assert.equal(body.data.providers.mappls.clientId, undefined);
-    assert.equal(body.data.providers.mappls.clientSecret, undefined);
     assert.equal(typeof body.data.providers.google.configured, 'boolean');
   });
 
@@ -240,8 +238,7 @@ describe('admin map provider configuration (integration)', () => {
     // The whole point of the split: the server key must not reach the browser,
     // in the key field or anywhere in the payload.
     assert.ok(!JSON.stringify(body).includes('test_google_server_key_7'));
-    assert.equal(body.providers.mappls.enabled, false);
-    assert.equal(body.providers.mappls.clientSdkKey, undefined);
+    assert.equal(body.providers.mappls, undefined);
   });
 
   // Google, because `resetState` does not truncate `system_settings`: a
@@ -275,96 +272,6 @@ describe('admin map provider configuration (integration)', () => {
     assert.equal(body.providers.google.clientSdkKey, undefined);
     assert.equal(body.providers.google.tileUrl, undefined);
     assert.ok(!JSON.stringify(body).includes('test_google_server_only_key'));
-  });
-
-  it('never embeds the Mappls REST credential in a tile URL on client-config', async () => {
-    const adminHeaders = await loginAdmin();
-
-    await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'mappls',
-        providers: {
-          mappls: {
-            restApiKey: 'test_mappls_rest_tile_key',
-            clientId: 'test_mappls_id',
-            clientSecret: 'test_mappls_secret',
-            clientSdkKey: 'test_mappls_sdk_key',
-          },
-        },
-      },
-    });
-
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/admin/settings/maps/client-config',
-      headers: adminHeaders,
-    });
-
-    assert.equal(res.statusCode, 200, res.payload);
-    const body = res.json().data;
-    assert.equal(body.primaryProvider, 'mappls');
-    assert.equal(body.providers.mappls.clientSdkKey, 'test_mappls_sdk_key');
-    assert.ok(body.providers.mappls.tileUrl?.includes('test_mappls_sdk_key'));
-    // Mappls puts the key in the URL path, so a leak here also reaches every
-    // proxy and CDN log between the browser and Mappls.
-    const payload = JSON.stringify(body);
-    assert.ok(!payload.includes('test_mappls_rest_tile_key'));
-    assert.ok(!payload.includes('test_mappls_secret'));
-    assert.equal(body.providers.google.enabled, false);
-    assert.equal(body.providers.google.clientSdkKey, undefined);
-  });
-  /// The public config is what the rider and driver apps will consume, so the
-  /// no-server-credential rule has to hold there too -- not just on the admin
-  /// client-config endpoint tested above. `getPublicMapConfig` used to compute a
-  /// Mappls tile key that fell back to the REST credential; that fallback is
-  /// gone, and this test is what keeps it gone.
-  it('never exposes the Mappls REST credential through the public maps config', async () => {
-    const adminHeaders = await loginAdmin();
-
-    const saved = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'mappls',
-        providers: {
-          mappls: {
-            restApiKey: 'public_cfg_rest_key',
-            clientId: 'public_cfg_client_id',
-            clientSecret: 'public_cfg_client_secret',
-            clientSdkKey: 'public_cfg_sdk_key',
-          },
-        },
-      },
-    });
-    assert.equal(saved.statusCode, 200, saved.payload);
-
-    // Read it the way a rider client would: an ordinary authenticated user.
-    const customerHeaders = await loginRegularCustomer();
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/maps/config',
-      headers: customerHeaders,
-    });
-
-    assert.equal(res.statusCode, 200, res.payload);
-    const body = res.json().data;
-    assert.equal(body.primaryProvider, 'mappls');
-
-    // The publishable key is meant to be here, embedded in the raster path.
-    assert.equal(body.providers.mappls.clientSdkKey, 'public_cfg_sdk_key');
-    assert.ok(body.providers.mappls.tileUrl?.includes('public_cfg_sdk_key'));
-
-    // Nothing server-side may appear anywhere in the payload.
-    const payload = JSON.stringify(body);
-    assert.ok(!payload.includes('public_cfg_rest_key'), 'REST key leaked to public config');
-    assert.ok(
-      !payload.includes('public_cfg_client_secret'),
-      'client secret leaked to public config',
-    );
   });
 
   it('withholds the public tile credential when only a server key is configured (google)', async () => {
@@ -428,11 +335,7 @@ describe('admin map provider configuration (integration)', () => {
       'test_google_server_key',
       'google credentials leaked between tests',
     );
-    assert.equal(
-      view.providers.mappls.configured,
-      false,
-      'mappls credentials leaked between tests',
-    );
+    assert.equal(view.providers.mappls, undefined);
 
     const clientConfig = await app.inject({
       method: 'GET',
@@ -441,12 +344,10 @@ describe('admin map provider configuration (integration)', () => {
     });
     assert.equal(clientConfig.statusCode, 200, clientConfig.payload);
     const cfg = clientConfig.json().data;
-    for (const provider of ['google', 'mappls'] as const) {
-      assert.equal(
-        cfg.providers[provider].clientSdkKey,
-        undefined,
-        `${provider} client SDK key leaked between tests`,
-      );
-    }
+    assert.equal(
+      cfg.providers.google.clientSdkKey,
+      undefined,
+      'google client SDK key leaked between tests',
+    );
   });
 });

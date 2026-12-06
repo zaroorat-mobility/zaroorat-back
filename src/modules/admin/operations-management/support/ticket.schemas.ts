@@ -25,12 +25,15 @@ export type TicketIdParam = z.infer<typeof ticketIdParamSchema>;
 
 export const createSupportTicketBodySchema = z.object({
   userId: z.string().uuid().optional(),
-  userPhoneNumber: z.string().optional(),
+  driverId: z.string().uuid().optional(),
+  userPhoneNumber: z.string().trim().min(5).max(32).optional(),
+  raisedBy: z.enum(['rider', 'driver', 'admin']).optional(),
+  raisedByName: z.string().trim().min(1).max(150).optional(),
   subject: z.string().trim().min(3).max(200),
-  description: z.string().trim().min(3).optional(),
+  description: z.string().trim().min(3).max(5000).optional(),
   categoryId: z.string().uuid().optional(),
-  categoryCode: z.string().optional(),
-  rideId: z.string().uuid().optional(),
+  categoryCode: z.string().trim().min(1).max(80).optional(),
+  rideId: z.string().trim().min(1).max(64).optional(),
   priority: z.enum(['LOW', 'NORMAL', 'HIGH', 'URGENT']).optional().default('NORMAL'),
   channel: z.enum(['APP', 'EMAIL', 'PHONE', 'CHAT', 'SOCIAL']).optional().default('APP'),
 });

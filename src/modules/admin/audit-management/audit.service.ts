@@ -52,6 +52,7 @@ export class AdminAuditService {
             OR: [
               { summary: { contains: input.search, mode: 'insensitive' } },
               { entityType: { contains: input.search, mode: 'insensitive' } },
+              ...(input.search.length === 36 ? [{ entityId: input.search }] : []),
             ],
           }
         : {}),

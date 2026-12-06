@@ -15,7 +15,7 @@ const ADMIN_PHONE = '+919876545066';
 const ADMIN_EMAIL = 'single-provider-admin@zaroorat.test';
 const ADMIN_PASSWORD = 'Admin@12345';
 
-describe('PHASE MAP-03 — strict single active map provider verification (integration)', () => {
+describe('PHASE MAP-03 — strict Google-only map provider verification (integration)', () => {
   let app: FastifyInstance;
 
   before(async () => {
@@ -54,20 +54,21 @@ describe('PHASE MAP-03 — strict single active map provider verification (integ
     return { authorization: `Bearer ${loggedIn.json().accessToken}` };
   }
 
-  // ─── 1. TEST ALL INDIVIDUAL PROVIDER SELECTIONS (PASS) ─────────────────────
+  // ─── 1. REJECT RETIRED PROVIDERS & ALLOW GOOGLE ONLY ──────────────────────
 
-  it('1.1 rejects the retired Ola provider', async () => {
+  it('1.1 rejects retired Ola and Mappls providers', async () => {
     const adminHeaders = await loginAdmin();
-    const res = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'ola' as unknown as MapProviderName,
-      },
-    });
-
-    assert.equal(res.statusCode, 400, res.payload);
+    for (const retired of ['ola', 'mappls']) {
+      const res = await app.inject({
+        method: 'PUT',
+        url: '/api/v1/admin/settings/maps',
+        headers: adminHeaders,
+        payload: {
+          primaryProvider: retired as unknown as MapProviderName,
+        },
+      });
+      assert.equal(res.statusCode, 400, res.payload);
+    }
   });
 
   it('1.2 allows Google only active', async () => {
@@ -78,7 +79,6 @@ describe('PHASE MAP-03 — strict single active map provider verification (integ
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: { google: { apiKey: 'test_google_key_222' } },
       },
     });
@@ -87,51 +87,11 @@ describe('PHASE MAP-03 — strict single active map provider verification (integ
     const body = res.json().data;
     assert.equal(body.primaryProvider, 'google');
     assert.equal(body.providers.google.enabled, true);
-    assert.equal(body.providers.mappls.enabled, false);
+    assert.equal(body.providers.mappls, undefined);
+    assert.equal(body.providers.ola, undefined);
   });
 
-  it('1.3 allows Mappls only active', async () => {
-    const adminHeaders = await loginAdmin();
-    const res = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'mappls',
-
-        providers: { mappls: { clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' } },
-      },
-    });
-
-    assert.equal(res.statusCode, 200, res.payload);
-    const body = res.json().data;
-    assert.equal(body.primaryProvider, 'mappls');
-    assert.equal(body.providers.mappls.enabled, true);
-    assert.equal(body.providers.google.enabled, false);
-  });
-
-  // ─── 2. REJECT MULTIPLE ACTIVE PROVIDERS ──────────────────────────────────
-
-  it('2.1 rejects enabling a secondary provider while another is primary', async () => {
-    const adminHeaders = await loginAdmin();
-    const res = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'google',
-        providers: {
-          google: { apiKey: 'test_google_key' },
-          mappls: { enabled: true, clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' },
-        },
-      },
-    });
-
-    assert.equal(res.statusCode, 400);
-    assert.ok(res.json().error.message.includes('Only the active provider'));
-  });
-
-  it('2.2 ignores legacy fallbackProviders field (single-provider mode)', async () => {
+  it('1.3 ignores legacy fallbackProviders field (Google-only mode)', async () => {
     const adminHeaders = await loginAdmin();
     const res = await app.inject({
       method: 'PUT',
@@ -148,12 +108,11 @@ describe('PHASE MAP-03 — strict single active map provider verification (integ
     assert.equal(res.json().data.primaryProvider, 'google');
     assert.equal(res.json().data.fallbackProviders, undefined);
     assert.equal(res.json().data.providers.google.enabled, true);
-    assert.equal(res.json().data.providers.mappls.enabled, false);
   });
 
-  // ─── 3. REJECT ZERO ACTIVE PROVIDERS / INVALID PROVIDERS ──────────────────
+  // ─── 2. REJECT ZERO ACTIVE PROVIDERS / INVALID PROVIDERS ──────────────────
 
-  it('3.1 rejects disabling the active provider', async () => {
+  it('2.1 rejects disabling the active Google provider', async () => {
     const adminHeaders = await loginAdmin();
     const res = await app.inject({
       method: 'PUT',
@@ -161,7 +120,6 @@ describe('PHASE MAP-03 — strict single active map provider verification (integ
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: {
           google: { enabled: false }, // REJECT!
         },
@@ -172,7 +130,7 @@ describe('PHASE MAP-03 — strict single active map provider verification (integ
     assert.ok(res.json().error.message.includes('cannot be disabled'));
   });
 
-  it('3.2 rejects invalid provider names', async () => {
+  it('2.2 rejects invalid provider names', async () => {
     const adminHeaders = await loginAdmin();
     const res = await app.inject({
       method: 'PUT',
@@ -186,72 +144,67 @@ describe('PHASE MAP-03 — strict single active map provider verification (integ
     assert.equal(res.statusCode, 400);
   });
 
-  // ─── 4. FAILED SWITCH ROLLBACK ─────────────────────────────────────────────
+  // ─── 3. FAILED HEALTH CHECK ROLLBACK ──────────────────────────────────────
 
-  it('4.1 preserves existing active provider if target provider health check fails', async () => {
+  it('3.1 preserves existing valid Google configuration if an update health check fails', async () => {
     const adminHeaders = await loginAdmin();
 
-    // 1. Activate Mappls
+    // 1. Save valid Google key
     const activated = await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'mappls',
-
-        providers: { mappls: { clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' } },
+        primaryProvider: 'google',
+        providers: { google: { apiKey: 'valid_google_key_123' } },
       },
     });
     assert.equal(activated.statusCode, 200, activated.payload);
+    const savedVersion = activated.json().data.version as number;
 
-    // 2. Try to switch to Google with missing key (health fails)
-    const failedSwitch = await app.inject({
+    // 2. Try updating with an explicitly failing key
+    const failedUpdate = await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
-        providers: { google: { apiKey: 'invalid_failing_key' } }, // Explicitly failing key!
+        providers: { google: { apiKey: 'invalid_failing_key' } },
       },
     });
 
-    assert.equal(failedSwitch.statusCode, 400);
+    assert.equal(failedUpdate.statusCode, 400);
 
-    // 3. Verify Mappls remains active in DB
+    // 3. Verify version and Google active state remain intact
     const currentSettings = await app.inject({
       method: 'GET',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
     });
-
-    assert.equal(currentSettings.json().data.primaryProvider, 'mappls');
+    assert.equal(currentSettings.json().data.primaryProvider, 'google');
+    assert.equal(currentSettings.json().data.version, savedVersion);
   });
 
-  // ─── 5. RUNTIME RESOLUTION & FAILURE CONTROLS ─────────────────────────────
+  // ─── 4. RUNTIME RESOLUTION & FAILURE CONTROLS ─────────────────────────────
 
-  it('5.1 resolves exactly ONE active provider in MapProviderService and raises 503 on failure', async () => {
+  it('4.1 resolves Google provider in MapProviderService and raises 503 on failure', async () => {
     const adminHeaders = await loginAdmin();
     const mapProviderService = container.resolve<MapProviderService>('mapProviderService');
 
-    // 1. Set Google as active provider
     await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: { google: { apiKey: 'test_google_key' } },
       },
     });
 
-    // 2. Resolve active provider chain
     const chain = await mapProviderService.resolveProviderChain();
     assert.equal(chain.length, 1);
     assert.equal(chain[0]?.providerName, 'google');
 
-    // 3. Test active provider failure handling (no automatic secondary call)
     const origin = { latitude: 28.6139, longitude: 77.209 };
     const destination = { latitude: 28.5355, longitude: 77.391 };
 

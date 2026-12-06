@@ -115,6 +115,8 @@ export interface AdminDispatchRequestDetailDto {
   candidates: AdminDispatchCandidateDto[];
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export class AdminDispatchService {
   constructor(private readonly db: DatabaseService) {}
 
@@ -134,10 +136,28 @@ export class AdminDispatchService {
       where.vehicleTypeId = query.vehicleTypeId;
     }
     if (query.search) {
-      const search = query.search;
+      const search = query.search.trim();
+      const matchedCustomers = await this.client.user.findMany({
+        where: {
+          OR: [
+            { phoneNumber: { contains: search, mode: 'insensitive' } },
+            { profile: { firstName: { contains: search, mode: 'insensitive' } } },
+            { profile: { lastName: { contains: search, mode: 'insensitive' } } },
+          ],
+        },
+        select: { id: true },
+        take: 100,
+      });
+      const matchedCustomerIds = matchedCustomers.map((u) => u.id);
+
       where.OR = [
         { pickupAddress: { contains: search, mode: 'insensitive' } },
         { dropAddress: { contains: search, mode: 'insensitive' } },
+        { vehicleType: { name: { contains: search, mode: 'insensitive' } } },
+        { vehicleType: { code: { contains: search, mode: 'insensitive' } } },
+        { rides: { some: { rideCode: { contains: search, mode: 'insensitive' } } } },
+        ...(matchedCustomerIds.length > 0 ? [{ customerId: { in: matchedCustomerIds } }] : []),
+        ...(UUID_REGEX.test(search) ? [{ id: search }, { rideId: search }] : []),
       ];
     }
 

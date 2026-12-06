@@ -3,6 +3,7 @@ import { auditActor } from '../audit/index.js';
 import { AdminRbacService } from './rbac.service.js';
 import {
   createRoleBodySchema,
+  deleteRoleInputSchema,
   rbacRoleSlugParamSchema,
   replaceRolePermissionsBodySchema,
 } from './rbac.schemas.js';
@@ -33,6 +34,27 @@ export class AdminRbacController {
       slug,
       body.permissionCodes,
       auditActor(req),
+    );
+    reply.send({ data });
+  }
+
+  async deleteRole(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { slug } = rbacRoleSlugParamSchema.parse(req.params);
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const rawQuery = (req.query && typeof req.query === 'object' ? req.query : {}) as Record<
+      string,
+      unknown
+    >;
+    const parsed = deleteRoleInputSchema.parse({
+      reassignToSlug: rawBody.reassignToSlug ?? rawQuery.reassignToSlug,
+    });
+    const data = await this.adminRbacService.deleteRole(
+      slug,
+      auditActor(req),
+      parsed.reassignToSlug,
     );
     reply.send({ data });
   }

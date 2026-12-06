@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { MOCK_WEBHOOK_SECRET } from '@config/payment/payment.config.js';
 import {
   selectOrderPayments,
   type PaymentGatewayProvider,
@@ -39,6 +40,10 @@ interface RazorpayPaymentEntity {
   status: string;
   captured?: boolean;
   method?: string | null;
+  fee?: number | null;
+  tax?: number | null;
+  error_code?: string | null;
+  error_description?: string | null;
   created_at?: number;
 }
 
@@ -254,6 +259,17 @@ function mapOrderStatus(status: string): string {
 }
 
 function normalisePayment(p: RazorpayPaymentEntity): ProviderPayment {
+  const feePaise =
+    typeof p.fee === 'number' && Number.isSafeInteger(p.fee) && p.fee >= 0 ? p.fee : null;
+  const taxPaise =
+    typeof p.tax === 'number' && Number.isSafeInteger(p.tax) && p.tax >= 0 ? p.tax : null;
+  const errorCode =
+    typeof p.error_code === 'string' && p.error_code.trim() !== '' ? p.error_code.trim() : null;
+  const errorDescription =
+    typeof p.error_description === 'string' && p.error_description.trim() !== ''
+      ? p.error_description.trim()
+      : null;
+
   return {
     id: p.id,
     orderId: p.order_id ?? '',
@@ -262,6 +278,10 @@ function normalisePayment(p: RazorpayPaymentEntity): ProviderPayment {
     status: normaliseStatus(p),
     method: p.method ?? null,
     createdAt: typeof p.created_at === 'number' ? new Date(p.created_at * 1000) : null,
+    ...(feePaise !== null ? { feePaise } : {}),
+    ...(taxPaise !== null ? { taxPaise } : {}),
+    ...(errorCode !== null ? { errorCode } : {}),
+    ...(errorDescription !== null ? { errorDescription } : {}),
   };
 }
 
@@ -304,7 +324,7 @@ export function verifyRazorpayWebhookSignature(
   signature: string,
   webhookSecret: string,
 ): boolean {
-  if (!signature || !webhookSecret) return false;
+  if (!signature || !webhookSecret || webhookSecret === MOCK_WEBHOOK_SECRET) return false;
   const expected = createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
   return timingSafeCompare(signature, expected);
 }

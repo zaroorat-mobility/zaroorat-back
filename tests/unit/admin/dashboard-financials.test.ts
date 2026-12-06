@@ -10,19 +10,21 @@ import {
 } from '../../../src/modules/admin/dashboard/dashboard.service.js';
 
 describe('Operations Dashboard Financial Formulas (Unit Tests)', () => {
-  it('1. Canonical Example from Spec: Gross ₹100k, Commission ₹10k, Subscription ₹5k', () => {
+  it('1. Canonical Example: Gross ₹100k, Commission ₹10k, GST ₹1,800', () => {
     const result = calculateFinancials({
       grossRideValue: 100000,
       rideCommission: 10000,
-      subscriptionRevenue: 5000,
-      platformFees: 0,
+      gstAmount: 1800,
     });
 
     assert.equal(
       result.platformRevenue,
-      15000,
-      'Platform Revenue must be Commission (₹10k) + Subscription (₹5k) = ₹15,000',
+      11800,
+      'Platform Revenue must be Commission (₹10k) + GST (₹1,800) = ₹11,800',
     );
+    assert.equal(result.commissionWithGst, 11800);
+    assert.equal(result.rideCommission, 10000);
+    assert.equal(result.gstAmount, 1800);
     assert.equal(
       result.driverRideCollections,
       90000,
@@ -30,73 +32,52 @@ describe('Operations Dashboard Financial Formulas (Unit Tests)', () => {
     );
     assert.equal(result.grossRideValue, 100000);
     assert.equal(result.rideDeductions, 10000);
-    assert.equal(result.subscriptionRevenue, 5000);
   });
 
-  it('2. Zero Rides: No rides completed, only driver subscriptions collected', () => {
+  it('2. Zero Rides: No rides completed yields zero revenue and zero collections', () => {
     const result = calculateFinancials({
       grossRideValue: 0,
       rideCommission: 0,
-      subscriptionRevenue: 2500,
-      platformFees: 0,
+      gstAmount: 0,
     });
 
-    assert.equal(result.platformRevenue, 2500, 'Platform revenue from subscriptions only');
-    assert.equal(result.grossRideValue, 0, 'No ride fare collected');
-    assert.equal(result.driverRideCollections, 0, 'Zero driver collections');
+    assert.equal(result.platformRevenue, 0);
+    assert.equal(result.grossRideValue, 0);
+    assert.equal(result.driverRideCollections, 0);
     assert.equal(result.rideDeductions, 0);
   });
 
-  it('3. Subscription Only: Ensures subscription is NOT subtracted from driver collections', () => {
-    const result = calculateFinancials({
-      grossRideValue: 5000,
-      rideCommission: 0,
-      subscriptionRevenue: 1000, // driver paid ₹1,000 for monthly subscription
-      platformFees: 0,
-    });
-
-    assert.equal(result.platformRevenue, 1000, 'Platform revenue = ₹1,000');
-    assert.equal(
-      result.driverRideCollections,
-      5000,
-      'Driver collections must remain ₹5,000 because subscription is NOT deducted from ride fares',
-    );
-  });
-
-  it('4. Commission Only: No subscription plans, only ride commissions', () => {
+  it('3. Commission Only (Zero GST): Calculates commission and driver collections cleanly', () => {
     const result = calculateFinancials({
       grossRideValue: 50000,
       rideCommission: 5000,
-      subscriptionRevenue: 0,
-      platformFees: 0,
+      gstAmount: 0,
     });
 
     assert.equal(result.platformRevenue, 5000);
+    assert.equal(result.gstAmount, 0);
     assert.equal(result.driverRideCollections, 45000);
     assert.equal(result.grossRideValue, 50000);
   });
 
-  it('5. Multiple Ledger Entries: Aggregates commission, ride platform fees, and subscriptions', () => {
-    // Simulates summing up multiple ledger entries:
-    // Commission entries: 200 + 150 + 350 = 700
-    // Platform fees: 50 + 25 = 75
-    // Subscription entries: 499 + 199 = 698
-    // Completed trip fares: 1800 + 1200 + 3500 = 6500
+  it('4. Multiple Ledger Entries: Aggregates commission, GST, and completed trip fares', () => {
     const commissions = [200, 150, 350].reduce((a, b) => a + b, 0);
-    const fees = [50, 25].reduce((a, b) => a + b, 0);
-    const subscriptions = [499, 199].reduce((a, b) => a + b, 0);
+    const gstTotal = [90, 60, 175].reduce((a, b) => a + b, 0);
     const fares = [1800, 1200, 3500].reduce((a, b) => a + b, 0);
 
     const result = calculateFinancials({
       grossRideValue: fares, // 6500
       rideCommission: commissions, // 700
-      platformFees: fees, // 75
-      subscriptionRevenue: subscriptions, // 698
+      gstAmount: gstTotal, // 325
     });
 
-    assert.equal(result.platformRevenue, 700 + 75 + 698, 'Platform revenue = 1473');
-    assert.equal(result.rideDeductions, 775, 'Ride deductions = 700 + 75');
-    assert.equal(result.driverRideCollections, 6500 - 775, 'Driver ride collections = 5725');
+    assert.equal(
+      result.platformRevenue,
+      700 + 325,
+      'Platform revenue = Commission (700) + GST (325)',
+    );
+    assert.equal(result.rideDeductions, 700, 'Ride deductions = Commission (700)');
+    assert.equal(result.driverRideCollections, 6500 - 700, 'Driver ride collections = 5800');
   });
 
   it('6. Timezone Boundary: Evaluates Asia/Kolkata date cutoffs correctly around midnight', () => {

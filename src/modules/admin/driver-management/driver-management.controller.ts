@@ -25,6 +25,7 @@ import {
   applicationDocumentParamSchema,
   applicationIdParamSchema,
   applicationNotesBodySchema,
+  applicationStatsQuerySchema,
   createManualApplicationBodySchema,
   listApplicationsQuerySchema,
 } from './applications/application.schemas.js';
@@ -64,8 +65,9 @@ export class AdminDriverManagementController {
     reply.send({ data: updated });
   }
 
-  async getApplicationStats(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const stats = await this.adminApplicationService.getVerificationStats();
+  async getApplicationStats(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = applicationStatsQuerySchema.parse(req.query);
+    const stats = await this.adminApplicationService.getVerificationStats(query);
     reply.send({ data: stats });
   }
 

@@ -1,8 +1,17 @@
 import { pricingConfig, type PricingRateCard } from '@config';
 import { GLOBAL_PRICING_CITY_CODE } from '../constants.js';
 import { Prisma } from '../../../generated/prisma/index.js';
-import type { PricingRule, RideServiceType } from '../../../generated/prisma/index.js';
+import type {
+  OutstationRatePlan,
+  OutstationTripMode,
+  PricingRule,
+  RentalPackage,
+  RentalPackageFare,
+  RideServiceType,
+} from '../../../generated/prisma/index.js';
 import { PricingRuleRepository } from '../repositories/pricing-rule.repository.js';
+import { RentalPackageRepository } from '../repositories/rental-package.repository.js';
+import { OutstationPlanRepository } from '../repositories/outstation-plan.repository.js';
 import { calculateHaversineDistanceKm } from '../utils/distance.util.js';
 import { MAX_SURGE_MULTIPLIER, MIN_SURGE_MULTIPLIER } from './surge.service.js';
 import { PricingMetrics } from '../metrics/pricing.metrics.js';
@@ -14,8 +23,10 @@ import type {
   FareCalculationParams,
   FinalFareParams,
   ItemizedFareResult,
+  OutstationRateCard,
   PricingSnapshot,
   RateCardLookupOptions,
+  RentalRateCard,
   TripEstimate,
 } from '../domain/pricing.types.js';
 
@@ -79,10 +90,552 @@ export class PricingService {
   constructor(
     private readonly pricingRuleRepository: PricingRuleRepository,
     private readonly pricingMetrics: PricingMetrics,
-    /// MapProviderService handles primary map provider routing (Ola Maps) and
-    /// failover routing providers (Google Maps, Mappls).
+    /// MapProviderService handles routing and distance matrix via Google Maps.
     private readonly mapProviderService?: MapProviderService,
+    private readonly rentalPackageRepository?: RentalPackageRepository,
+    private readonly outstationPlanRepository?: OutstationPlanRepository,
   ) {}
+
+  outstationCardFor(plan: OutstationRatePlan): OutstationRateCard {
+    const fallback = pricingConfig.defaultRateCard;
+    return Object.freeze({
+      planId: plan.id,
+      planCode: plan.code,
+      planName: plan.name,
+      originCityCode: plan.originCityCode,
+      destinationCityName: plan.destinationCityName ?? null,
+      oneWayEnabled: plan.oneWayEnabled,
+      roundTripEnabled: plan.roundTripEnabled,
+      minTripDistanceKm: decimal(plan.minTripDistanceKm) ?? 30,
+      minOneWayKm: decimal(plan.minOneWayKm) ?? 100,
+      oneWayBaseFare: decimal(plan.oneWayBaseFare) ?? 0,
+      oneWayPerKmRate: decimal(plan.oneWayPerKmRate) ?? fallback.perKm,
+      oneWayReturnFactor: Math.max(1, decimal(plan.oneWayReturnFactor) ?? 1),
+      oneWayDriverAllowance: decimal(plan.oneWayDriverAllowance) ?? 0,
+      minDailyKm: Math.max(1, decimal(plan.minDailyKm) ?? 250),
+      roundTripPerKmRate: decimal(plan.roundTripPerKmRate) ?? fallback.perKm,
+      driverAllowancePerDay: decimal(plan.driverAllowancePerDay) ?? 300,
+      nightHaltAllowance: decimal(plan.nightHaltAllowance) ?? 0,
+      freeWaitingMin: plan.freeWaitingMin ?? 15,
+      perWaitingMinute: decimal(plan.waitingPerMin) ?? 0,
+      bookingFee: decimal(plan.bookingFee) ?? 0,
+      platformFeePct: decimal(plan.platformFeePct) ?? fallback.platformFeePct,
+      platformFeeFlat: decimal(plan.platformFeeFlat) ?? fallback.platformFeeFlat,
+      taxRatePct: decimal(plan.taxRatePct) ?? fallback.taxRatePct,
+      commissionRatePct: decimal(plan.commissionRatePct) ?? fallback.commissionRatePct,
+      tollIncluded: plan.tollIncluded,
+      statePermitNote: plan.statePermitNote ?? null,
+    });
+  }
+
+  parseSnapshotOutstationCard(raw: unknown): OutstationRateCard | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const snap = raw as Partial<PricingSnapshot>;
+    const oc = snap.outstationCard;
+    if (!oc || typeof oc !== 'object') return null;
+    if (
+      typeof oc.planId !== 'string' ||
+      typeof oc.planCode !== 'string' ||
+      typeof oc.planName !== 'string'
+    ) {
+      return null;
+    }
+    const nums = [
+      oc.minTripDistanceKm,
+      oc.minOneWayKm,
+      oc.oneWayBaseFare,
+      oc.oneWayPerKmRate,
+      oc.oneWayReturnFactor,
+      oc.oneWayDriverAllowance,
+      oc.minDailyKm,
+      oc.roundTripPerKmRate,
+      oc.driverAllowancePerDay,
+      oc.nightHaltAllowance,
+      oc.freeWaitingMin,
+      oc.perWaitingMinute,
+      oc.bookingFee,
+      oc.platformFeePct,
+      oc.platformFeeFlat,
+      oc.taxRatePct,
+      oc.commissionRatePct,
+    ];
+    if (nums.some((n) => typeof n !== 'number' || !Number.isFinite(n))) return null;
+    return Object.freeze({
+      planId: oc.planId,
+      planCode: oc.planCode,
+      planName: oc.planName,
+      originCityCode: typeof oc.originCityCode === 'string' ? oc.originCityCode : 'GLOBAL',
+      destinationCityName: oc.destinationCityName ?? null,
+      oneWayEnabled: Boolean(oc.oneWayEnabled),
+      roundTripEnabled: Boolean(oc.roundTripEnabled),
+      minTripDistanceKm: oc.minTripDistanceKm,
+      minOneWayKm: oc.minOneWayKm,
+      oneWayBaseFare: oc.oneWayBaseFare,
+      oneWayPerKmRate: oc.oneWayPerKmRate,
+      oneWayReturnFactor: oc.oneWayReturnFactor,
+      oneWayDriverAllowance: oc.oneWayDriverAllowance,
+      minDailyKm: oc.minDailyKm,
+      roundTripPerKmRate: oc.roundTripPerKmRate,
+      driverAllowancePerDay: oc.driverAllowancePerDay,
+      nightHaltAllowance: oc.nightHaltAllowance,
+      freeWaitingMin: oc.freeWaitingMin,
+      perWaitingMinute: oc.perWaitingMinute,
+      bookingFee: oc.bookingFee,
+      platformFeePct: oc.platformFeePct,
+      platformFeeFlat: oc.platformFeeFlat,
+      taxRatePct: oc.taxRatePct,
+      commissionRatePct: oc.commissionRatePct,
+      tollIncluded: Boolean(oc.tollIncluded),
+      statePermitNote: oc.statePermitNote ?? null,
+    });
+  }
+
+  async resolveOutstationCardsForPoint(params: {
+    vehicleTypeIds: readonly string[];
+    cityCode?: string | undefined;
+    pickupLat?: number | undefined;
+    pickupLng?: number | undefined;
+    tripMode?: OutstationTripMode | undefined;
+    destinationText?: string | undefined;
+  }): Promise<Map<string, OutstationRateCard>> {
+    if (!this.outstationPlanRepository || params.vehicleTypeIds.length === 0) {
+      return new Map();
+    }
+    const plans = await this.outstationPlanRepository.findBestActivePlansForPoint(params);
+    const out = new Map<string, OutstationRateCard>();
+    for (const [vehicleTypeId, plan] of plans.entries()) {
+      out.set(vehicleTypeId, this.outstationCardFor(plan));
+    }
+    return out;
+  }
+
+  calculateOutstationBillingDays(departureAt: Date, returnAt?: Date | null): number {
+    if (!returnAt || Number.isNaN(departureAt.getTime()) || Number.isNaN(returnAt.getTime())) {
+      return 1;
+    }
+    const diffMs = returnAt.getTime() - departureAt.getTime();
+    if (diffMs <= 0) return 1;
+    return Math.max(1, Math.ceil(diffMs / 86_400_000));
+  }
+
+  private allocateFareTotals(params: {
+    flooredFare: Prisma.Decimal;
+    bookingFee: Prisma.Decimal;
+    platformFeePct: number;
+    platformFeeFlat: number;
+    taxRatePct: number;
+    commissionRatePct: number;
+    discountAmount?: number | undefined;
+    fareCeiling?: number | undefined;
+  }) {
+    const requestedDiscount = Prisma.Decimal.max(ZERO, D(params.discountAmount ?? 0));
+    let ceilingDiscount = ZERO;
+    if (params.fareCeiling != null && Number.isFinite(params.fareCeiling)) {
+      const ceiling = Prisma.Decimal.max(ZERO, D(params.fareCeiling));
+      const netMultiplier = D(1).plus(D(params.taxRatePct).dividedBy(100));
+      const maxNet =
+        params.platformFeePct > 0
+          ? ceiling.dividedBy(netMultiplier.plus(D(params.platformFeePct).dividedBy(100)))
+          : ceiling.minus(D(params.platformFeeFlat)).dividedBy(netMultiplier);
+      ceilingDiscount = Prisma.Decimal.max(ZERO, params.flooredFare.minus(maxNet));
+    }
+
+    const discount = toPaise(
+      Prisma.Decimal.min(
+        Prisma.Decimal.max(requestedDiscount, ceilingDiscount),
+        params.flooredFare,
+      ),
+    );
+    const netFare = toPaise(params.flooredFare.minus(discount));
+    const taxAmount = toPaise(netFare.times(D(params.taxRatePct)).dividedBy(100));
+    const platformFee =
+      params.platformFeePct > 0
+        ? toPaise(netFare.times(D(params.platformFeePct)).dividedBy(100))
+        : toPaise(D(params.platformFeeFlat));
+
+    const totalFare = toPaise(netFare.plus(taxAmount).plus(platformFee));
+    const rideRevenue = Prisma.Decimal.max(ZERO, params.flooredFare.minus(params.bookingFee));
+    const driverEarning = toPaise(
+      rideRevenue.times(D(100).minus(D(params.commissionRatePct))).dividedBy(100),
+    );
+    const platformCommission = toPaise(
+      totalFare.minus(taxAmount).minus(platformFee).minus(driverEarning),
+    );
+
+    return {
+      discount,
+      taxAmount,
+      platformFee,
+      totalFare,
+      driverEarning,
+      platformCommission,
+    };
+  }
+
+  calculateOutstationFareQuote(params: {
+    oneWayDistanceKm: number;
+    oneWayDurationMin: number;
+    outstationCard: OutstationRateCard;
+    tripMode: OutstationTripMode;
+    departureAt?: Date | null;
+    returnAt?: Date | null;
+    surgeMultiplier?: number;
+    waitingMinutes?: number;
+    discountAmount?: number;
+  }): ItemizedFareResult {
+    const isRoundTrip = params.tripMode === 'ROUND_TRIP';
+    const estimatedDistanceKm = isRoundTrip
+      ? money(params.oneWayDistanceKm * 2)
+      : money(params.oneWayDistanceKm);
+    const estimatedDurationMin = isRoundTrip
+      ? Math.max(1, Math.round(params.oneWayDurationMin * 2))
+      : Math.max(1, Math.round(params.oneWayDurationMin));
+
+    return this.priceOutstation(estimatedDistanceKm, estimatedDurationMin, params.outstationCard, {
+      tripMode: params.tripMode,
+      oneWayDistanceKm: params.oneWayDistanceKm,
+      departureAt: params.departureAt,
+      returnAt: params.returnAt,
+      surgeMultiplier: params.surgeMultiplier,
+      waitingMinutes: params.waitingMinutes,
+      discountAmount: params.discountAmount,
+    });
+  }
+
+  priceOutstation(
+    actualDistanceKm: number,
+    actualDurationMin: number,
+    card: OutstationRateCard,
+    params: {
+      tripMode?: OutstationTripMode | null | undefined;
+      oneWayDistanceKm?: number | null | undefined;
+      quotedBillingDays?: number | null | undefined;
+      departureAt?: Date | null | undefined;
+      returnAt?: Date | null | undefined;
+      surgeMultiplier?: number | undefined;
+      waitingMinutes?: number | undefined;
+      discountAmount?: number | undefined;
+      fareCeiling?: number | undefined;
+    } = {},
+  ): ItemizedFareResult {
+    const tripMode: OutstationTripMode = params.tripMode ?? 'ONE_WAY';
+    const isRoundTrip = tripMode === 'ROUND_TRIP';
+    const rawDistanceKm = Math.max(0, actualDistanceKm);
+    const rawDurationMin = Math.max(0, Math.round(actualDurationMin));
+    const oneWayDistanceKm =
+      params.oneWayDistanceKm != null && Number.isFinite(params.oneWayDistanceKm)
+        ? money(Math.max(0, params.oneWayDistanceKm))
+        : isRoundTrip
+          ? money(rawDistanceKm / 2)
+          : money(rawDistanceKm);
+
+    const bookedDays =
+      isRoundTrip && params.departureAt && params.returnAt
+        ? this.calculateOutstationBillingDays(params.departureAt, params.returnAt)
+        : 1;
+    const elapsedDays = isRoundTrip ? Math.max(1, Math.ceil(rawDurationMin / 1440)) : 1;
+    const billingDays = isRoundTrip
+      ? Math.max(bookedDays, params.quotedBillingDays ?? 1, elapsedDays)
+      : 1;
+
+    const includedMinKmDecimal = isRoundTrip
+      ? D(billingDays).times(card.minDailyKm).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+      : D(card.minOneWayKm).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    const rawDistanceDecimal = D(rawDistanceKm).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    const totalBillableKmDecimal = Prisma.Decimal.max(rawDistanceDecimal, includedMinKmDecimal);
+    const extraKmDecimal = Prisma.Decimal.max(ZERO, rawDistanceDecimal.minus(includedMinKmDecimal));
+
+    const perKmRate = isRoundTrip ? card.roundTripPerKmRate : card.oneWayPerKmRate;
+    const returnFactor = isRoundTrip ? 1 : Math.max(1, card.oneWayReturnFactor);
+
+    const baseFare = isRoundTrip ? ZERO : toPaise(D(card.oneWayBaseFare));
+    const distanceFare = toPaise(totalBillableKmDecimal.times(perKmRate).times(returnFactor));
+
+    const driverAllowance = isRoundTrip
+      ? toPaise(D(billingDays).times(card.driverAllowancePerDay))
+      : toPaise(D(card.oneWayDriverAllowance));
+    const nightHaltAllowance = isRoundTrip
+      ? toPaise(D(Math.max(0, billingDays - 1)).times(card.nightHaltAllowance))
+      : ZERO;
+    const timeFare = toPaise(driverAllowance.plus(nightHaltAllowance));
+
+    const billableWaitingMin = Math.max(0, (params.waitingMinutes ?? 0) - card.freeWaitingMin);
+    const waitingCharge = toPaise(D(billableWaitingMin).times(card.perWaitingMinute));
+    const bookingFee = toPaise(D(card.bookingFee));
+
+    const surgeableSubtotal = toPaise(baseFare.plus(distanceFare));
+    const surgeMultiplier = Math.min(
+      MAX_SURGE_MULTIPLIER,
+      Math.max(MIN_SURGE_MULTIPLIER, params.surgeMultiplier ?? 1),
+    );
+    const surgeAmount = toPaise(surgeableSubtotal.times(D(surgeMultiplier).minus(1)));
+    const subtotal = toPaise(
+      surgeableSubtotal.plus(surgeAmount).plus(timeFare).plus(waitingCharge).plus(bookingFee),
+    );
+
+    const allocated = this.allocateFareTotals({
+      flooredFare: subtotal,
+      bookingFee,
+      platformFeePct: card.platformFeePct,
+      platformFeeFlat: card.platformFeeFlat,
+      taxRatePct: card.taxRatePct,
+      commissionRatePct: card.commissionRatePct,
+      discountAmount: params.discountAmount,
+      fareCeiling: params.fareCeiling,
+    });
+
+    return {
+      estimatedDistanceKm: money(rawDistanceKm),
+      estimatedDurationMin: rawDurationMin,
+      baseFare: baseFare.toNumber(),
+      distanceFare: distanceFare.toNumber(),
+      timeFare: timeFare.toNumber(),
+      waitingCharge: waitingCharge.toNumber(),
+      bookingFee: bookingFee.toNumber(),
+      surgeMultiplier,
+      surgeAmount: surgeAmount.toNumber(),
+      subtotal: subtotal.toNumber(),
+      discountAmount: allocated.discount.toNumber(),
+      taxAmount: allocated.taxAmount.toNumber(),
+      platformFee: allocated.platformFee.toNumber(),
+      totalFare: allocated.totalFare.toNumber(),
+      driverEarning: allocated.driverEarning.toNumber(),
+      platformCommission: allocated.platformCommission.toNumber(),
+      outstation: {
+        planId: card.planId,
+        planCode: card.planCode,
+        planName: card.planName,
+        tripMode,
+        oneWayDistanceKm,
+        totalBillableKm: totalBillableKmDecimal.toNumber(),
+        includedMinKm: includedMinKmDecimal.toNumber(),
+        extraKm: extraKmDecimal.toNumber(),
+        perKmRate,
+        returnFactor,
+        billingDays,
+        driverAllowance: driverAllowance.toNumber(),
+        nightHaltAllowance: nightHaltAllowance.toNumber(),
+        tollIncluded: card.tollIncluded,
+        statePermitNote: card.statePermitNote,
+        returnAt: params.returnAt ? params.returnAt.toISOString() : null,
+      },
+    };
+  }
+
+  rentalCardFor(pkg: RentalPackage, fare: RentalPackageFare): RentalRateCard {
+    const fallback = pricingConfig.defaultRateCard;
+    return Object.freeze({
+      packageId: pkg.id,
+      packageCode: pkg.code,
+      packageName: pkg.name,
+      packageFareId: fare.id,
+      includedMinutes: pkg.durationMinutes,
+      includedKm: decimal(pkg.includedKm) ?? 0,
+      packageBaseFare: decimal(fare.packageBaseFare) ?? fallback.baseFare,
+      extraKmRate: decimal(fare.extraKmRate) ?? fallback.perKm,
+      extraMinuteRate: decimal(fare.extraMinuteRate) ?? fallback.perMinute,
+      freeWaitingMin: fare.freeWaitingMin ?? fallback.freeWaitingMin,
+      perWaitingMinute: decimal(fare.waitingPerMin) ?? fallback.perWaitingMinute,
+      bookingFee: decimal(fare.bookingFee) ?? fallback.bookingFee,
+      platformFeePct: decimal(fare.platformFeePct) ?? fallback.platformFeePct,
+      platformFeeFlat: decimal(fare.platformFeeFlat) ?? fallback.platformFeeFlat,
+      taxRatePct: decimal(fare.taxRatePct) ?? fallback.taxRatePct,
+      commissionRatePct: decimal(fare.commissionRatePct) ?? fallback.commissionRatePct,
+    });
+  }
+
+  parseSnapshotRentalCard(raw: unknown): RentalRateCard | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const snap = raw as Partial<PricingSnapshot>;
+    const rc = snap.rentalCard;
+    if (!rc || typeof rc !== 'object') return null;
+    if (
+      typeof rc.packageId !== 'string' ||
+      typeof rc.packageCode !== 'string' ||
+      typeof rc.packageName !== 'string'
+    ) {
+      return null;
+    }
+    const nums = [
+      rc.includedMinutes,
+      rc.includedKm,
+      rc.packageBaseFare,
+      rc.extraKmRate,
+      rc.extraMinuteRate,
+      rc.freeWaitingMin,
+      rc.perWaitingMinute,
+      rc.bookingFee,
+      rc.platformFeePct,
+      rc.platformFeeFlat,
+      rc.taxRatePct,
+      rc.commissionRatePct,
+    ];
+    if (nums.some((n) => typeof n !== 'number' || !Number.isFinite(n))) return null;
+    return Object.freeze({
+      packageId: rc.packageId,
+      packageCode: rc.packageCode,
+      packageName: rc.packageName,
+      packageFareId: rc.packageFareId ?? null,
+      includedMinutes: rc.includedMinutes,
+      includedKm: rc.includedKm,
+      packageBaseFare: rc.packageBaseFare,
+      extraKmRate: rc.extraKmRate,
+      extraMinuteRate: rc.extraMinuteRate,
+      freeWaitingMin: rc.freeWaitingMin,
+      perWaitingMinute: rc.perWaitingMinute,
+      bookingFee: rc.bookingFee,
+      platformFeePct: rc.platformFeePct,
+      platformFeeFlat: rc.platformFeeFlat,
+      taxRatePct: rc.taxRatePct,
+      commissionRatePct: rc.commissionRatePct,
+    });
+  }
+
+  /// Resolves winning RentalRateCard per vehicle type for a package at a pickup point.
+  async resolveRentalCardsForPoint(params: {
+    pkg: RentalPackage;
+    vehicleTypeIds: readonly string[];
+    cityCode?: string | undefined;
+    pickupLat?: number | undefined;
+    pickupLng?: number | undefined;
+  }): Promise<Map<string, RentalRateCard>> {
+    if (!this.rentalPackageRepository || params.vehicleTypeIds.length === 0) {
+      return new Map();
+    }
+    const fares = await this.rentalPackageRepository.findBestActiveFaresForPoint({
+      packageId: params.pkg.id,
+      vehicleTypeIds: params.vehicleTypeIds,
+      cityCode: params.cityCode,
+      pickupLat: params.pickupLat,
+      pickupLng: params.pickupLng,
+    });
+    const out = new Map<string, RentalRateCard>();
+    for (const [vehicleTypeId, fare] of fares.entries()) {
+      out.set(vehicleTypeId, this.rentalCardFor(params.pkg, fare));
+    }
+    return out;
+  }
+
+  calculateRentalFareQuote(params: {
+    rentalCard: RentalRateCard;
+    surgeMultiplier?: number;
+    waitingMinutes?: number;
+    discountAmount?: number;
+  }): ItemizedFareResult {
+    return this.priceRental(
+      params.rentalCard.includedKm,
+      params.rentalCard.includedMinutes,
+      params.rentalCard,
+      params,
+    );
+  }
+
+  priceRental(
+    actualDistanceKm: number,
+    actualDurationMin: number,
+    rentalCard: RentalRateCard,
+    params: {
+      surgeMultiplier?: number;
+      waitingMinutes?: number;
+      discountAmount?: number;
+      fareCeiling?: number;
+    } = {},
+  ): ItemizedFareResult {
+    const billableDistanceKm = Math.max(0, actualDistanceKm);
+    const billableDurationMin = Math.max(0, actualDurationMin);
+    const extraKmDecimal = Prisma.Decimal.max(
+      ZERO,
+      D(billableDistanceKm)
+        .minus(rentalCard.includedKm)
+        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP),
+    );
+    const extraKm = extraKmDecimal.toNumber();
+    const extraMinutes = Math.max(0, Math.round(billableDurationMin - rentalCard.includedMinutes));
+
+    const packageBaseFare = toPaise(D(rentalCard.packageBaseFare));
+    const distanceFare = toPaise(extraKmDecimal.times(rentalCard.extraKmRate));
+    const timeFare = toPaise(D(extraMinutes).times(rentalCard.extraMinuteRate));
+    const billableWaitingMin = Math.max(
+      0,
+      (params.waitingMinutes ?? 0) - rentalCard.freeWaitingMin,
+    );
+    const waitingCharge = toPaise(D(billableWaitingMin).times(rentalCard.perWaitingMinute));
+    const bookingFee = toPaise(D(rentalCard.bookingFee));
+
+    const surgeableSubtotal = toPaise(packageBaseFare.plus(distanceFare).plus(timeFare));
+    const surgeMultiplier = Math.min(
+      MAX_SURGE_MULTIPLIER,
+      Math.max(MIN_SURGE_MULTIPLIER, params.surgeMultiplier ?? 1),
+    );
+    const surgeAmount = toPaise(surgeableSubtotal.times(D(surgeMultiplier).minus(1)));
+    const subtotal = toPaise(
+      surgeableSubtotal.plus(surgeAmount).plus(waitingCharge).plus(bookingFee),
+    );
+
+    const flooredFare = Prisma.Decimal.max(packageBaseFare, subtotal);
+    const requestedDiscount = Prisma.Decimal.max(ZERO, D(params.discountAmount ?? 0));
+
+    let ceilingDiscount = ZERO;
+    if (params.fareCeiling != null && Number.isFinite(params.fareCeiling)) {
+      const ceiling = Prisma.Decimal.max(ZERO, D(params.fareCeiling));
+      const netMultiplier = D(1).plus(D(rentalCard.taxRatePct).dividedBy(100));
+      const maxNet =
+        rentalCard.platformFeePct > 0
+          ? ceiling.dividedBy(netMultiplier.plus(D(rentalCard.platformFeePct).dividedBy(100)))
+          : ceiling.minus(D(rentalCard.platformFeeFlat)).dividedBy(netMultiplier);
+      ceilingDiscount = Prisma.Decimal.max(ZERO, flooredFare.minus(maxNet));
+    }
+
+    const discount = toPaise(
+      Prisma.Decimal.min(Prisma.Decimal.max(requestedDiscount, ceilingDiscount), flooredFare),
+    );
+    const netFare = toPaise(flooredFare.minus(discount));
+
+    const taxAmount = toPaise(netFare.times(D(rentalCard.taxRatePct)).dividedBy(100));
+    const platformFee =
+      rentalCard.platformFeePct > 0
+        ? toPaise(netFare.times(D(rentalCard.platformFeePct)).dividedBy(100))
+        : toPaise(D(rentalCard.platformFeeFlat));
+
+    const totalFare = toPaise(netFare.plus(taxAmount).plus(platformFee));
+    const rideRevenue = Prisma.Decimal.max(ZERO, flooredFare.minus(bookingFee));
+    const driverEarning = toPaise(
+      rideRevenue.times(D(100).minus(D(rentalCard.commissionRatePct))).dividedBy(100),
+    );
+    const platformCommission = toPaise(
+      totalFare.minus(taxAmount).minus(platformFee).minus(driverEarning),
+    );
+
+    return {
+      estimatedDistanceKm: billableDistanceKm,
+      estimatedDurationMin: billableDurationMin,
+      baseFare: packageBaseFare.toNumber(),
+      distanceFare: distanceFare.toNumber(),
+      timeFare: timeFare.toNumber(),
+      waitingCharge: waitingCharge.toNumber(),
+      bookingFee: bookingFee.toNumber(),
+      surgeMultiplier,
+      surgeAmount: surgeAmount.toNumber(),
+      subtotal: subtotal.toNumber(),
+      discountAmount: discount.toNumber(),
+      taxAmount: taxAmount.toNumber(),
+      platformFee: platformFee.toNumber(),
+      totalFare: totalFare.toNumber(),
+      driverEarning: driverEarning.toNumber(),
+      platformCommission: platformCommission.toNumber(),
+      rental: {
+        packageId: rentalCard.packageId,
+        packageCode: rentalCard.packageCode,
+        packageName: rentalCard.packageName,
+        includedMinutes: rentalCard.includedMinutes,
+        includedKm: rentalCard.includedKm,
+        extraKm,
+        extraMinutes,
+        extraKmRate: rentalCard.extraKmRate,
+        extraMinuteRate: rentalCard.extraMinuteRate,
+      },
+    };
+  }
 
   /// Takes a stored rule or an unsaved one (the admin fare preview), so both are turned
   /// into a rate card — defaults included — by this one mapping.
@@ -420,8 +973,7 @@ export class PricingService {
 
   /// Estimate the trip distance and duration for authoritative pricing.
   ///
-  /// Primary path: MapProviderService — queries primary map provider (Ola Maps)
-  /// and configured failover providers (Google Maps, Mappls). Returns real road
+  /// Primary path: MapProviderService — queries Google Maps for real road
   /// distance and traffic-aware duration.
   ///
   /// Production policy: If all external routing providers fail, this method
@@ -566,6 +1118,90 @@ export class PricingService {
         `actualDurationMin must be a non-negative number, got ${params.actualDurationMin}`,
       );
     }
+
+    const snapshotRentalCard = params.pricingSnapshot
+      ? this.parseSnapshotRentalCard(params.pricingSnapshot)
+      : null;
+    if (params.rentalCard || snapshotRentalCard || params.serviceType === 'RENTAL') {
+      let rentalCard = params.rentalCard ?? snapshotRentalCard;
+      if (!rentalCard && params.rentalPackageId && this.rentalPackageRepository) {
+        const pkg = await this.rentalPackageRepository.findPackageById(params.rentalPackageId);
+        if (pkg) {
+          const fare = await this.rentalPackageRepository.findBestActiveFare({
+            packageId: pkg.id,
+            vehicleTypeId: params.vehicleTypeId,
+            cityCode: params.cityCode,
+            pickupLat: params.pickupLat,
+            pickupLng: params.pickupLng,
+          });
+          if (fare) {
+            rentalCard = this.rentalCardFor(pkg, fare);
+          }
+        }
+      }
+      if (rentalCard) {
+        return this.priceRental(
+          params.actualDistanceKm,
+          params.actualDurationMin,
+          rentalCard,
+          params,
+        );
+      }
+    }
+
+    const snapshotOutstationCard = params.pricingSnapshot
+      ? this.parseSnapshotOutstationCard(params.pricingSnapshot)
+      : null;
+    if (params.outstationCard || snapshotOutstationCard || params.serviceType === 'OUTSTATION') {
+      let outstationCard = params.outstationCard ?? snapshotOutstationCard;
+      if (!outstationCard && params.outstationRatePlanId && this.outstationPlanRepository) {
+        const plan = await this.outstationPlanRepository.findPlanById(params.outstationRatePlanId);
+        if (plan) {
+          outstationCard = this.outstationCardFor(plan);
+        }
+      }
+      if (!outstationCard && this.outstationPlanRepository) {
+        const plan = await this.outstationPlanRepository.findBestActivePlan({
+          vehicleTypeId: params.vehicleTypeId,
+          cityCode: params.cityCode,
+          pickupLat: params.pickupLat,
+          pickupLng: params.pickupLng,
+          tripMode: params.tripMode ?? params.pricingSnapshot?.tripMode ?? undefined,
+        });
+        if (plan) {
+          outstationCard = this.outstationCardFor(plan);
+        }
+      }
+      if (outstationCard) {
+        const tripMode = params.tripMode ?? params.pricingSnapshot?.tripMode ?? 'ONE_WAY';
+        const departureAt =
+          params.departureAt ??
+          (params.pricingSnapshot?.scheduledFor
+            ? new Date(params.pricingSnapshot.scheduledFor)
+            : params.pricingSnapshot?.capturedAt
+              ? new Date(params.pricingSnapshot.capturedAt)
+              : null);
+        const returnAt =
+          params.returnAt ??
+          (params.pricingSnapshot?.returnAt ? new Date(params.pricingSnapshot.returnAt) : null);
+        return this.priceOutstation(
+          params.actualDistanceKm,
+          params.actualDurationMin,
+          outstationCard,
+          {
+            tripMode,
+            quotedBillingDays: params.pricingSnapshot?.quotedBillingDays ?? null,
+            departureAt,
+            returnAt,
+            surgeMultiplier: params.surgeMultiplier,
+            waitingMinutes: params.waitingMinutes,
+            discountAmount: params.discountAmount,
+            fareCeiling: params.fareCeiling,
+          },
+        );
+      }
+    }
+
     const snapshotCard = params.pricingSnapshot
       ? this.parseSnapshotRateCard(params.pricingSnapshot)
       : null;
@@ -593,13 +1229,33 @@ export class PricingService {
     estimatedDurationMin: number | null;
     vehicleTypeId: string;
     pricingRuleId: string | null;
+    serviceType?: RideServiceType | null;
+    rentalPackageId?: string | null;
+    outstationRatePlanId?: string | null;
+    tripMode?: OutstationTripMode | null;
+    scheduledFor?: Date | null;
+    returnAt?: Date | null;
+    pricingSnapshot?: unknown;
   }): Promise<number> {
+    const rawSnapshot =
+      request.pricingSnapshot && typeof request.pricingSnapshot === 'object'
+        ? (request.pricingSnapshot as PricingSnapshot)
+        : null;
     const fare = await this.calculateFinalFare({
       actualDistanceKm:
         request.estimatedDistanceKm != null ? Number(request.estimatedDistanceKm) : 0,
       actualDurationMin: request.estimatedDurationMin ?? 0,
       vehicleTypeId: request.vehicleTypeId,
       pricingRuleId: request.pricingRuleId,
+      ...(request.serviceType != null ? { serviceType: request.serviceType } : {}),
+      ...(request.rentalPackageId != null ? { rentalPackageId: request.rentalPackageId } : {}),
+      ...(request.outstationRatePlanId != null
+        ? { outstationRatePlanId: request.outstationRatePlanId }
+        : {}),
+      ...(request.tripMode != null ? { tripMode: request.tripMode } : {}),
+      ...(request.scheduledFor != null ? { departureAt: request.scheduledFor } : {}),
+      ...(request.returnAt != null ? { returnAt: request.returnAt } : {}),
+      ...(rawSnapshot ? { pricingSnapshot: rawSnapshot } : {}),
     });
     return fare.platformCommission;
   }

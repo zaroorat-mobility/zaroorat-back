@@ -1,11 +1,14 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { PermissionRepository } from '@modules/auth/repositories/permission.repository.js';
 import { SYSTEM_ADMIN_ROLE_SLUG } from '@modules/auth/constants/auth.constants.js';
+import type { AdminMapSettingsService } from '@modules/admin/system-settings/map/services/admin-map-settings.service.js';
 import { AdminDashboardService } from './dashboard.service.js';
 import {
   activityQuerySchema,
+  dateRangeQuerySchema,
   financialAnalyticsQuerySchema,
   liveDriversQuerySchema,
+  mapOverlaysQuerySchema,
 } from './dashboard.schemas.js';
 
 /** Query parsing throws ZodError on invalid input; dashboard.routes.ts answers it with 400. */
@@ -13,33 +16,50 @@ export class AdminDashboardController {
   constructor(
     private readonly adminDashboardService: AdminDashboardService,
     private readonly permissionRepository: PermissionRepository,
+    private readonly adminMapSettingsService?: AdminMapSettingsService,
   ) {}
 
-  async getOverview(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
-    reply.send(await this.adminDashboardService.getOverview());
+  async getOverview(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = dateRangeQuerySchema.parse(req.query ?? {});
+    reply.send(await this.adminDashboardService.getOverview(query));
   }
 
-  async getFinancials(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
-    reply.send(await this.adminDashboardService.getFinancials());
+  async getFinancials(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = dateRangeQuerySchema.parse(req.query ?? {});
+    reply.send(await this.adminDashboardService.getFinancials(query));
   }
 
   async getStats(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
     reply.send(await this.adminDashboardService.getStats());
   }
 
-  async getAnalytics(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
-    reply.send(await this.adminDashboardService.getAnalytics());
+  async getAnalytics(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = dateRangeQuerySchema.parse(req.query ?? {});
+    reply.send(await this.adminDashboardService.getAnalytics(query));
   }
 
   async getFinancialAnalytics(req: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const { range } = financialAnalyticsQuerySchema.parse(req.query);
-    reply.send(await this.adminDashboardService.getFinancialAnalytics(range));
+    const query = financialAnalyticsQuerySchema.parse(req.query ?? {});
+    reply.send(await this.adminDashboardService.getFinancialAnalytics(query));
   }
 
   async getLiveDrivers(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     reply.send(
       await this.adminDashboardService.getLiveDrivers(liveDriversQuerySchema.parse(req.query)),
     );
+  }
+
+  async getMapOverlays(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = mapOverlaysQuerySchema.parse(req.query ?? {});
+    reply.send(await this.adminDashboardService.getMapOverlays(query));
+  }
+
+  async getMapConfig(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!this.adminMapSettingsService) {
+      reply.send({ data: null });
+      return;
+    }
+    reply.send({ data: await this.adminMapSettingsService.getMapClientConfig() });
   }
 
   async getActivity(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -57,7 +77,8 @@ export class AdminDashboardController {
     const auth = req.auth;
     if (!auth) return false;
     if (auth.roles.includes(SYSTEM_ADMIN_ROLE_SLUG)) return true;
-    const held = await this.permissionRepository.findAllowedCodesForUser(auth.userId);
+    const held =
+      auth.permissions ?? (await this.permissionRepository.findAllowedCodesForUser(auth.userId));
     return held.includes('audit:read');
   }
 }

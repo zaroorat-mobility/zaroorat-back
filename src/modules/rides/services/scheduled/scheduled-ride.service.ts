@@ -39,6 +39,11 @@ export class ScheduledRideService {
         request: {
           select: {
             id: true,
+            serviceType: true,
+            tripMode: true,
+            returnAt: true,
+            rentalPackageId: true,
+            outstationRatePlanId: true,
             vehicleTypeId: true,
             pickupAddress: true,
             pickupLat: true,
@@ -67,6 +72,11 @@ export class ScheduledRideService {
       requestId: row.requestId,
       status: row.status,
       scheduledFor: row.scheduledFor.toISOString(),
+      serviceType: row.request.serviceType,
+      tripMode: row.request.tripMode,
+      returnAt: row.request.returnAt?.toISOString() ?? null,
+      rentalPackageId: row.request.rentalPackageId,
+      outstationRatePlanId: row.request.outstationRatePlanId,
       driverAssigned: row.driverId != null,
       rideId: row.rideId,
       vehicleTypeId: row.request.vehicleTypeId,
@@ -143,6 +153,9 @@ export class ScheduledRideService {
         request: {
           select: {
             id: true,
+            serviceType: true,
+            tripMode: true,
+            returnAt: true,
             pickupAddress: true,
             dropAddress: true,
             pickupLat: true,
@@ -150,6 +163,7 @@ export class ScheduledRideService {
             dropLat: true,
             dropLng: true,
             quotedFare: true,
+            estimatedDistanceKm: true,
             vehicleTypeId: true,
           },
         },
@@ -164,6 +178,9 @@ export class ScheduledRideService {
       driverId: row.driverId,
       scheduledFor: row.scheduledFor.toISOString(),
       status: row.status,
+      serviceType: row.request.serviceType,
+      tripMode: row.request.tripMode,
+      returnAt: row.request.returnAt?.toISOString() ?? null,
       reminderSentAt: row.reminderSentAt?.toISOString() ?? null,
       rideId: row.rideId,
       pickupAddress: row.request.pickupAddress,
@@ -173,6 +190,8 @@ export class ScheduledRideService {
       dropLat: row.request.dropLat != null ? Number(row.request.dropLat) : null,
       dropLng: row.request.dropLng != null ? Number(row.request.dropLng) : null,
       quotedFare: row.request.quotedFare != null ? Number(row.request.quotedFare) : null,
+      estimatedDistanceKm:
+        row.request.estimatedDistanceKm != null ? Number(row.request.estimatedDistanceKm) : null,
       vehicleTypeId: row.request.vehicleTypeId,
     }));
   }

@@ -1,5 +1,9 @@
 import { config } from '@config';
-import { assertGatewayImplemented, paymentConfig } from '@config/payment/payment.config.js';
+import {
+  assertGatewayImplemented,
+  MOCK_WEBHOOK_SECRET,
+  paymentConfig,
+} from '@config/payment/payment.config.js';
 import type { PaymentGatewayName } from '@config/payment/payment.config.js';
 import { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import {
@@ -81,20 +85,72 @@ export class PaymentGatewayResolverService {
   async webhookSecretFor(name: PaymentGatewayName): Promise<string> {
     const settings = await this.systemSettingService.getCategorySettings(PAYMENT_SETTINGS_CATEGORY);
     if (name === 'razorpay') {
-      return this.stringSetting(
+      const secret = this.stringSetting(
         settings,
         PAYMENT_SETTING_KEYS.RAZORPAY_WEBHOOK_SECRET,
         paymentConfig.razorpayWebhookSecret,
       );
+      return secret && secret !== MOCK_WEBHOOK_SECRET ? secret : '';
     }
     if (name === 'stripe') {
-      return this.stringSetting(
+      const secret = this.stringSetting(
         settings,
         PAYMENT_SETTING_KEYS.STRIPE_WEBHOOK_SECRET,
         paymentConfig.stripeWebhookSecret,
       );
+      return secret && secret !== MOCK_WEBHOOK_SECRET ? secret : '';
     }
     return paymentConfig.webhookSecret;
+  }
+
+  /// Active webhook verification secret(s). Supports zero-downtime Razorpay
+  /// webhook secret rotation via optional previous secret + expiry window.
+  async webhookSecretsFor(name: PaymentGatewayName): Promise<string[]> {
+    const settings = await this.systemSettingService.getCategorySettings(PAYMENT_SETTINGS_CATEGORY);
+    const primary =
+      name === 'razorpay'
+        ? this.stringSetting(
+            settings,
+            PAYMENT_SETTING_KEYS.RAZORPAY_WEBHOOK_SECRET,
+            paymentConfig.razorpayWebhookSecret,
+          )
+        : name === 'stripe'
+          ? this.stringSetting(
+              settings,
+              PAYMENT_SETTING_KEYS.STRIPE_WEBHOOK_SECRET,
+              paymentConfig.stripeWebhookSecret,
+            )
+          : paymentConfig.webhookSecret;
+
+    const secrets: string[] = [];
+    const isRealProvider = name === 'razorpay' || name === 'stripe';
+    if (primary && (!isRealProvider || primary !== MOCK_WEBHOOK_SECRET)) {
+      secrets.push(primary);
+    }
+
+    if (name === 'razorpay') {
+      const expiresAtRaw = settings
+        .get(PAYMENT_SETTING_KEYS.RAZORPAY_PREVIOUS_WEBHOOK_SECRET_EXPIRES_AT)
+        ?.value?.trim();
+      const notExpired =
+        !expiresAtRaw ||
+        (!Number.isNaN(Date.parse(expiresAtRaw)) && Date.parse(expiresAtRaw) > Date.now());
+      if (notExpired) {
+        const previous = this.stringSetting(
+          settings,
+          PAYMENT_SETTING_KEYS.RAZORPAY_PREVIOUS_WEBHOOK_SECRET,
+          paymentConfig.razorpayWebhookPreviousSecret,
+        );
+        if (previous && previous !== MOCK_WEBHOOK_SECRET && !secrets.includes(previous)) {
+          secrets.push(previous);
+        }
+      }
+    }
+
+    if (isRealProvider) {
+      return secrets;
+    }
+    return secrets.length > 0 ? secrets : [paymentConfig.webhookSecret];
   }
 
   /// The company checkout email and the Driver App's method switches, read

@@ -1,5 +1,6 @@
 import { DriverRepository } from '../../repositories/driver.repository.js';
 import { DriverSubscriptionRepository } from '@modules/subscriptions/repositories/driver-subscription.repository.js';
+import { paymentConfig } from '@config/payment/payment.config.js';
 import {
   CommissionService,
   GstRecoveryService,
@@ -26,6 +27,7 @@ export interface DriverCommissionTerms {
   combinedDeductionPct: number | null;
   commissionDeductionActive: boolean;
   gstRecoveryActive: boolean;
+  minOnlineBalance: number;
 }
 
 export class PaymentModelService {
@@ -35,6 +37,14 @@ export class PaymentModelService {
     private readonly featureFlagService?: FeatureFlagReader,
     private readonly commissionService?: CommissionService,
     private readonly gstRecoveryService?: GstRecoveryService,
+    private readonly platformConfigResolver?: {
+      getRideConfig: () => Promise<{ commissionMinOnlineBalance: number }>;
+    },
+    private readonly vehicleEligibilityService?: {
+      check: (
+        driverId: string,
+      ) => Promise<{ eligible: boolean; vehicle?: { vehicleTypeId?: string | null } }>;
+    },
   ) {}
 
   private async isSubscriptionModelEnabled(): Promise<boolean> {
@@ -127,6 +137,7 @@ export class PaymentModelService {
           combinedDeductionPct: null,
           commissionDeductionActive: false,
           gstRecoveryActive: false,
+          minOnlineBalance: 0,
         };
       }
     }
@@ -136,12 +147,22 @@ export class PaymentModelService {
     let commissionDeductionActive = false;
     let gstRecoveryActive = false;
 
+    let resolvedVehicleTypeId = ctx?.vehicleTypeId ?? null;
+    if (!resolvedVehicleTypeId && this.vehicleEligibilityService) {
+      try {
+        const eligibility = await this.vehicleEligibilityService.check(driverId);
+        resolvedVehicleTypeId = eligibility.vehicle?.vehicleTypeId ?? null;
+      } catch {
+        resolvedVehicleTypeId = null;
+      }
+    }
+
     if (this.commissionService) {
       commissionDeductionActive = await this.commissionService.isWalletDeductionEnabled();
       try {
         const cfg = await this.commissionService.resolve({
           cityCode: ctx?.cityCode ?? null,
-          vehicleTypeId: ctx?.vehicleTypeId ?? null,
+          vehicleTypeId: resolvedVehicleTypeId,
         });
         commissionRatePct = cfg.isEnabled ? cfg.commissionRatePct : 0;
       } catch {
@@ -154,7 +175,7 @@ export class PaymentModelService {
       try {
         const cfg = await this.gstRecoveryService.resolve({
           cityCode: ctx?.cityCode ?? null,
-          vehicleTypeId: ctx?.vehicleTypeId ?? null,
+          vehicleTypeId: resolvedVehicleTypeId,
         });
         gstRecoveryRatePct = cfg.isEnabled ? cfg.recoveryRatePct : 0;
       } catch {
@@ -167,6 +188,14 @@ export class PaymentModelService {
         ? Math.round(((commissionRatePct ?? 0) + (gstRecoveryRatePct ?? 0)) * 100) / 100
         : null;
 
+    const requiresWalletMin =
+      commissionRatePct !== null ? commissionRatePct > 0 : commissionDeductionActive;
+    const minOnlineBalance = requiresWalletMin
+      ? this.platformConfigResolver
+        ? (await this.platformConfigResolver.getRideConfig()).commissionMinOnlineBalance
+        : paymentConfig.commissionWalletMinOnlineBalance
+      : 0;
+
     return {
       paymentModel: driver.paymentModel,
       grandfathered: false,
@@ -178,6 +207,7 @@ export class PaymentModelService {
       combinedDeductionPct,
       commissionDeductionActive,
       gstRecoveryActive,
+      minOnlineBalance,
     };
   }
 

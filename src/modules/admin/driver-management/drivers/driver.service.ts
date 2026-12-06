@@ -1,5 +1,6 @@
 import { DatabaseService } from '@core/database';
 import { vehicleTypeGroup } from '@modules/vehicles/services/vehicle-type.service.js';
+import { vehicleImageDtoFields } from '@modules/vehicles/services/vehicle-image.helper.js';
 import { CommissionWalletRepository } from '@modules/payments/repositories/commission-wallet.repository.js';
 import { maskAccountNumber, protectAccountNumber } from '@shared/crypto/bank-account-crypto.js';
 import type { UserStatus } from '@core/database/types';
@@ -8,8 +9,12 @@ import { UserRepository } from '@modules/auth/repositories/user.repository.js';
 import { SessionService } from '@modules/auth/services/session/session.service.js';
 import type { EpochService } from '@modules/auth/services/token/epoch.service.js';
 import { DriverService } from '@modules/drivers/services/driver.service.js';
+import { LedgerService } from '@modules/payments/services/ledger/ledger.service.js';
 import { lockForAudit, recordAdminAction, type AuditActor } from '../../audit/index.js';
+import { executeCommissionWalletAdminAdjustment } from '../../payment-management/commission-wallet-adjustment.helper.js';
 import { AdminDriverConflictError, AdminDriverNotFoundError } from '../driver.errors.js';
+import { resolveIstDateBounds } from '../utils/date-range.util.js';
+import { buildFleetDriverWhere } from './driver-query.util.js';
 import type { ListDriversQuery, UpdateDriverBody } from './driver.schemas.js';
 
 export type DriverStatusDto =
@@ -122,6 +127,7 @@ export interface DriverDetailsDto extends DriverListItemDto {
     seatsCapacity?: number;
     manufacturingYear?: number;
     photoUrl?: string | undefined;
+    images?: Array<{ id: string; imageType: string; imageUrl: string }>;
     rcNumber?: string;
     insuranceNo?: string;
     insuranceExpiry?: string;
@@ -281,6 +287,7 @@ export class AdminDriverService {
     private readonly sessionService: SessionService,
     private readonly epochService: EpochService,
     private readonly commissionWalletRepository: CommissionWalletRepository,
+    private readonly ledgerService?: LedgerService,
   ) {}
 
   /// `narrow` filters the rows in the query itself, so paging and the total count are over
@@ -291,39 +298,58 @@ export class AdminDriverService {
   ): Promise<{
     data: DriverListItemDto[];
     meta: { currentPage: number; totalPages: number; pageSize: number; totalCount: number };
+    counts: {
+      all: number;
+      active: number;
+      offline: number;
+      suspended: number;
+      blocked: number;
+    };
   }> {
     const skip = (query.page - 1) * query.limit;
     const base = this.driverWhere(query);
-    const where = narrow ? { AND: [base, narrow] } : base;
-    const [rows, totalCount] = await Promise.all([
-      this.databaseService.client.driver.findMany({
-        where: where as never,
-        include: {
-          profile: true,
-          wallet: true,
-          commissionWallet: true,
-          onlineStatus: true,
-          user: { include: { profile: true } },
-          documents: {
-            select: { id: true, documentType: true, expiresAt: true, verificationStatus: true },
+    const where = buildFleetDriverWhere(base, narrow);
+    const baseWithoutStatus = this.driverWhere({ ...query, status: 'all' });
+    const countBase = buildFleetDriverWhere(baseWithoutStatus, narrow);
+
+    const [rows, totalCount, allCount, activeCount, offlineCount, suspendedCount, blockedCount] =
+      await Promise.all([
+        this.databaseService.client.driver.findMany({
+          where: where as never,
+          include: {
+            profile: true,
+            wallet: true,
+            commissionWallet: true,
+            onlineStatus: true,
+            user: { include: { profile: true } },
+            documents: {
+              select: { id: true, documentType: true, expiresAt: true, verificationStatus: true },
+            },
+            assignments: {
+              where: { status: 'ACTIVE', releasedAt: null },
+              take: 1,
+              include: { vehicle: { include: { vehicleType: true, documents: true } } },
+            },
           },
-          subscriptions: {
-            orderBy: { createdAt: 'desc' },
-            take: 1,
-            include: { plan: true },
-          },
-          assignments: {
-            where: { status: 'ACTIVE', releasedAt: null },
-            take: 1,
-            include: { vehicle: { include: { vehicleType: true, documents: true } } },
-          },
-        },
-        orderBy: { createdAt: 'desc' },
-        skip,
-        take: query.limit,
-      }),
-      this.databaseService.client.driver.count({ where: where as never }),
-    ]);
+          orderBy: { createdAt: 'desc' },
+          skip,
+          take: query.limit,
+        }),
+        this.databaseService.client.driver.count({ where: where as never }),
+        this.databaseService.client.driver.count({ where: countBase as never }),
+        this.databaseService.client.driver.count({
+          where: { AND: [countBase, this.driverStatusWhere('active')] } as never,
+        }),
+        this.databaseService.client.driver.count({
+          where: { AND: [countBase, this.driverStatusWhere('offline')] } as never,
+        }),
+        this.databaseService.client.driver.count({
+          where: { AND: [countBase, this.driverStatusWhere('suspended')] } as never,
+        }),
+        this.databaseService.client.driver.count({
+          where: { AND: [countBase, this.driverStatusWhere('blocked')] } as never,
+        }),
+      ]);
 
     const data = rows.map((row) => this.toListDto(row as never));
     const totalPages = Math.max(1, Math.ceil(totalCount / query.limit));
@@ -334,6 +360,13 @@ export class AdminDriverService {
         totalPages,
         pageSize: query.limit,
         totalCount,
+      },
+      counts: {
+        all: allCount,
+        active: activeCount,
+        offline: offlineCount,
+        suspended: suspendedCount,
+        blocked: blockedCount,
       },
     };
   }
@@ -390,7 +423,7 @@ export class AdminDriverService {
               backFile: { select: { contentType: true, fileName: true } },
             },
           },
-          images: { orderBy: { uploadedAt: 'desc' }, take: 1 },
+          images: { orderBy: { uploadedAt: 'desc' }, take: 20 },
         },
       })) as unknown as typeof vehicle;
     }
@@ -405,7 +438,7 @@ export class AdminDriverService {
               backFile: { select: { contentType: true, fileName: true } },
             },
           },
-          images: { orderBy: { uploadedAt: 'desc' }, take: 1 },
+          images: { orderBy: { uploadedAt: 'desc' }, take: 20 },
         },
       })) as unknown as typeof vehicle;
     }
@@ -548,7 +581,10 @@ export class AdminDriverService {
               ...(vehicle.manufacturingYear
                 ? { manufacturingYear: vehicle.manufacturingYear }
                 : {}),
-              ...(vehicle.images?.[0]?.imageUrl ? { photoUrl: vehicle.images[0].imageUrl } : {}),
+              ...vehicleImageDtoFields(vehicle.images, [
+                ...(vehicle.documents ?? []),
+                ...(row.documents ?? []),
+              ]),
               ...vehicleDocFields(vehicle.documents ?? []),
             },
           }
@@ -800,41 +836,15 @@ export class AdminDriverService {
     actor: AuditActor,
     notes: string,
   ): Promise<DriverDetailsDto> {
-    if (amount <= 0) throw new Error('Top-up amount must be greater than zero');
-    await this.databaseService.transactionManager.execute(async (tx) => {
-      await lockForAudit(tx, 'drivers', driverId);
-      // The wallet row lock every other balance writer takes (ride commission
-      // deduction, recharge, refund). Locking only the driver row let a ride's
-      // commission deduction commit between this read and the write below, and
-      // the write then put the pre-deduction balance back — commission lost.
-      await this.commissionWalletRepository.getOrCreateWallet(driverId, tx);
-      const wallet = await this.commissionWalletRepository.lockForUpdate(driverId, tx);
-      if (!wallet) throw new Error('Commission wallet could not be locked');
-      const newBalance = new Prisma.Decimal(wallet.balance).add(new Prisma.Decimal(amount));
-      await tx.driverCommissionWallet.update({
-        where: { id: wallet.id },
-        data: { balance: newBalance, lastTransactionAt: new Date() },
-      });
-      await tx.driverCommissionWalletTransaction.create({
-        data: {
-          walletId: wallet.id,
-          driverId,
-          txnType: 'ADMIN_CREDIT',
-          amount: new Prisma.Decimal(amount),
-          balanceAfter: newBalance,
-          referenceType: 'ADMIN_ADJUSTMENT',
-          description: notes,
-        },
-      });
-      await recordAdminAction(tx, {
-        ...actor,
-        action: 'UPDATE',
-        entityType: 'driver_wallet',
-        entityId: wallet.id,
-        summary: `Admin credited ₹${amount} to driver commission wallet`,
-        after: { balance: newBalance.toNumber(), amount, reason: notes },
-        result: 'SUCCESS',
-      });
+    await executeCommissionWalletAdminAdjustment({
+      databaseService: this.databaseService,
+      commissionWalletRepository: this.commissionWalletRepository,
+      ledgerService: this.ledgerService,
+      driverId,
+      direction: 'CREDIT',
+      amount,
+      reason: notes,
+      actor,
     });
     return this.getById(driverId);
   }
@@ -985,10 +995,10 @@ export class AdminDriverService {
         }
       }
 
-      // 4. Update Driver paymentModel
+      // 4. Update Driver paymentModel (subscriptions removed from admin assignment; preserve legacy rows)
       if (data.paymentModel) {
         const pm = data.paymentModel.toUpperCase();
-        if (pm === 'COMMISSION' || pm === 'SUBSCRIPTION') {
+        if (pm === 'COMMISSION') {
           await tx.driver.update({
             where: { id },
             data: { paymentModel: pm },
@@ -1233,6 +1243,11 @@ export class AdminDriverService {
         include: { user: true, onlineStatus: true },
       });
       if (!row) throw new AdminDriverNotFoundError();
+      if (row.verificationStatus.toUpperCase() !== 'VERIFIED') {
+        throw new AdminDriverConflictError(
+          'Driver application is not approved yet; complete verification in Applications before moderating this driver',
+        );
+      }
 
       const current = toDriverStatus(
         row.isSuspended,
@@ -1300,50 +1315,61 @@ export class AdminDriverService {
     return this.getById(id);
   }
 
-  private driverWhere(query: ListDriversQuery) {
-    const status = query.status ?? 'all';
-    let statusFilter: Record<string, unknown> = {};
+  private driverStatusWhere(status: ListDriversQuery['status'] = 'all'): Record<string, unknown> {
     if (status === 'blocked') {
-      statusFilter = { user: { status: 'DEACTIVATED' } };
-    } else if (status === 'suspended') {
-      statusFilter = {
+      return { user: { status: 'DEACTIVATED' } };
+    }
+    if (status === 'suspended') {
+      return {
         isSuspended: true,
         user: { status: { not: 'DEACTIVATED' } },
       };
-    } else if (status === 'pending') {
-      statusFilter = {
+    }
+    if (status === 'pending') {
+      return {
         isSuspended: false,
         verificationStatus: { in: ['PENDING', 'DOCUMENT_REVIEW'] },
         user: { status: { not: 'DEACTIVATED' } },
       };
-    } else if (status === 'rejected') {
-      statusFilter = {
+    }
+    if (status === 'rejected') {
+      return {
         isSuspended: false,
         verificationStatus: 'REJECTED',
         user: { status: { not: 'DEACTIVATED' } },
       };
-    } else if (status === 'active') {
-      statusFilter = {
+    }
+    if (status === 'active') {
+      return {
         isSuspended: false,
         verificationStatus: 'VERIFIED',
         user: { status: { not: 'DEACTIVATED' } },
       };
-    } else if (status === 'online') {
-      statusFilter = {
+    }
+    if (status === 'online') {
+      return {
         isSuspended: false,
         user: { status: { not: 'DEACTIVATED' } },
         onlineStatus: { status: { in: ['ONLINE', 'ON_TRIP', 'BUSY'] } },
       };
-    } else if (status === 'offline') {
-      statusFilter = {
+    }
+    if (status === 'offline') {
+      return {
         isSuspended: false,
         user: { status: { not: 'DEACTIVATED' } },
         OR: [{ onlineStatus: null }, { onlineStatus: { status: { in: ['OFFLINE', 'BREAK'] } } }],
       };
     }
+    return {};
+  }
+
+  private driverWhere(query: ListDriversQuery) {
+    const statusFilter = this.driverStatusWhere(query.status ?? 'all');
+    const createdAt = resolveIstDateBounds(query.startDate, query.endDate);
 
     const base = {
       deletedAt: null,
+      ...(createdAt ? { createdAt } : {}),
       ...statusFilter,
     };
 
@@ -1416,7 +1442,7 @@ export class AdminDriverService {
                     backFile: { select: { contentType: true, fileName: true } },
                   },
                 },
-                images: { orderBy: { uploadedAt: 'desc' }, take: 1 },
+                images: { orderBy: { uploadedAt: 'desc' }, take: 20 },
               },
             },
           },

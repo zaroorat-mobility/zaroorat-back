@@ -27,10 +27,67 @@ export interface CreateVehicleTypeInput {
 
 export type UpdateVehicleTypeInput = Partial<CreateVehicleTypeInput>;
 
+export interface VehicleTypeAdminPricingSummary {
+  cityCode: string;
+  currency: string;
+  baseFare: number;
+  minimumFare: number;
+  perKmRate: number;
+  perMinuteRate: number;
+  freeWaitingMin: number;
+  waitingPerMin: number;
+  bookingFee: number;
+  platformFeePct: number;
+  platformFeeFlat: number | null;
+  commissionRatePct: number | null;
+  taxRatePct: number | null;
+  activeRulesCount: number;
+}
+
+export interface VehicleTypeAdminCancellationSummary {
+  id: string;
+  ruleName: string | null;
+  cityCode: string | null;
+  cancelledBy: string;
+  freeCancelWindowSec: number;
+  feeType: string;
+  feeAmount: number;
+  maxFee: number | null;
+  driverCompensationType: string;
+  driverCompensationAmount: number;
+  driverPenaltyAmount: number | null;
+}
+
+export interface VehicleTypeAdminZoneSummary {
+  id: string;
+  code: string;
+  name: string;
+  cityCode: string;
+  cityName: string;
+  zoneType: string;
+  isActive: boolean;
+}
+
+export interface VehicleTypeAdminVehicleStats {
+  total: number;
+  active: number;
+  verified: number;
+  pending: number;
+}
+
+export interface VehicleTypeAdminMetadata {
+  pricingSummary: VehicleTypeAdminPricingSummary | null;
+  cancellationPolicies: VehicleTypeAdminCancellationSummary[];
+  serviceZones: VehicleTypeAdminZoneSummary[];
+  vehicleStats: VehicleTypeAdminVehicleStats;
+}
+
 /// The single Prisma entry point for `VehicleType`. No other module queries the
 /// table directly — rides and drivers both go through `VehicleTypeService`.
 interface ExtendedPrismaDelegate {
   count?: (args: { where: Record<string, unknown> }) => Promise<number>;
+  findMany?: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+  groupBy?: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
   deleteMany?: (args: { where: Record<string, unknown> }) => Promise<unknown>;
   updateMany?: (args: {
     where: Record<string, unknown>;
@@ -42,6 +99,7 @@ interface ExtendedPrismaDelegate {
   }) => Promise<{
     id: string;
     storageKey: string;
+    storageProvider?: string;
     storageBucket?: string | null;
     contentType?: string;
   } | null>;
@@ -275,6 +333,7 @@ export class VehicleTypeRepository {
   ): Promise<{
     id: string;
     storageKey: string;
+    storageProvider?: string;
     storageBucket?: string | null;
     contentType?: string;
   } | null> {
@@ -284,7 +343,13 @@ export class VehicleTypeRepository {
       return (
         (await extendedClient.file?.findUnique?.({
           where: { id: fileId },
-          select: { id: true, storageKey: true, storageBucket: true, contentType: true },
+          select: {
+            id: true,
+            storageKey: true,
+            storageProvider: true,
+            storageBucket: true,
+            contentType: true,
+          },
         })) ?? null
       );
     } catch {
@@ -333,5 +398,164 @@ export class VehicleTypeRepository {
     } catch {
       // non-blocking
     }
+  }
+
+  /**
+   * Batch-fetches active PricingRule summaries, CancellationPolicy entries,
+   * ServiceZone assignments, and Vehicle fleet counts per VehicleType ID without N+1 queries.
+   */
+  async findAdminMetadataByTypeIds(
+    ids: readonly string[],
+    tx?: TransactionClient,
+  ): Promise<Map<string, VehicleTypeAdminMetadata>> {
+    const result = new Map<string, VehicleTypeAdminMetadata>();
+    if (ids.length === 0) return result;
+
+    for (const id of ids) {
+      result.set(id, {
+        pricingSummary: null,
+        cancellationPolicies: [],
+        serviceZones: [],
+        vehicleStats: { total: 0, active: 0, verified: 0, pending: 0 },
+      });
+    }
+
+    const client = tx ?? this.db.client;
+    const ext = client as unknown as ExtendedPrismaClient;
+    const idFilter = { in: [...ids] };
+
+    const [pricingRows, cancellationRows, zoneLinks, vehicleGroups] = await Promise.all([
+      ext.pricingRule?.findMany
+        ? ext.pricingRule.findMany({
+            where: { vehicleTypeId: idFilter, isActive: true },
+            orderBy: [{ cityCode: 'asc' }, { version: 'desc' }],
+          })
+        : Promise.resolve([]),
+      ext.cancellationPolicy?.findMany
+        ? ext.cancellationPolicy.findMany({
+            where: { vehicleTypeId: idFilter, isActive: true },
+            orderBy: [{ version: 'desc' }],
+          })
+        : Promise.resolve([]),
+      ext.serviceZoneVehicleType?.findMany
+        ? ext.serviceZoneVehicleType.findMany({
+            where: { vehicleTypeId: idFilter },
+            include: {
+              serviceZone: {
+                select: {
+                  id: true,
+                  code: true,
+                  name: true,
+                  zoneType: true,
+                  isActive: true,
+                  city: { select: { name: true, code: true } },
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      ext.vehicle?.groupBy
+        ? ext.vehicle.groupBy({
+            by: ['vehicleTypeId', 'verificationStatus', 'isActive'],
+            where: { vehicleTypeId: idFilter },
+            _count: { _all: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const rulesByType = new Map<string, Array<Record<string, unknown>>>();
+    for (const row of pricingRows) {
+      const vtId = String(row.vehicleTypeId ?? '');
+      if (!vtId) continue;
+      const list = rulesByType.get(vtId) ?? [];
+      list.push(row);
+      rulesByType.set(vtId, list);
+    }
+
+    const num = (v: unknown, fallback = 0): number =>
+      v === null || v === undefined ? fallback : Number(v);
+    const nullableNum = (v: unknown): number | null =>
+      v === null || v === undefined ? null : Number(v);
+
+    for (const [vtId, rules] of rulesByType) {
+      const entry = result.get(vtId);
+      if (!entry || rules.length === 0) continue;
+      // Prefer GLOBAL baseline without zone scoping; fall back to highest-priority active rule.
+      const primary =
+        rules.find((r) => r.cityCode === 'GLOBAL' && !r.serviceZoneId) ??
+        rules.find((r) => r.cityCode === 'GLOBAL') ??
+        rules[0]!;
+      entry.pricingSummary = {
+        cityCode: String(primary.cityCode ?? 'GLOBAL'),
+        currency: String(primary.currency ?? 'INR'),
+        baseFare: num(primary.baseFare),
+        minimumFare: num(primary.minimumFare),
+        perKmRate: num(primary.perKmRate),
+        perMinuteRate: num(primary.perMinuteRate),
+        freeWaitingMin: num(primary.freeWaitingMin, 3),
+        waitingPerMin: num(primary.waitingPerMin),
+        bookingFee: num(primary.bookingFee),
+        platformFeePct: num(primary.platformFeePct),
+        platformFeeFlat: nullableNum(primary.platformFeeFlat),
+        commissionRatePct: nullableNum(primary.commissionRatePct),
+        taxRatePct: nullableNum(primary.taxRatePct),
+        activeRulesCount: rules.length,
+      };
+    }
+
+    for (const row of cancellationRows) {
+      const vtId = String(row.vehicleTypeId ?? '');
+      const entry = result.get(vtId);
+      if (!entry) continue;
+      entry.cancellationPolicies.push({
+        id: String(row.id ?? ''),
+        ruleName: typeof row.ruleName === 'string' ? row.ruleName : null,
+        cityCode: typeof row.cityCode === 'string' ? row.cityCode : null,
+        cancelledBy: String(row.cancelledBy ?? ''),
+        freeCancelWindowSec: num(row.freeCancelWindowSec, 120),
+        feeType: String(row.feeType ?? 'FLAT'),
+        feeAmount: num(row.feeAmount),
+        maxFee: nullableNum(row.maxFee),
+        driverCompensationType: String(row.driverCompensationType ?? 'NONE'),
+        driverCompensationAmount: num(row.driverCompensationAmount),
+        driverPenaltyAmount: nullableNum(row.driverPenaltyAmount),
+      });
+    }
+
+    for (const link of zoneLinks) {
+      const vtId = String(link.vehicleTypeId ?? '');
+      const entry = result.get(vtId);
+      const zone = link.serviceZone as Record<string, unknown> | undefined;
+      if (!entry || !zone) continue;
+      const city = (zone.city as Record<string, unknown> | undefined) ?? {};
+      entry.serviceZones.push({
+        id: String(zone.id ?? ''),
+        code: String(zone.code ?? ''),
+        name: String(zone.name ?? ''),
+        cityCode: String(city.code ?? ''),
+        cityName: String(city.name ?? ''),
+        zoneType: String(zone.zoneType ?? 'SERVICE'),
+        isActive: Boolean(zone.isActive),
+      });
+    }
+
+    for (const group of vehicleGroups) {
+      const vtId = String(group.vehicleTypeId ?? '');
+      const entry = result.get(vtId);
+      if (!entry) continue;
+      const countMeta = group._count as { _all?: number } | undefined;
+      const count = Number(countMeta?._all ?? 0);
+      const verificationStatus = String(group.verificationStatus ?? '');
+      const isActive = Boolean(group.isActive);
+      entry.vehicleStats.total += count;
+      if (verificationStatus === 'VERIFIED') {
+        entry.vehicleStats.verified += count;
+        if (isActive) entry.vehicleStats.active += count;
+      } else if (verificationStatus === 'PENDING') {
+        entry.vehicleStats.pending += count;
+      }
+    }
+
+    return result;
   }
 }

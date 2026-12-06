@@ -389,3 +389,35 @@ export class InsufficientAvailableBalanceForRecoveryError extends PaymentError {
     this.name = 'InsufficientAvailableBalanceForRecoveryError';
   }
 }
+
+export class ReviewCaseNotFoundError extends PaymentError {
+  constructor(id: string) {
+    super(`Payment review case '${id}' was not found`, 'REVIEW_CASE_NOT_FOUND', 404);
+    this.name = 'ReviewCaseNotFoundError';
+  }
+}
+
+export class ReviewCaseAlreadyResolvedError extends PaymentError {
+  constructor(id: string, status: string) {
+    super(
+      `Payment review case '${id}' is already resolved (${status})`,
+      'REVIEW_CASE_ALREADY_RESOLVED',
+      409,
+    );
+    this.name = 'ReviewCaseAlreadyResolvedError';
+  }
+}
+
+export class ReviewCreditNotAllowedError extends PaymentError {
+  constructor(reason: string) {
+    super(reason, 'REVIEW_CREDIT_NOT_ALLOWED', 422);
+    this.name = 'ReviewCreditNotAllowedError';
+  }
+}
+
+export class ReviewActionInvalidError extends PaymentError {
+  constructor(reason: string) {
+    super(reason, 'REVIEW_ACTION_INVALID', 422);
+    this.name = 'ReviewActionInvalidError';
+  }
+}

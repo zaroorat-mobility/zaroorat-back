@@ -37,15 +37,31 @@ export function toClientPromotionView(
     applicableCity: string | null;
     applicableVehicleType: string | null;
     firstRideOnly: boolean;
+    maxEligibleRides?: number | null;
     validFrom: Date;
     validTo: Date;
   },
-  coupon?: { id: string; code: string; expiresAt: Date | null } | null,
+  coupon?: {
+    id: string;
+    code: string;
+    expiresAt: Date | null;
+    batch?: { expiresAt: Date | null } | null;
+  } | null,
 ): ClientPromotionView {
   const discountType = normalizeDiscountType(promo.discountType);
   const discountValue = toNum(promo.discountValue);
   const maxDiscount = promo.maxDiscount != null ? toNum(promo.maxDiscount) : null;
   const minFare = toNum(promo.minFare);
+  const maxEligibleRides = promo.maxEligibleRides ?? (promo.firstRideOnly ? 1 : null);
+  const expiryCandidates = [
+    promo.validTo,
+    coupon?.expiresAt ?? null,
+    coupon?.batch?.expiresAt ?? null,
+  ].filter((d): d is Date => d instanceof Date);
+  const earliestValidTo =
+    expiryCandidates.length > 0
+      ? new Date(Math.min(...expiryCandidates.map((d) => d.getTime())))
+      : promo.validTo;
 
   return {
     id: promo.id,
@@ -58,9 +74,10 @@ export function toClientPromotionView(
     minFare,
     applicableCity: promo.applicableCity ?? null,
     applicableVehicleType: promo.applicableVehicleType ?? null,
-    firstRideOnly: promo.firstRideOnly,
+    firstRideOnly: maxEligibleRides === 1,
+    maxEligibleRides,
     validFrom: promo.validFrom.toISOString(),
-    validTo: coupon?.expiresAt ? coupon.expiresAt.toISOString() : promo.validTo.toISOString(),
+    validTo: earliestValidTo.toISOString(),
     isCoupon: Boolean(coupon),
     couponId: coupon?.id ?? null,
     discountDisplay: formatDiscountDisplay(discountType, discountValue, maxDiscount),

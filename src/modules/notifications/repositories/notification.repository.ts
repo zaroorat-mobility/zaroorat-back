@@ -493,6 +493,12 @@ export class NotificationRepository extends BaseRepository {
     return result.count;
   }
 
+  async countUnread(userId: string): Promise<number> {
+    return this.client.notification.count({
+      where: { userId, readAt: null },
+    });
+  }
+
   async listPreferences(userId: string) {
     return this.client.notificationPreference.findMany({
       where: { userId },

@@ -81,7 +81,7 @@ export async function resetState(): Promise<void> {
           '"account_deletion_requests", ' +
           '"files", "otp_verifications", "outbox_events", "vehicle_types", ' +
           '"vehicles", "vehicle_assignments", "vehicle_documents", ' +
-          '"payment_ledger_entries", "gateway_events", ' +
+          '"payment_ledger_entries", "gateway_events", "payment_intent_events", "payment_review_cases", "payment_reconciliation_runs", ' +
           // The comment above already claimed `wallet_reconciliations` was here.
           // It was not, so every run's rows were still present for the next one and
           // `payment-reconciliation`'s "the driver wallet is scanned" counted every
@@ -149,6 +149,18 @@ async function enablePaymentCheckout(): Promise<void> {
       create: { key, name: key, status: 'ON', rolloutPercentage: 100, isActive: true },
     });
   }
+  // Dedicated pilot-mode tests enable `payments.pilot_mode` explicitly; general suites test checkout end-to-end.
+  await db().client.featureFlag.upsert({
+    where: { key: PAYMENT_FEATURE_FLAG_KEYS.PILOT_MODE },
+    update: { status: 'OFF', isActive: true },
+    create: {
+      key: PAYMENT_FEATURE_FLAG_KEYS.PILOT_MODE,
+      name: PAYMENT_FEATURE_FLAG_KEYS.PILOT_MODE,
+      status: 'OFF',
+      rolloutPercentage: 100,
+      isActive: true,
+    },
+  });
 }
 
 /// The same leak `seedMapProvider`'s own comment documents, for the payment
@@ -182,11 +194,9 @@ async function clearPaymentSettings(): Promise<void> {
 /// `buildProvider` a credential to construct a provider from.
 async function seedMapProvider(): Promise<void> {
   const rows = [
-    // Google, not Ola: the Ola provider was retired (the admin schema accepts
-    // google|mappls only and buildProvider no longer constructs Ola).
+    // Google Maps is the sole active map provider.
     { key: 'map.primary_provider', value: 'google', isSecret: false },
     { key: 'map.google.enabled', value: 'true', isSecret: false },
-    { key: 'map.mappls.enabled', value: 'false', isSecret: false },
     { key: 'map.config_version', value: '1', isSecret: false },
     { key: 'map.google.api_key', value: encryptSecret('test_google_server_key'), isSecret: true },
   ];

@@ -10,6 +10,18 @@ export class SettlementWalletRepository {
   constructor(private readonly db: DatabaseService) {}
   async getOrCreateWallet(driverId: string, tx?: TransactionClient): Promise<DriverWallet> {
     const client = tx ?? this.db.client;
+    if (typeof (client.driverWallet as { upsert?: unknown }).upsert === 'function') {
+      return client.driverWallet.upsert({
+        where: { driverId },
+        update: {},
+        create: {
+          driverId,
+          balance: new Decimal(0),
+          lockedBalance: new Decimal(0),
+          currency: 'INR',
+        },
+      });
+    }
     const existing = await client.driverWallet.findUnique({ where: { driverId } });
     if (existing) return existing;
     return client.driverWallet.create({

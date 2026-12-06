@@ -3,6 +3,7 @@ import type { PricingRateCard } from '@config';
 import { PricingService } from '@modules/pricing';
 import { GeographicCoverageService } from '@modules/location';
 import { VehicleTypeService } from '../services/vehicle-type.service.js';
+import type { VehicleTypeAdminMetadata } from '../repositories/vehicle-type.repository.js';
 import type { VehicleType } from '../types/index.js';
 
 export interface VehicleTypeView {
@@ -26,6 +27,18 @@ export interface VehicleTypeView {
   isActive: boolean;
 }
 
+export interface AdminVehicleTypeView extends VehicleTypeView {
+  waitingPerMin: number | null;
+  commissionRatePct: number | null;
+  taxRatePct: number | null;
+  pricingSummary: VehicleTypeAdminMetadata['pricingSummary'];
+  cancellationPolicies: VehicleTypeAdminMetadata['cancellationPolicies'];
+  serviceZones: VehicleTypeAdminMetadata['serviceZones'];
+  vehicleStats: VehicleTypeAdminMetadata['vehicleStats'];
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
 /// Decimal columns are serialized as numbers rather than Prisma Decimal
 /// instances, which stringify as objects through the JSON schema.
 ///
@@ -33,6 +46,51 @@ export interface VehicleTypeView {
 /// catalog batches one lookup for every category, the quote already holds the
 /// card it priced with. Omitting it leaves the four fare fields null, which the
 /// published response schema allows.
+const UUID_REGEX = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/;
+
+/**
+ * Resolves the map top-view icon URL for a vehicle type (`icon` if custom uploaded/URL,
+ * otherwise falling back to `imageFileId` / `imageUrl`), normalizing stored file UUIDs
+ * onto `/api/v1/vehicle-types/images/:fileId`.
+ */
+export function resolveVehicleTypeMapIconUrl(
+  vehicleType?: {
+    icon?: string | null;
+    imageUrl?: string | null;
+    imageFileId?: string | null;
+  } | null,
+): string | null {
+  if (!vehicleType) return null;
+
+  const rawIcon = vehicleType.icon?.trim();
+  if (rawIcon) {
+    const iconUuid = rawIcon.match(UUID_REGEX);
+    if (iconUuid) {
+      return `/api/v1/vehicle-types/images/${iconUuid[1]}`;
+    }
+    if (/^(https?:\/\/|data:image\/|\/)/i.test(rawIcon)) {
+      return rawIcon;
+    }
+  }
+
+  if (vehicleType.imageFileId) {
+    return `/api/v1/vehicle-types/images/${vehicleType.imageFileId}`;
+  }
+
+  const rawImageUrl = vehicleType.imageUrl?.trim();
+  if (rawImageUrl) {
+    const urlUuid = rawImageUrl.match(UUID_REGEX);
+    if (urlUuid) {
+      return `/api/v1/vehicle-types/images/${urlUuid[1]}`;
+    }
+    if (/^(https?:\/\/|data:image\/|\/)/i.test(rawImageUrl)) {
+      return rawImageUrl;
+    }
+  }
+
+  return null;
+}
+
 export function toVehicleTypeView(
   vehicleType: VehicleType & {
     category?: string;
@@ -95,6 +153,37 @@ export function toVehicleTypeView(
   };
 }
 
+export function toAdminVehicleTypeView(
+  vehicleType: VehicleType & {
+    category?: string;
+    hasAc?: boolean;
+    badge?: string | null;
+    description?: string | null;
+    imageUrl?: string | null;
+    imageFileId?: string | null;
+  },
+  metadata?: VehicleTypeAdminMetadata,
+): AdminVehicleTypeView {
+  const base = toVehicleTypeView(vehicleType);
+  const pricing = metadata?.pricingSummary ?? null;
+  return {
+    ...base,
+    baseFare: pricing?.baseFare ?? null,
+    perKmRate: pricing?.perKmRate ?? null,
+    perMinuteRate: pricing?.perMinuteRate ?? null,
+    minimumFare: pricing?.minimumFare ?? null,
+    waitingPerMin: pricing?.waitingPerMin ?? null,
+    commissionRatePct: pricing?.commissionRatePct ?? null,
+    taxRatePct: pricing?.taxRatePct ?? null,
+    pricingSummary: pricing,
+    cancellationPolicies: metadata?.cancellationPolicies ?? [],
+    serviceZones: metadata?.serviceZones ?? [],
+    vehicleStats: metadata?.vehicleStats ?? { total: 0, active: 0, verified: 0, pending: 0 },
+    createdAt: vehicleType.createdAt instanceof Date ? vehicleType.createdAt.toISOString() : null,
+    updatedAt: vehicleType.updatedAt instanceof Date ? vehicleType.updatedAt.toISOString() : null,
+  };
+}
+
 export class VehicleTypeController {
   constructor(
     private readonly vehicleTypeService: VehicleTypeService,
@@ -116,6 +205,8 @@ export class VehicleTypeController {
       lng?: number;
     };
     const types = await this.vehicleTypeService.listActive(cityId !== undefined ? { cityId } : {});
+
+    reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
 
     // FR-041 / BD-9. With a pickup point the catalog resolves exactly what the
     // quote will: the city that owns the point, then that city's zone rules.

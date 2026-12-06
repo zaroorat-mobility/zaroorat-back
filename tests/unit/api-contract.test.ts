@@ -43,7 +43,7 @@ const contracts: [string, object, Record<string, unknown> | unknown[]][] = [
   [
     'POST /auth/otp/send',
     sendOtpResponse,
-    { challengeId: UUID, expiresInSec: 300, resendAvailableInSec: 60 },
+    { challengeId: UUID, expiresInSec: 60, resendAvailableInSec: 60 },
   ],
   [
     'POST /auth/otp/verify',
@@ -171,7 +171,7 @@ const contracts: [string, object, Record<string, unknown> | unknown[]][] = [
   [
     'POST /users/me/phone/change',
     phoneChangeChallengeResponse,
-    { challengeId: UUID, expiresInSec: 300, resendAvailableInSec: 60 },
+    { challengeId: UUID, expiresInSec: 60, resendAvailableInSec: 60 },
   ],
   [
     'POST /users/me/phone/verify',

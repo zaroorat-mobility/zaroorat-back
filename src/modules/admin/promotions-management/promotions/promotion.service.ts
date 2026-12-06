@@ -1,8 +1,12 @@
 import { DatabaseService } from '@core/database';
 import { Prisma } from '../../../../generated/prisma/index.js';
 import { lockForAudit, recordAdminAction, type AuditActor } from '../../audit/index.js';
-import { generateUniqueCode } from '../shared/code.util.js';
-import { PromotionConflictError, PromotionNotFoundError } from '../promotions.errors.js';
+import { generateUniqueCode, normalizePromoCode } from '../shared/code.util.js';
+import {
+  PromotionConflictError,
+  PromotionNotFoundError,
+  PromotionsAdminError,
+} from '../promotions.errors.js';
 import type { CreatePromotionBody, ListPromotionsQuery, UpdatePromotionBody } from '../schemas.js';
 
 function toNum(value: { toString(): string } | number | null | undefined): number | null {
@@ -14,6 +18,19 @@ function normalizeDiscountType(raw: string): 'PERCENT' | 'FIXED' {
   const upper = raw.trim().toUpperCase();
   if (upper === 'PERCENT' || upper === 'PERCENTAGE') return 'PERCENT';
   return 'FIXED';
+}
+
+function resolveEffectiveMaxEligibleRides(
+  input: { maxEligibleRides?: number | null | undefined; firstRideOnly?: boolean | undefined },
+  fallback: number | null,
+): number | null {
+  if (input.maxEligibleRides !== undefined) {
+    return input.maxEligibleRides ?? null;
+  }
+  if (input.firstRideOnly !== undefined) {
+    return input.firstRideOnly ? 1 : null;
+  }
+  return fallback;
 }
 
 export interface PromotionDto {
@@ -28,6 +45,7 @@ export interface PromotionDto {
   applicableCity: string | null;
   applicableVehicleTypeId: string | null;
   firstRideOnly: boolean;
+  maxEligibleRides: number | null;
   usageLimitTotal: number | null;
   usageLimitPerUser: number | null;
   usedCount: number;
@@ -53,6 +71,7 @@ export class AdminPromotionService {
     applicableCity: string | null;
     applicableVehicleType: string | null;
     firstRideOnly: boolean;
+    maxEligibleRides?: number | null;
     usageLimitTotal: number | null;
     usageLimitPerUser: number | null;
     usedCount: number;
@@ -61,6 +80,7 @@ export class AdminPromotionService {
     isActive: boolean;
     createdAt: Date;
   }): PromotionDto {
+    const maxEligibleRides = row.maxEligibleRides ?? (row.firstRideOnly ? 1 : null);
     return {
       id: row.id,
       code: row.code,
@@ -72,7 +92,8 @@ export class AdminPromotionService {
       minFare: toNum(row.minFare) ?? 0,
       applicableCity: row.applicableCity,
       applicableVehicleTypeId: row.applicableVehicleType,
-      firstRideOnly: row.firstRideOnly,
+      firstRideOnly: maxEligibleRides === 1,
+      maxEligibleRides,
       usageLimitTotal: row.usageLimitTotal,
       usageLimitPerUser: row.usageLimitPerUser,
       usedCount: row.usedCount,
@@ -82,6 +103,27 @@ export class AdminPromotionService {
       status: row.isActive ? 'active' : 'inactive',
       createdAt: row.createdAt.toISOString(),
     };
+  }
+
+  private async isCodeTaken(
+    code: string,
+    excludePromotionId?: string,
+    client = this.databaseService.client,
+  ): Promise<boolean> {
+    const [promoClash, couponClash] = await Promise.all([
+      client.promotion.findFirst({
+        where: {
+          code,
+          ...(excludePromotionId ? { id: { not: excludePromotionId } } : {}),
+        },
+        select: { id: true },
+      }),
+      client.coupon.findFirst({
+        where: { code },
+        select: { id: true },
+      }),
+    ]);
+    return Boolean(promoClash || couponClash);
   }
 
   async list(query: ListPromotionsQuery): Promise<{
@@ -124,16 +166,32 @@ export class AdminPromotionService {
   }
 
   async create(body: CreatePromotionBody, actor: AuditActor): Promise<PromotionDto> {
-    let code = body.code?.trim().toUpperCase();
-    if (!code) {
-      code = generateUniqueCode(body.title, 'PROMO');
-    }
-    const existing = await this.databaseService.client.promotion.findUnique({ where: { code } });
-    if (existing) {
-      if (body.code) {
-        throw new PromotionConflictError(`Promotion code "${code}" already exists`);
+    let code = body.code ? normalizePromoCode(body.code) : '';
+    if (code) {
+      if (await this.isCodeTaken(code)) {
+        throw new PromotionConflictError(
+          `Code "${code}" is already in use by a promotion or coupon`,
+        );
       }
-      code = generateUniqueCode(body.title, 'PROMO');
+    } else {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const candidate = generateUniqueCode(body.title, 'PROMO');
+        if (!(await this.isCodeTaken(candidate))) {
+          code = candidate;
+          break;
+        }
+      }
+      if (!code) {
+        throw new PromotionConflictError('Unable to allocate a unique promotion code');
+      }
+    }
+
+    if (body.applicableCity === 'GLOBAL') {
+      throw new PromotionsAdminError(
+        'Leave city blank for all cities instead of using "GLOBAL"',
+        'VALIDATION',
+        400,
+      );
     }
 
     if (body.applicableVehicleTypeId) {
@@ -142,6 +200,8 @@ export class AdminPromotionService {
       });
       if (!vt) throw new PromotionConflictError('Vehicle type was not found');
     }
+
+    const maxEligibleRides = resolveEffectiveMaxEligibleRides(body, null);
 
     return this.databaseService.transactionManager.execute(async (tx) => {
       const row = await tx.promotion.create({
@@ -155,9 +215,10 @@ export class AdminPromotionService {
           minFare: body.minFare ?? 0,
           applicableCity: body.applicableCity ?? null,
           applicableVehicleType: body.applicableVehicleTypeId ?? null,
-          firstRideOnly: body.firstRideOnly ?? false,
+          firstRideOnly: maxEligibleRides === 1,
+          maxEligibleRides,
           usageLimitTotal: body.usageLimitTotal ?? null,
-          usageLimitPerUser: body.usageLimitPerUser ?? 1,
+          usageLimitPerUser: body.usageLimitPerUser === undefined ? 1 : body.usageLimitPerUser,
           validFrom: body.validFrom,
           validTo: body.validTo,
           isActive: body.isActive ?? true,
@@ -182,16 +243,78 @@ export class AdminPromotionService {
       const existing = await tx.promotion.findUnique({ where: { id } });
       if (!existing) throw new PromotionNotFoundError();
 
-      if (body.code) {
-        const code = body.code.trim().toUpperCase();
-        const clash = await tx.promotion.findFirst({ where: { code, id: { not: id } } });
-        if (clash) throw new PromotionConflictError(`Promotion code "${code}" already exists`);
+      const nextCode = body.code !== undefined ? normalizePromoCode(body.code) : undefined;
+      if (nextCode && (await this.isCodeTaken(nextCode, id, tx as never))) {
+        throw new PromotionConflictError(
+          `Code "${nextCode}" is already in use by a promotion or coupon`,
+        );
       }
+
+      if (body.applicableCity === 'GLOBAL') {
+        throw new PromotionsAdminError(
+          'Leave city blank for all cities instead of using "GLOBAL"',
+          'VALIDATION',
+          400,
+        );
+      }
+
+      if (body.applicableVehicleTypeId) {
+        const vt = await tx.vehicleType.findUnique({
+          where: { id: body.applicableVehicleTypeId },
+          select: { id: true },
+        });
+        if (!vt) throw new PromotionConflictError('Vehicle type was not found');
+      }
+
+      const mergedDiscountType =
+        body.discountType !== undefined
+          ? normalizeDiscountType(body.discountType)
+          : normalizeDiscountType(existing.discountType);
+      const mergedDiscountValue =
+        body.discountValue !== undefined
+          ? body.discountValue
+          : (toNum(existing.discountValue) ?? 0);
+      const mergedMaxDiscount =
+        body.maxDiscount !== undefined ? body.maxDiscount : toNum(existing.maxDiscount);
+      const mergedValidFrom = body.validFrom !== undefined ? body.validFrom : existing.validFrom;
+      const mergedValidTo = body.validTo !== undefined ? body.validTo : existing.validTo;
+      const mergedUsageLimitTotal =
+        body.usageLimitTotal !== undefined ? body.usageLimitTotal : existing.usageLimitTotal;
+
+      if (mergedValidTo <= mergedValidFrom) {
+        throw new PromotionsAdminError('validTo must be after validFrom', 'VALIDATION', 400);
+      }
+      if (mergedDiscountType === 'PERCENT') {
+        if (mergedDiscountValue > 100) {
+          throw new PromotionsAdminError(
+            'A percentage discount cannot exceed 100',
+            'VALIDATION',
+            400,
+          );
+        }
+        if (mergedMaxDiscount == null || mergedMaxDiscount <= 0) {
+          throw new PromotionsAdminError(
+            'A percentage promotion requires a positive maximum discount',
+            'VALIDATION',
+            400,
+          );
+        }
+      }
+      if (mergedUsageLimitTotal != null && mergedUsageLimitTotal < existing.usedCount) {
+        throw new PromotionConflictError(
+          `Usage limit (${mergedUsageLimitTotal}) cannot be lower than already redeemed count (${existing.usedCount})`,
+        );
+      }
+
+      const currentMaxEligible = existing.maxEligibleRides ?? (existing.firstRideOnly ? 1 : null);
+      const hasRideLimitChange =
+        body.maxEligibleRides !== undefined || body.firstRideOnly !== undefined;
+      const nextMaxEligibleRides = resolveEffectiveMaxEligibleRides(body, currentMaxEligible);
 
       const row = await tx.promotion.update({
         where: { id },
         data: {
-          ...(body.code !== undefined ? { code: body.code.trim().toUpperCase() } : {}),
+          ...(nextCode !== undefined ? { code: nextCode } : {}),
           ...(body.title !== undefined ? { title: body.title } : {}),
           ...(body.description !== undefined ? { description: body.description } : {}),
           ...(body.discountType !== undefined
@@ -204,7 +327,12 @@ export class AdminPromotionService {
           ...(body.applicableVehicleTypeId !== undefined
             ? { applicableVehicleType: body.applicableVehicleTypeId }
             : {}),
-          ...(body.firstRideOnly !== undefined ? { firstRideOnly: body.firstRideOnly } : {}),
+          ...(hasRideLimitChange
+            ? {
+                maxEligibleRides: nextMaxEligibleRides,
+                firstRideOnly: nextMaxEligibleRides === 1,
+              }
+            : {}),
           ...(body.usageLimitTotal !== undefined ? { usageLimitTotal: body.usageLimitTotal } : {}),
           ...(body.usageLimitPerUser !== undefined
             ? { usageLimitPerUser: body.usageLimitPerUser }

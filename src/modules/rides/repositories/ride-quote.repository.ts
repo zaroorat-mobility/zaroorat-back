@@ -1,12 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseService } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
-import { Prisma } from '../../../generated/prisma/index.js';
+import {
+  Prisma,
+  type OutstationTripMode,
+  type RideServiceType,
+} from '../../../generated/prisma/index.js';
 import { Decimal } from '../types/index.js';
 
 export interface CreateRideQuoteOptionInput {
   vehicleTypeId: string;
   pricingRuleId: string | null;
+  outstationRatePlanId?: string | null;
   ruleVersion: number | null;
   surgeMultiplier: number;
   surgeWindowId?: string | null;
@@ -19,10 +24,14 @@ export interface CreateRideQuoteInput {
   customerId?: string | null;
   pickupLat: number;
   pickupLng: number;
-  dropLat: number;
-  dropLng: number;
+  dropLat?: number | null;
+  dropLng?: number | null;
   stops: Prisma.InputJsonValue;
   cityCode: string;
+  serviceType?: RideServiceType;
+  rentalPackageId?: string | null;
+  tripMode?: OutstationTripMode | null;
+  returnAt?: Date | null;
   promoCode?: string | null;
   estimatedDistanceKm: number;
   estimatedDurationMin: number;
@@ -43,10 +52,14 @@ export class RideQuoteRepository {
         customerId: input.customerId ?? null,
         pickupLat: new Decimal(input.pickupLat),
         pickupLng: new Decimal(input.pickupLng),
-        dropLat: new Decimal(input.dropLat),
-        dropLng: new Decimal(input.dropLng),
+        dropLat: input.dropLat != null ? new Decimal(input.dropLat) : null,
+        dropLng: input.dropLng != null ? new Decimal(input.dropLng) : null,
         stops: input.stops,
         cityCode: input.cityCode,
+        serviceType: input.serviceType ?? 'INSTANT',
+        rentalPackageId: input.rentalPackageId ?? null,
+        tripMode: input.tripMode ?? null,
+        returnAt: input.returnAt ?? null,
         promoCode: input.promoCode ?? null,
         estimatedDistanceKm: new Decimal(input.estimatedDistanceKm),
         estimatedDurationMin: input.estimatedDurationMin,
@@ -57,6 +70,7 @@ export class RideQuoteRepository {
             id: randomUUID(),
             vehicleTypeId: opt.vehicleTypeId,
             pricingRuleId: opt.pricingRuleId,
+            outstationRatePlanId: opt.outstationRatePlanId ?? null,
             ruleVersion: opt.ruleVersion,
             surgeMultiplier: new Decimal(opt.surgeMultiplier),
             surgeWindowId: opt.surgeWindowId ?? null,

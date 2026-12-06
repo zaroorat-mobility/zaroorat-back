@@ -36,11 +36,12 @@ export const DEFAULT_STAFF_ROLES: readonly string[] = Object.freeze([
   'system_admin',
   'admin',
   'support',
+  'finance',
 ]);
 
 export function callerIsStaff(request: FastifyRequest): boolean {
   const held = request.auth?.roles ?? [];
-  return held.some((role) => DEFAULT_STAFF_ROLES.includes(role) || role === 'finance');
+  return held.some((role) => DEFAULT_STAFF_ROLES.includes(role));
 }
 
 export function assertOwnerOrStaff(

@@ -10,9 +10,12 @@ export const MAINTENANCE_SETTINGS_CATEGORY = 'maintenance';
 
 export const GENERAL_SETTING_KEYS = Object.freeze({
   PLATFORM_NAME: 'general.platform_name',
+  CUSTOMER_APP_NAME: 'general.customer_app_name',
+  DRIVER_APP_NAME: 'general.driver_app_name',
   LOGO_URL: 'general.logo_url',
   CUSTOMER_LOGO_URL: 'general.customer_logo_url',
   DRIVER_LOGO_URL: 'general.driver_logo_url',
+  HOME_RIDE_TILES: 'general.home_ride_tiles',
   SUPPORT_PHONE: 'general.support_phone',
   SUPPORT_EMAIL: 'general.support_email',
   DEFAULT_LANGUAGE: 'general.default_language',
@@ -34,6 +37,9 @@ export const RIDE_SETTING_KEYS = Object.freeze({
   ARRIVAL_REQUIRED_FIXES: 'ride.arrival_required_fixes',
   DISPATCH_MAX_ROUNDS: 'ride.dispatch_max_rounds',
   DISPATCH_MAX_ATTEMPTED_DRIVERS: 'ride.dispatch_max_attempted_drivers',
+  COMMISSION_MIN_ONLINE_BALANCE: 'ride.commission_min_online_balance',
+  SCHEDULED_MIN_LEAD_MINUTES: 'ride.scheduled_min_lead_minutes',
+  SCHEDULED_MAX_ADVANCE_DAYS: 'ride.scheduled_max_advance_days',
 } as const);
 
 export const OTP_SETTING_KEYS = Object.freeze({
@@ -50,6 +56,16 @@ export const ONBOARDING_SETTING_KEYS = Object.freeze({
   VEHICLE_REQUIRED_DOCUMENTS: 'onboarding.vehicle_required_documents',
   DRIVER_DOC_EXPIRY_WARNING_DAYS: 'onboarding.driver_doc_expiry_warning_days',
   REQUIRE_APPROVED_DOCUMENTS: 'onboarding.require_approved_documents',
+  APPLICATION_ID_PREFIX: 'onboarding.application_id_prefix',
+  APPLICATION_ID_FORMAT: 'onboarding.application_id_format',
+  APPLICATION_ID_SEPARATOR: 'onboarding.application_id_separator',
+  APPLICATION_ID_SEQUENCE_DIGITS: 'onboarding.application_id_sequence_digits',
+  APPLICATION_ID_NEXT_SEQUENCE: 'onboarding.application_id_next_sequence',
+  CUSTOMER_ID_PREFIX: 'onboarding.customer_id_prefix',
+  CUSTOMER_ID_FORMAT: 'onboarding.customer_id_format',
+  CUSTOMER_ID_SEPARATOR: 'onboarding.customer_id_separator',
+  CUSTOMER_ID_SEQUENCE_DIGITS: 'onboarding.customer_id_sequence_digits',
+  CUSTOMER_ID_NEXT_SEQUENCE: 'onboarding.customer_id_next_sequence',
 } as const);
 
 export const MAINTENANCE_SETTING_KEYS = Object.freeze({

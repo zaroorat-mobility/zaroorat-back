@@ -7,7 +7,7 @@ function list(value: string | undefined, fallback: string): readonly string[] {
   );
 }
 export const userConfig = Object.freeze({
-  minimumAgeYears: Number(process.env.USER_MIN_AGE_YEARS ?? 16),
+  minimumAgeYears: Number(process.env.USER_MIN_AGE_YEARS ?? 18),
   supportedLanguageCodes: list(process.env.USER_SUPPORTED_LANGUAGES, 'en,hi'),
   genderValues: Object.freeze(['MALE', 'FEMALE', 'OTHER', 'PREFER_NOT_TO_SAY'] as const),
   defaultLanguageCode: 'en',

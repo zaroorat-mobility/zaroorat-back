@@ -30,14 +30,27 @@ export class RideRequestController {
     const quote = await this.rideService.request.createQuote({
       pickupLat: body.pickupLat,
       pickupLng: body.pickupLng,
-      dropLat: body.dropLat,
-      dropLng: body.dropLng,
-      ...(body.vehicleTypeId !== undefined ? { vehicleTypeId: body.vehicleTypeId } : {}),
-      ...(body.cityId !== undefined ? { cityId: body.cityId } : {}),
       ...(body.dropLat !== undefined ? { dropLat: body.dropLat } : {}),
       ...(body.dropLng !== undefined ? { dropLng: body.dropLng } : {}),
+      ...(body.vehicleTypeId !== undefined ? { vehicleTypeId: body.vehicleTypeId } : {}),
+      ...(body.cityId !== undefined ? { cityId: body.cityId } : {}),
       ...(body.promoCode !== undefined ? { promoCode: body.promoCode } : {}),
       ...(body.cityCode !== undefined ? { cityCode: body.cityCode } : {}),
+      ...(body.scheduledFor !== undefined ? { scheduledFor: body.scheduledFor } : {}),
+      ...(body.serviceType !== undefined
+        ? {
+            serviceType: body.serviceType.toUpperCase() as
+              'INSTANT' | 'SCHEDULED' | 'RENTAL' | 'OUTSTATION',
+          }
+        : {}),
+      ...(body.rentalPackageId !== undefined ? { rentalPackageId: body.rentalPackageId } : {}),
+      ...(body.tripMode !== undefined
+        ? { tripMode: body.tripMode.toUpperCase() as 'ONE_WAY' | 'ROUND_TRIP' }
+        : {}),
+      ...(body.returnAt !== undefined ? { returnAt: body.returnAt } : {}),
+      ...(body.destinationAddress !== undefined
+        ? { destinationAddress: body.destinationAddress }
+        : {}),
       ...(body.stops !== undefined
         ? {
             stops: body.stops.map((s) => ({
@@ -60,8 +73,8 @@ export class RideRequestController {
         vehicleTypeId: body.vehicleTypeId,
         pickupLat: body.pickupLat,
         pickupLng: body.pickupLng,
-        dropLat: body.dropLat,
-        dropLng: body.dropLng,
+        ...(body.dropLat !== undefined ? { dropLat: body.dropLat } : {}),
+        ...(body.dropLng !== undefined ? { dropLng: body.dropLng } : {}),
         ...(body.pickupAddress !== undefined ? { pickupAddress: body.pickupAddress } : {}),
         ...(body.dropAddress !== undefined ? { dropAddress: body.dropAddress } : {}),
         ...(body.paymentMethod !== undefined ? { paymentMethod: body.paymentMethod } : {}),
@@ -79,6 +92,17 @@ export class RideRequestController {
         ...(body.passengerPhone !== undefined ? { passengerPhone: body.passengerPhone } : {}),
         ...(body.pickupNotes !== undefined ? { pickupNotes: body.pickupNotes } : {}),
         ...(body.scheduledFor !== undefined ? { scheduledFor: body.scheduledFor } : {}),
+        ...(body.serviceType !== undefined
+          ? {
+              serviceType: body.serviceType.toUpperCase() as
+                'INSTANT' | 'SCHEDULED' | 'RENTAL' | 'OUTSTATION',
+            }
+          : {}),
+        ...(body.rentalPackageId !== undefined ? { rentalPackageId: body.rentalPackageId } : {}),
+        ...(body.tripMode !== undefined
+          ? { tripMode: body.tripMode.toUpperCase() as 'ONE_WAY' | 'ROUND_TRIP' }
+          : {}),
+        ...(body.returnAt !== undefined ? { returnAt: body.returnAt } : {}),
         ...(body.boostAmount !== undefined ? { boostAmount: body.boostAmount } : {}),
         ...(body.quoteId !== undefined ? { quoteId: body.quoteId } : {}),
         ...(body.expectedFare !== undefined ? { expectedFare: body.expectedFare } : {}),

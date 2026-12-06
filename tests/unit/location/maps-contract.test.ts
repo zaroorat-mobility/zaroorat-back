@@ -14,6 +14,7 @@ import {
   placeDetailsParamsSchema,
   placeDetailsQuerySchema,
 } from '../../../src/modules/location/schemas/maps-api.schemas.js';
+import { MapProviderHealthService } from '../../../src/modules/admin/system-settings/map/services/map-provider-health.service.js';
 
 const KEY = 'unit-test-server-key';
 const CITIES = {
@@ -196,20 +197,20 @@ describe('search outside Pune: the rider position biases, nothing fences it', ()
   }
 });
 
-describe('legacy Directions and Geocoding responses (still used for fares, ETA, reverse geocode)', () => {
+describe('Routes v2, legacy Directions fallback, Distance Matrix and Geocoding responses', () => {
   // Google's documented example polyline: (38.5,-120.2) → (40.7,-120.95) → (43.252,-126.453).
   const POLYLINE = '_p~iF~ps|U_ulLnnqC_mqNvxq`@';
   const ORIGIN = { latitude: 18.5308, longitude: 73.8475 };
   const DEST = { latitude: 18.5622, longitude: 73.9167 };
 
-  it('a valid route returns distance, duration and the decoded polyline', async () => {
+  it('a valid Routes v2 response returns distance, duration and the decoded polyline', async () => {
     const calls = stubFetch(
       json(200, {
-        status: 'OK',
         routes: [
           {
-            overview_polyline: { points: POLYLINE },
-            legs: [{ distance: { value: 9100 }, duration: { value: 1260 } }],
+            distanceMeters: 9100,
+            duration: '1260s',
+            polyline: { encodedPolyline: POLYLINE },
           },
         ],
       }),
@@ -219,8 +220,9 @@ describe('legacy Directions and Geocoding responses (still used for fares, ETA, 
       new GoogleMapsProvider({ apiKey: KEY }).getDirections(ORIGIN, DEST),
     );
 
-    assert.equal(calls[0]?.url.pathname, '/maps/api/directions/json');
-    assert.equal(calls[0]?.url.searchParams.get('mode'), 'driving');
+    assert.equal(calls[0]?.url.hostname, 'routes.googleapis.com');
+    assert.equal(calls[0]?.url.pathname, '/directions/v2:computeRoutes');
+    assert.equal(calls[0]?.body?.travelMode, 'DRIVE');
     assert.equal(route.distanceMeters, 9100);
     assert.equal(route.durationSeconds, 1260);
     assert.equal(route.encodedPolyline, POLYLINE);
@@ -229,8 +231,90 @@ describe('legacy Directions and Geocoding responses (still used for fares, ETA, 
     assert.ok(Math.abs(route.path![2]!.longitude - -126.453) < 1e-5);
   });
 
-  it('legacy REQUEST_DENIED arrives as HTTP 200 and surfaces as 503, not as an auth error', async () => {
-    stubFetch(json(200, { status: 'REQUEST_DENIED', error_message: 'API key not authorized' }));
+  it('falls back to legacy Google Directions API on Routes v2 403 without calling OSRM', async () => {
+    const calls: URL[] = [];
+    mock.method(globalThis, 'fetch', async (input: string | URL) => {
+      const url = new URL(String(input));
+      calls.push(url);
+      if (url.hostname === 'routes.googleapis.com') {
+        return new Response(JSON.stringify({ error: { status: 'PERMISSION_DENIED' } }), {
+          status: 403,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: 'OK',
+          routes: [
+            {
+              overview_polyline: { points: POLYLINE },
+              legs: [{ distance: { value: 9100 }, duration: { value: 1260 } }],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const route = await outsideTestEnv(() =>
+      new GoogleMapsProvider({ apiKey: KEY }).getDirections(ORIGIN, DEST),
+    );
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.hostname, 'routes.googleapis.com');
+    assert.equal(calls[1]?.hostname, 'maps.googleapis.com');
+    assert.equal(calls[1]?.pathname, '/maps/api/directions/json');
+    assert.equal(calls[1]?.searchParams.get('mode'), 'driving');
+    assert.equal(route.distanceMeters, 9100);
+    assert.equal(route.durationSeconds, 1260);
+  });
+
+  it('computes distance matrix via Google Routes API v2 and handles omitted zero indices', async () => {
+    const calls = stubFetch(
+      json(200, [
+        {
+          distanceMeters: 4200,
+          duration: '600s',
+          condition: 'ROUTE_EXISTS',
+        },
+        {
+          originIndex: 0,
+          destinationIndex: 1,
+          condition: 'ROUTE_NOT_FOUND',
+        },
+      ]),
+    );
+
+    const matrix = await outsideTestEnv(() =>
+      new GoogleMapsProvider({ apiKey: KEY }).getDistanceMatrix(
+        [ORIGIN],
+        [DEST, { latitude: 18.6, longitude: 73.95 }],
+      ),
+    );
+
+    assert.equal(calls[0]?.url.hostname, 'routes.googleapis.com');
+    assert.equal(calls[0]?.url.pathname, '/distanceMatrix/v2:computeRouteMatrix');
+    assert.equal(matrix.status, 'ok');
+    assert.equal(matrix.cells[0]?.[0]?.status, 'OK');
+    assert.equal(matrix.cells[0]?.[0]?.distanceMeters, 4200);
+    assert.equal(matrix.cells[0]?.[0]?.durationSeconds, 600);
+    assert.equal(matrix.cells[0]?.[1]?.status, 'ZERO_RESULTS');
+  });
+
+  it('legacy REQUEST_DENIED arrives as HTTP 200 and surfaces as 503 without calling OSRM', async () => {
+    const calls: URL[] = [];
+    mock.method(globalThis, 'fetch', async (input: string | URL) => {
+      const url = new URL(String(input));
+      calls.push(url);
+      if (url.hostname === 'routes.googleapis.com') {
+        return new Response(JSON.stringify({ error: { status: 'PERMISSION_DENIED' } }), {
+          status: 403,
+        });
+      }
+      return new Response(
+        JSON.stringify({ status: 'REQUEST_DENIED', error_message: 'API key not authorized' }),
+        { status: 200 },
+      );
+    });
     const service = new MapProviderService({
       primaryProvider: new GoogleMapsProvider({ apiKey: KEY }),
     });
@@ -240,6 +324,70 @@ describe('legacy Directions and Geocoding responses (still used for fares, ETA, 
       (err: unknown) =>
         err instanceof RoutingProviderUnavailableError && !(err instanceof MapProviderAuthError),
     );
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.hostname, 'routes.googleapis.com');
+    assert.equal(calls[1]?.hostname, 'maps.googleapis.com');
+  });
+
+  it('health probe fails if Directions passes but Places API (New) is disabled or denied', async () => {
+    mock.method(globalThis, 'fetch', async (input: string | URL) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'places.googleapis.com') {
+        return new Response(JSON.stringify({ error: { status: 'PERMISSION_DENIED' } }), {
+          status: 403,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          routes: [
+            {
+              distanceMeters: 9100,
+              duration: '1260s',
+              polyline: { encodedPolyline: POLYLINE },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+    const health = new MapProviderHealthService({
+      getSettingValue: async () => null,
+    } as never);
+
+    const res = await outsideTestEnv(() =>
+      health.testProviderHealth({ providerName: 'google', apiKey: KEY }),
+    );
+    assert.equal(res.ok, false);
+    assert.match(res.message, /Places API \(New\)/);
+  });
+
+  it('health probe succeeds only when both Directions and Places API (New) pass', async () => {
+    mock.method(globalThis, 'fetch', async (input: string | URL) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'places.googleapis.com') {
+        return new Response(JSON.stringify({ suggestions: [] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          routes: [
+            {
+              distanceMeters: 9100,
+              duration: '1260s',
+              polyline: { encodedPolyline: POLYLINE },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+    const health = new MapProviderHealthService({
+      getSettingValue: async () => null,
+    } as never);
+
+    const res = await outsideTestEnv(() =>
+      health.testProviderHealth({ providerName: 'google', apiKey: KEY }),
+    );
+    assert.equal(res.ok, true);
   });
 
   it('a valid reverse geocode returns address, city, state and pincode', async () => {

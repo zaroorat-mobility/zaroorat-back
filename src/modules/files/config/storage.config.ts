@@ -1,9 +1,12 @@
 import { config } from '@config';
 import { isDeployed, servesRealUsers } from '@config/env/environment.js';
+import os from 'node:os';
+import path from 'node:path';
+import { LocalStorageProvider } from '../utils/storage/local.provider.js';
 import { MockStorageProvider } from '../utils/storage/mock.provider.js';
 import { S3StorageProvider } from '../../../integrations/aws-s3/s3.client.js';
 import type { StorageProvider } from '../utils/storage/storage.provider.js';
-export type StorageProviderName = 'mock' | 's3';
+export type StorageProviderName = 'mock' | 'local' | 's3';
 const ENCRYPTION_MODES = ['AES256', 'aws:kms', 'aws:kms:dsse'] as const;
 export type ServerSideEncryptionMode = (typeof ENCRYPTION_MODES)[number];
 function readEncryptionMode(): ServerSideEncryptionMode {
@@ -34,6 +37,9 @@ export interface StorageConfig {
   imagePeekBytes: number;
   requestTimeoutMs: number;
   maxRetries: number;
+  localRootDir?: string;
+  localBaseUrl?: string;
+  localSigningSecret?: string;
 }
 /// Scanning is mandatory where real users' files live (staging, prod). DEV is deployed but
 /// runs on DigitalOcean Spaces, which GuardDuty cannot scan, so it may opt out.
@@ -84,9 +90,27 @@ export function getStorageConfig(): StorageConfig {
     imagePeekBytes: Number(process.env.STORAGE_IMAGE_PEEK_BYTES ?? 131072),
     requestTimeoutMs: Number(process.env.STORAGE_TIMEOUT_MS ?? 5000),
     maxRetries: Number(process.env.STORAGE_MAX_RETRIES ?? 2),
+    localRootDir:
+      optionalEnv('STORAGE_LOCAL_DIR') ?? path.join(os.tmpdir(), 'zaroorat-local-storage'),
+    localBaseUrl:
+      optionalEnv('STORAGE_LOCAL_BASE_URL') ??
+      `http://127.0.0.1:${config.server.port}/api/v1/files/_local`,
+    localSigningSecret: optionalEnv('STORAGE_LOCAL_SIGNING_SECRET') ?? config.jwt.accessSecret,
   };
 }
 export function createStorageProvider(storageConfig: StorageConfig): StorageProvider {
+  if (storageConfig.provider === 'local') {
+    if (isDeployed(config.app.environment)) {
+      throw new Error('STORAGE_PROVIDER=local is not permitted in deployed environments');
+    }
+    return new LocalStorageProvider({
+      ...(storageConfig.localRootDir ? { rootDir: storageConfig.localRootDir } : {}),
+      ...(storageConfig.localBaseUrl ? { baseUrl: storageConfig.localBaseUrl } : {}),
+      ...(storageConfig.localSigningSecret
+        ? { signingSecret: storageConfig.localSigningSecret }
+        : {}),
+    });
+  }
   if (storageConfig.provider === 's3') {
     if (!storageConfig.bucket) {
       throw new Error('STORAGE_BUCKET is required when STORAGE_PROVIDER=s3 (files doc 08 \u00A77)');

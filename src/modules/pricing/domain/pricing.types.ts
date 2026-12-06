@@ -1,5 +1,5 @@
 import type { PricingRateCard } from '@config';
-import type { RideServiceType } from '../../../generated/prisma/index.js';
+import type { OutstationTripMode, RideServiceType } from '../../../generated/prisma/index.js';
 
 export interface RateCardLookupOptions {
   serviceType?: RideServiceType | undefined;
@@ -28,17 +28,70 @@ export interface FareCalculationParams {
 export interface TripEstimate {
   distanceKm: number;
   durationMin: number;
-  /// Name of the provider that supplied this estimate (e.g. 'ola', 'google', 'mappls', 'haversine').
+  /// Name of the provider that supplied this estimate (e.g. 'google', 'haversine').
   source: string;
   /// Road-following coordinates from the directions provider, when available.
   path?: Array<{ latitude: number; longitude: number }>;
   encodedPolyline?: string;
 }
 
+export interface RentalRateCard {
+  packageId: string;
+  packageCode: string;
+  packageName: string;
+  packageFareId: string | null;
+  includedMinutes: number;
+  includedKm: number;
+  packageBaseFare: number;
+  extraKmRate: number;
+  extraMinuteRate: number;
+  freeWaitingMin: number;
+  perWaitingMinute: number;
+  bookingFee: number;
+  platformFeePct: number;
+  platformFeeFlat: number;
+  taxRatePct: number;
+  commissionRatePct: number;
+}
+
+export interface OutstationRateCard {
+  planId: string;
+  planCode: string;
+  planName: string;
+  originCityCode: string;
+  destinationCityName: string | null;
+  oneWayEnabled: boolean;
+  roundTripEnabled: boolean;
+  minTripDistanceKm: number;
+  minOneWayKm: number;
+  oneWayBaseFare: number;
+  oneWayPerKmRate: number;
+  oneWayReturnFactor: number;
+  oneWayDriverAllowance: number;
+  minDailyKm: number;
+  roundTripPerKmRate: number;
+  driverAllowancePerDay: number;
+  nightHaltAllowance: number;
+  freeWaitingMin: number;
+  perWaitingMinute: number;
+  bookingFee: number;
+  platformFeePct: number;
+  platformFeeFlat: number;
+  taxRatePct: number;
+  commissionRatePct: number;
+  tollIncluded: boolean;
+  statePermitNote: string | null;
+}
+
 export interface PricingSnapshot {
   schemaVersion: 1;
   capturedAt: string;
   cityCode: string;
+  serviceType?: RideServiceType;
+  tripMode?: OutstationTripMode | null;
+  scheduledFor?: string | null;
+  returnAt?: string | null;
+  quotedBillingDays?: number | null;
   pricingRuleId: string | null;
   ruleVersion: number | null;
   surgeMultiplier: number;
@@ -47,6 +100,8 @@ export interface PricingSnapshot {
   promoDiscountAmount: number;
   quotedFare: number;
   rateCard: PricingRateCard;
+  rentalCard?: RentalRateCard | null;
+  outstationCard?: OutstationRateCard | null;
 }
 
 export interface FinalFareParams {
@@ -57,6 +112,13 @@ export interface FinalFareParams {
   /// the card outright; the city/coordinate fields below are only the fallback
   /// for requests written before the column existed.
   pricingRuleId?: string | null;
+  rentalPackageId?: string | null;
+  rentalCard?: RentalRateCard | null;
+  outstationRatePlanId?: string | null;
+  outstationCard?: OutstationRateCard | null;
+  tripMode?: OutstationTripMode | null;
+  departureAt?: Date | null;
+  returnAt?: Date | null;
   /// Phase 1 (M-02). Write-once snapshot captured at quote/booking time.
   /// When provided, `calculateFinalFare` prefers `pricingSnapshot.rateCard`
   /// so env or rule changes after booking can never alter the fare.
@@ -69,9 +131,40 @@ export interface FinalFareParams {
   waitingMinutes?: number;
   discountAmount?: number;
   /// P-1. Cap on the final total, derived from the fare the customer was quoted.
-  /// Omitted for a ride with no recorded quote, which then bills uncapped as before.
+  /// Omitted for a ride with no recorded quote (or metered RENTAL / OUTSTATION rides).
   fareCeiling?: number;
   rateCard?: PricingRateCard;
+}
+
+export interface RentalItemizedSummary {
+  packageId: string;
+  packageCode: string;
+  packageName: string;
+  includedMinutes: number;
+  includedKm: number;
+  extraKm: number;
+  extraMinutes: number;
+  extraKmRate: number;
+  extraMinuteRate: number;
+}
+
+export interface OutstationItemizedSummary {
+  planId: string;
+  planCode: string;
+  planName: string;
+  tripMode: OutstationTripMode;
+  oneWayDistanceKm: number;
+  totalBillableKm: number;
+  includedMinKm: number;
+  extraKm: number;
+  perKmRate: number;
+  returnFactor: number;
+  billingDays: number;
+  driverAllowance: number;
+  nightHaltAllowance: number;
+  tollIncluded: boolean;
+  statePermitNote: string | null;
+  returnAt: string | null;
 }
 
 export interface ItemizedFareResult {
@@ -91,4 +184,6 @@ export interface ItemizedFareResult {
   totalFare: number;
   driverEarning: number;
   platformCommission: number;
+  rental?: RentalItemizedSummary;
+  outstation?: OutstationItemizedSummary;
 }

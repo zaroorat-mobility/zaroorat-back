@@ -232,7 +232,7 @@ describe('promotion usage limits (integration)', () => {
       data: { code: 'SEG_FIRST', name: 'First ride riders', rules: { firstRideOnly: true } },
     });
     const campaign = await db().client.promoCampaign.create({
-      data: { code: 'CMP1', name: 'Acquisition' },
+      data: { code: 'CMP1', name: 'Acquisition', status: 'RUNNING' },
     });
     await db().client.campaignTarget.create({
       data: { campaignId: campaign.id, segmentId: segment.id, promotionId },

@@ -1,10 +1,36 @@
 import { z } from 'zod';
+import {
+  isValidHomeRideTileIconUrl,
+  isValidHomeRideTileKey,
+} from '../services/home-ride-tiles.helper.js';
+
+export const homeRideTileSchema = z.object({
+  key: z.string().trim().toLowerCase().refine(isValidHomeRideTileKey, 'Invalid home ride tile key'),
+  label: z.string().trim().max(40).default(''),
+  iconUrl: z
+    .string()
+    .trim()
+    .max(1000)
+    .refine(isValidHomeRideTileIconUrl, 'Invalid tile icon URL')
+    .default(''),
+  enabled: z.boolean().default(true),
+  displayOrder: z.number().int().min(1).max(20).optional(),
+});
 
 export const updateGeneralSettingsSchema = z.object({
   platformName: z.string().min(1).max(120).optional(),
+  customerAppName: z.string().trim().min(1).max(120).optional(),
+  driverAppName: z.string().trim().min(1).max(120).optional(),
   logoUrl: z.string().url().or(z.literal('')).optional(),
   customerLogoUrl: z.string().url().or(z.literal('')).optional(),
   driverLogoUrl: z.string().url().or(z.literal('')).optional(),
+  homeRideTiles: z
+    .array(homeRideTileSchema)
+    .max(20)
+    .refine((items) => new Set(items.map((t) => t.key)).size === items.length, {
+      message: 'Each home ride tile key may appear only once',
+    })
+    .optional(),
   supportPhone: z.string().max(20).optional(),
   supportEmail: z.string().email().or(z.literal('')).optional(),
   defaultLanguage: z.string().min(2).max(10).optional(),
@@ -26,6 +52,9 @@ export const updateRideSettingsSchema = z.object({
   arrivalRequiredFixes: z.number().int().min(1).max(10).optional(),
   dispatchMaxRounds: z.number().int().min(1).max(20).optional(),
   dispatchMaxAttemptedDrivers: z.number().int().min(1).max(100).optional(),
+  commissionMinOnlineBalance: z.number().min(0).max(10000).optional(),
+  scheduledMinLeadMinutes: z.number().int().min(5).max(1440).optional(),
+  scheduledMaxAdvanceDays: z.number().int().min(1).max(30).optional(),
 });
 
 export const updateOtpSettingsSchema = z.object({
@@ -37,11 +66,45 @@ export const updateOtpSettingsSchema = z.object({
   resendIntervalSeconds: z.number().int().min(30).max(600).optional(),
 });
 
+export const APPLICATION_ID_PREFIX_RE = /^[A-Z0-9]{2,10}$/;
+
+export const applicationIdFormatSchema = z.enum([
+  'TIMESTAMP_RANDOM',
+  'DATE_SEQUENCE',
+  'PADDED_SEQUENCE',
+]);
+
+export const applicationIdSeparatorSchema = z.enum(['_', '-', '']);
+
 export const updateOnboardingSettingsSchema = z.object({
   driverRequiredDocuments: z.array(z.string()).optional(),
   vehicleRequiredDocuments: z.array(z.string()).optional(),
   driverDocExpiryWarningDays: z.number().int().min(1).max(365).optional(),
   requireApprovedDocuments: z.boolean().optional(),
+  applicationIdPrefix: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine(
+      (v) => APPLICATION_ID_PREFIX_RE.test(v),
+      'Application ID prefix must be 2 to 10 uppercase letters or digits',
+    )
+    .optional(),
+  applicationIdFormat: applicationIdFormatSchema.optional(),
+  applicationIdSeparator: applicationIdSeparatorSchema.optional(),
+  applicationIdSequenceDigits: z.number().int().min(4).max(8).optional(),
+  customerIdPrefix: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine(
+      (v) => APPLICATION_ID_PREFIX_RE.test(v),
+      'Customer ID prefix must be 2 to 10 uppercase letters or digits',
+    )
+    .optional(),
+  customerIdFormat: applicationIdFormatSchema.optional(),
+  customerIdSeparator: applicationIdSeparatorSchema.optional(),
+  customerIdSequenceDigits: z.number().int().min(4).max(8).optional(),
 });
 
 export const updateFeatureFlagSchema = z.object({

@@ -70,21 +70,20 @@ describe('Dashboard Phase 2: financial signs are preserved', () => {
     const r = calculateFinancials({
       grossRideValue: 80,
       rideCommission: 100,
-      platformFees: 10,
-      subscriptionRevenue: 0,
+      gstAmount: 18,
     });
-    assert.equal(r.driverRideCollections, -30);
-    assert.equal(r.rideDeductions, 110);
+    assert.equal(r.driverRideCollections, -20);
+    assert.equal(r.rideDeductions, 100);
+    assert.equal(r.commissionWithGst, 118);
   });
 
-  it('a promo-funded commission DEBIT and a subscription refund can make revenue negative', () => {
+  it('a promo-funded commission DEBIT can make revenue negative', () => {
     const r = calculateFinancials({
       grossRideValue: 500,
       rideCommission: -40,
-      platformFees: 0,
-      subscriptionRevenue: -199,
+      gstAmount: 0,
     });
-    assert.equal(r.platformRevenue, -239);
+    assert.equal(r.platformRevenue, -40);
     assert.equal(
       r.driverRideCollections,
       540,
@@ -92,15 +91,14 @@ describe('Dashboard Phase 2: financial signs are preserved', () => {
     );
   });
 
-  it('subscription revenue is never deducted from driver collections', () => {
+  it('GST is shown separately in total platform revenue and excluded from ride commission deductions', () => {
     const r = calculateFinancials({
       grossRideValue: 1000,
       rideCommission: 100,
-      platformFees: 20,
-      subscriptionRevenue: 199,
+      gstAmount: 50,
     });
-    assert.equal(r.driverRideCollections, 880);
-    assert.equal(r.platformRevenue, 319);
+    assert.equal(r.driverRideCollections, 900);
+    assert.equal(r.platformRevenue, 150);
   });
 });
 
@@ -335,7 +333,7 @@ describe('Dashboard Phase 2: input validation', () => {
     for (const cursor of [
       '2026-09-29T06:00:00.000Z',
       '2026-09-29T06:00:00.000Z|ride:not-a-uuid',
-      '2026-09-29T06:00:00.000Z|payment:0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b',
+      '2026-09-29T06:00:00.000Z|unknown_source:0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b',
       '2026-13-45T06:00:00.000Z|ride:0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b',
     ]) {
       rejects(activityQuerySchema, { cursor });

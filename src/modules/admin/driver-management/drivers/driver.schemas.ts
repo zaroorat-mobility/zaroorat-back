@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { istDateRangeFields } from '../utils/date-range.util.js';
 
 export const listDriversQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
@@ -8,6 +9,7 @@ export const listDriversQuerySchema = z.object({
     .enum(['all', 'active', 'suspended', 'blocked', 'pending', 'rejected', 'online', 'offline'])
     .optional()
     .default('all'),
+  ...istDateRangeFields,
 });
 
 export const driverIdParamSchema = z.object({

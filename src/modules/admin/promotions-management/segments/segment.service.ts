@@ -164,6 +164,18 @@ export class AdminSegmentService {
       await lockForAudit(tx, 'audience_segments', id);
       const existing = await tx.audienceSegment.findUnique({ where: { id } });
       if (!existing) throw new SegmentNotFoundError();
+      const activeTarget = await tx.campaignTarget.findFirst({
+        where: {
+          segmentId: id,
+          campaign: { status: { in: ['RUNNING', 'SCHEDULED'] } },
+        },
+        include: { campaign: { select: { code: true } } },
+      });
+      if (activeTarget) {
+        throw new SegmentConflictError(
+          `Cannot delete segment "${existing.code}" while referenced by active campaign ${activeTarget.campaign.code}`,
+        );
+      }
       const { count: targetsRemoved } = await tx.campaignTarget.deleteMany({
         where: { segmentId: id },
       });

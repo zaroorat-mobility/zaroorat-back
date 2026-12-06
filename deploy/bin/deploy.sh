@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DEV deploy entry point: deploy | rollback | status.
+# Droplet deploy entry point: deploy | rollback | status.
 #
 # Runs as root, only through `sudo -n /usr/local/sbin/zaroorat-deploy` from zaroorat-ssh-entry
 # (deploy key) or by an admin. Installed root-owned, outside the git checkout, and re-installed
@@ -7,9 +7,10 @@
 #   install -o root -g root -m 0755 /opt/zaroorat/src/deploy/bin/deploy.sh /usr/local/sbin/zaroorat-deploy
 #
 # Server layout (all root-owned; see docs/DEPLOYMENT/DROPLET_DEV_AND_PROD_DEPLOYMENT_GUIDE.md):
-#   /opt/zaroorat/src       git checkout of zaroorat-back (detached at the deployed commit)
-#   /opt/zaroorat/env/dev.env   the single DEV env file (Compose interpolation + app env_file), 0600
-#   /opt/zaroorat/state     current.env / previous.env release records (image digests + commit)
+#   /etc/zaroorat/deploy.conf  optional server config (DEPLOY_ENV=dev|staging|prod; defaults to dev)
+#   /opt/zaroorat/src          git checkout of zaroorat-back (detached at the deployed commit)
+#   /opt/zaroorat/env/<env>.env  Compose interpolation + app env_file, 0600
+#   /opt/zaroorat/state        current.env / previous.env release records (image digests + commit)
 #
 # Images are never built here: both are pulled by digest, and the runtime image's
 # org.opencontainers.image.revision label must equal the commit being deployed.
@@ -17,11 +18,38 @@
 set -euo pipefail
 umask 077
 
-SRC=/opt/zaroorat/src
-ENV_FILE=/opt/zaroorat/env/dev.env
-STATE=/opt/zaroorat/state
+if [[ -f /etc/zaroorat/deploy.conf ]]; then
+  # shellcheck source=/dev/null
+  source /etc/zaroorat/deploy.conf
+fi
+
+DEPLOY_ENV=${DEPLOY_ENV:-dev}
+SRC=${SRC:-/opt/zaroorat/src}
+STATE=${STATE:-/opt/zaroorat/state}
 REPO=ghcr.io/zaroorat-mobility/zaroorat-backend
 LOCK=/run/lock/zaroorat-deploy.lock
+
+case "$DEPLOY_ENV" in
+  dev)
+    ENV_FILE=${ENV_FILE:-/opt/zaroorat/env/dev.env}
+    COMPOSE_FILE=${COMPOSE_FILE:-$SRC/compose.dev.yml}
+    ALLOWED_BRANCH=${ALLOWED_BRANCH:-develop}
+    ;;
+  staging)
+    ENV_FILE=${ENV_FILE:-/opt/zaroorat/env/staging.env}
+    COMPOSE_FILE=${COMPOSE_FILE:-$SRC/compose.staging.yml}
+    ALLOWED_BRANCH=${ALLOWED_BRANCH:-main}
+    ;;
+  prod|production)
+    ENV_FILE=${ENV_FILE:-/opt/zaroorat/env/prod.env}
+    COMPOSE_FILE=${COMPOSE_FILE:-$SRC/compose.prod.yml}
+    ALLOWED_BRANCH=${ALLOWED_BRANCH:-main}
+    ;;
+  *)
+    echo "error: unsupported DEPLOY_ENV '$DEPLOY_ENV' (expected dev, staging, or prod)" >&2
+    exit 1
+    ;;
+esac
 
 die() {
   echo "error: $*" >&2
@@ -32,7 +60,7 @@ die() {
 dc() {
   local release=$1
   shift
-  APP_ENV_FILE=$ENV_FILE docker compose --project-directory "$SRC" -f "$SRC/compose.dev.yml" \
+  APP_ENV_FILE=$ENV_FILE docker compose --project-directory "$SRC" -f "$COMPOSE_FILE" \
     --env-file "$ENV_FILE" --env-file "$release" "$@"
 }
 
@@ -61,8 +89,8 @@ deploy() {
   [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "invalid commit sha"
   [[ $app =~ ^sha256:[0-9a-f]{64}$ && $ops =~ ^sha256:[0-9a-f]{64}$ ]] || die "invalid image digest"
   lock
-  git -C "$SRC" fetch --quiet origin develop
-  git -C "$SRC" merge-base --is-ancestor "$sha" origin/develop || die "$sha is not on origin/develop"
+  git -C "$SRC" fetch --quiet --tags origin "$ALLOWED_BRANCH"
+  git -C "$SRC" merge-base --is-ancestor "$sha" "origin/$ALLOWED_BRANCH" || die "$sha is not on origin/$ALLOWED_BRANCH"
   docker pull --quiet "$REPO@$app" > /dev/null
   docker pull --quiet "$REPO@$ops" > /dev/null
   rev=$(docker image inspect "$REPO@$app" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')

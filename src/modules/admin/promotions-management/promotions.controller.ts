@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { auditActor } from '../audit/index.js';
+import { SOCKET_EVENT, emitPublicInvalidation } from '@modules/realtime/index.js';
 import { AdminPromotionService } from './promotions/promotion.service.js';
 import { AdminCampaignService } from './campaigns/campaign.service.js';
 import { AdminSegmentService } from './segments/segment.service.js';
@@ -11,6 +12,7 @@ import {
   createBannerBodySchema,
   createCampaignBodySchema,
   createCouponBatchBodySchema,
+  createManualCouponBodySchema,
   createPromotionBodySchema,
   createSegmentBodySchema,
   generateCouponsBodySchema,
@@ -25,6 +27,7 @@ import {
   setCampaignTargetsBodySchema,
   updateBannerBodySchema,
   updateCampaignBodySchema,
+  updateCouponBodySchema,
   updatePromotionBodySchema,
   updateSegmentBodySchema,
 } from './schemas.js';
@@ -55,27 +58,46 @@ export class AdminPromotionsController {
     reply.send({ data: await this.adminPromotionService.getById(id) });
   }
 
+  private emitPromoChange(
+    scope: 'promotion' | 'banner' | 'campaign',
+    action: string,
+    entityId: string | null = null,
+  ): void {
+    emitPublicInvalidation(SOCKET_EVENT.PROMOTIONS_UPDATED, {
+      scope,
+      action,
+      entityId,
+      timestamp: Date.now(),
+    });
+  }
+
   async createPromotion(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const body = createPromotionBodySchema.parse(req.body);
-    reply
-      .status(201)
-      .send({ data: await this.adminPromotionService.create(body, auditActor(req)) });
+    const created = await this.adminPromotionService.create(body, auditActor(req));
+    this.emitPromoChange('promotion', 'created', created?.id ?? null);
+    reply.status(201).send({ data: created });
   }
 
   async updatePromotion(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
     const body = updatePromotionBodySchema.parse(req.body ?? {});
-    reply.send({ data: await this.adminPromotionService.update(id, body, auditActor(req)) });
+    const updated = await this.adminPromotionService.update(id, body, auditActor(req));
+    this.emitPromoChange('promotion', 'updated', id);
+    reply.send({ data: updated });
   }
 
   async activatePromotion(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
-    reply.send({ data: await this.adminPromotionService.activate(id, auditActor(req)) });
+    const updated = await this.adminPromotionService.activate(id, auditActor(req));
+    this.emitPromoChange('promotion', 'activated', id);
+    reply.send({ data: updated });
   }
 
   async deactivatePromotion(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
-    reply.send({ data: await this.adminPromotionService.deactivate(id, auditActor(req)) });
+    const updated = await this.adminPromotionService.deactivate(id, auditActor(req));
+    this.emitPromoChange('promotion', 'deactivated', id);
+    reply.send({ data: updated });
   }
 
   // Campaigns
@@ -91,19 +113,25 @@ export class AdminPromotionsController {
 
   async createCampaign(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const body = createCampaignBodySchema.parse(req.body);
-    reply.status(201).send({ data: await this.adminCampaignService.create(body, auditActor(req)) });
+    const created = await this.adminCampaignService.create(body, auditActor(req));
+    this.emitPromoChange('campaign', 'created', created?.id ?? null);
+    reply.status(201).send({ data: created });
   }
 
   async updateCampaign(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
     const body = updateCampaignBodySchema.parse(req.body ?? {});
-    reply.send({ data: await this.adminCampaignService.update(id, body, auditActor(req)) });
+    const updated = await this.adminCampaignService.update(id, body, auditActor(req));
+    this.emitPromoChange('campaign', 'updated', id);
+    reply.send({ data: updated });
   }
 
   async setCampaignTargets(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
     const body = setCampaignTargetsBodySchema.parse(req.body);
-    reply.send({ data: await this.adminCampaignService.setTargets(id, body, auditActor(req)) });
+    const updated = await this.adminCampaignService.setTargets(id, body, auditActor(req));
+    this.emitPromoChange('campaign', 'targets_updated', id);
+    reply.send({ data: updated });
   }
 
   // Segments
@@ -173,6 +201,19 @@ export class AdminPromotionsController {
     reply.send(await this.adminCouponService.listCoupons(query));
   }
 
+  async createManualCoupon(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const body = createManualCouponBodySchema.parse(req.body);
+    reply
+      .status(201)
+      .send({ data: await this.adminCouponService.createManualCoupon(body, auditActor(req)) });
+  }
+
+  async updateCoupon(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = idParamSchema.parse(req.params);
+    const body = updateCouponBodySchema.parse(req.body ?? {});
+    reply.send({ data: await this.adminCouponService.updateCoupon(id, body, auditActor(req)) });
+  }
+
   // Banners
   async listBanners(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const query = listBannersQuerySchema.parse(req.query);
@@ -186,28 +227,37 @@ export class AdminPromotionsController {
 
   async createBanner(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const body = createBannerBodySchema.parse(req.body);
-    reply.status(201).send({ data: await this.adminBannerService.create(body, auditActor(req)) });
+    const created = await this.adminBannerService.create(body, auditActor(req));
+    this.emitPromoChange('banner', 'created', created?.id ?? null);
+    reply.status(201).send({ data: created });
   }
 
   async updateBanner(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
     const body = updateBannerBodySchema.parse(req.body ?? {});
-    reply.send({ data: await this.adminBannerService.update(id, body, auditActor(req)) });
+    const updated = await this.adminBannerService.update(id, body, auditActor(req));
+    this.emitPromoChange('banner', 'updated', id);
+    reply.send({ data: updated });
   }
 
   async activateBanner(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
-    reply.send({ data: await this.adminBannerService.activate(id, auditActor(req)) });
+    const updated = await this.adminBannerService.activate(id, auditActor(req));
+    this.emitPromoChange('banner', 'activated', id);
+    reply.send({ data: updated });
   }
 
   async deactivateBanner(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
-    reply.send({ data: await this.adminBannerService.deactivate(id, auditActor(req)) });
+    const updated = await this.adminBannerService.deactivate(id, auditActor(req));
+    this.emitPromoChange('banner', 'deactivated', id);
+    reply.send({ data: updated });
   }
 
   async removeBanner(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = idParamSchema.parse(req.params);
     await this.adminBannerService.remove(id, auditActor(req));
+    this.emitPromoChange('banner', 'removed', id);
     reply.send({ success: true });
   }
 

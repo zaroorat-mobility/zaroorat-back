@@ -203,4 +203,22 @@ export class CommissionService {
       roundOffRupee: cfg.roundOffRupee,
     };
   }
+
+  /// True when any currently active enforced commission scope charges > 0%
+  /// (e.g. deployments using only vehicle- or city-scoped rules with no GLOBAL fallback).
+  async hasAnyActiveRule(tx?: TransactionClient, at: Date = new Date()): Promise<boolean> {
+    const client = tx ?? this.databaseService.client;
+    const count = await client.commissionConfigurationScope.count({
+      where: {
+        isEnforced: true,
+        effectiveFrom: { lte: at },
+        OR: [{ effectiveTo: null }, { effectiveTo: { gt: at } }],
+        config: {
+          isEnabled: true,
+          commissionRatePct: { gt: 0 },
+        },
+      },
+    });
+    return count > 0;
+  }
 }

@@ -490,18 +490,21 @@ describe('admin audit trail (integration)', () => {
       entityType: 'referral_code',
       setup: async () => {
         const owner = await loginAs(app, SUBJECT_PHONE);
-        const code = await db().client.referralCode.create({
-          data: { userId: owner.userId, programId: await seedProgram(), code: 'AUDITCODE' },
-        });
-        return { codeId: code.id };
+        const programId = await seedProgram();
+        return { ownerId: owner.userId, programId };
       },
-      seededId: (ctx) => ctx.codeId!,
-      create: () => {
-        throw new Error('referral codes are issued to users, not created by staff');
-      },
-      update: (id) => ({ method: 'POST', url: `/api/v1/admin/referral-codes/${id}/deactivate` }),
-      count: () => db().client.referralCode.count({ where: { isActive: true } }),
-      changed: ['isActive', false],
+      create: (ctx) => ({
+        method: 'POST',
+        url: '/api/v1/admin/referral-codes',
+        payload: { userId: ctx.ownerId, programId: ctx.programId, code: 'AUDITCODE' },
+      }),
+      update: (id) => ({
+        method: 'PATCH',
+        url: `/api/v1/admin/referral-codes/${id}`,
+        payload: { code: 'AUDITCODE_V2' },
+      }),
+      count: () => db().client.referralCode.count(),
+      changed: ['code', 'AUDITCODE_V2'],
     },
     {
       entityType: 'invoice_template',

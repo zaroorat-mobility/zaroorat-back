@@ -41,6 +41,9 @@ export interface PaymentConfig {
   razorpayKeyId?: string | undefined;
   razorpayKeySecret?: string | undefined;
   razorpayWebhookSecret?: string | undefined;
+  razorpayWebhookPreviousSecret?: string | undefined;
+  razorpayWebhookMaxAgeSec: number;
+  razorpayWebhookMaxProcessingAttempts: number;
   razorpayEnvironment: PaymentEnvironment;
   stripeSecretKey?: string | undefined;
   stripeWebhookSecret?: string | undefined;
@@ -70,6 +73,9 @@ export interface PaymentConfig {
   /// instead, not this range.
   commissionWalletMinRecharge: number;
   commissionWalletMaxRecharge: number;
+  /// Minimum available commission wallet balance required before a COMMISSION
+  /// driver can go ONLINE when commission applies (overridable via Admin Ride Settings).
+  commissionWalletMinOnlineBalance: number;
 }
 function readGateway(): PaymentGatewayName {
   const raw = process.env.PAYMENT_DEFAULT_GATEWAY;
@@ -104,16 +110,20 @@ function readWebhookSecret(gateway: PaymentGatewayName): string {
 /// secret — the mock fallback only ever matters for the mock gateway itself,
 /// since a real provider's route refuses to verify against it (see each
 /// gateway client's `verify*WebhookSignature`).
-function readProviderWebhookSecret(envVar: string): string {
+function readProviderWebhookSecret(envVar: string, fallbackToShared = true): string | undefined {
   const specific = process.env[envVar];
   if (specific != null && specific.trim() !== '') return specific;
+  if (!fallbackToShared) return undefined;
   const shared = process.env.PAYMENT_WEBHOOK_SECRET;
-  return shared != null && shared.trim() !== '' ? shared : MOCK_WEBHOOK_SECRET;
+  return shared != null && shared.trim() !== '' ? shared : undefined;
 }
 function readEnvironment(envVar: string): PaymentEnvironment {
-  const raw = (process.env[envVar] ?? '').toLowerCase();
+  const raw = (process.env[envVar] ?? '').trim().toLowerCase();
+  if (raw === '' || raw === 'sandbox' || raw === 'test') return 'sandbox';
   if (raw === 'live' || raw === 'production') return 'live';
-  return 'sandbox';
+  throw new Error(
+    `Invalid configuration: ${envVar}=${JSON.stringify(process.env[envVar])} — expected "sandbox" or "live".`,
+  );
 }
 
 function readCashConfirmationRequired(): boolean {
@@ -155,7 +165,25 @@ export function getPaymentConfig(): PaymentConfig {
     }),
     razorpayKeyId: process.env.RAZORPAY_KEY_ID,
     razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET,
-    razorpayWebhookSecret: readProviderWebhookSecret('RAZORPAY_WEBHOOK_SECRET'),
+    razorpayWebhookSecret: readProviderWebhookSecret('RAZORPAY_WEBHOOK_SECRET', true),
+    razorpayWebhookPreviousSecret: readProviderWebhookSecret(
+      'RAZORPAY_WEBHOOK_PREVIOUS_SECRET',
+      false,
+    ),
+    razorpayWebhookMaxAgeSec: numericEnv('RAZORPAY_WEBHOOK_MAX_AGE_SEC', 259200, {
+      min: 60,
+      max: 2592000,
+      integer: true,
+    }),
+    razorpayWebhookMaxProcessingAttempts: numericEnv(
+      'RAZORPAY_WEBHOOK_MAX_PROCESSING_ATTEMPTS',
+      5,
+      {
+        min: 1,
+        max: 50,
+        integer: true,
+      },
+    ),
     razorpayEnvironment: readEnvironment('RAZORPAY_ENVIRONMENT'),
     stripeSecretKey: process.env.STRIPE_SECRET_KEY,
     stripeWebhookSecret: readProviderWebhookSecret('STRIPE_WEBHOOK_SECRET'),
@@ -192,6 +220,9 @@ export function getPaymentConfig(): PaymentConfig {
     }),
     commissionWalletMaxRecharge: numericEnv('DRIVER_COMMISSION_WALLET_MAX_RECHARGE', 50000, {
       min: 1,
+    }),
+    commissionWalletMinOnlineBalance: numericEnv('DRIVER_COMMISSION_MIN_ONLINE_BALANCE', 50, {
+      min: 0,
     }),
   };
 }

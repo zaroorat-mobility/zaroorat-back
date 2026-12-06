@@ -13,11 +13,21 @@ export class RefundController {
     const body = processRefundSchema.parse(req.body);
     // Driver money (subscription, commission recharge) is FINANCE-only; SUPPORT
     // may still refund a customer's own wallet top-up on their behalf.
-    const staffScope: RefundStaffScope = callerHasRole(req, 'finance', 'admin', 'system_admin')
-      ? 'FINANCE'
-      : callerHasRole(req, 'support')
-        ? 'SUPPORT'
-        : 'NONE';
+    // Prefer loaded RBAC permissions when available; fall back to JWT role slugs otherwise.
+    const perms = req.auth?.permissions;
+    const staffScope: RefundStaffScope = perms
+      ? perms.includes('finance:execute') ||
+        perms.includes('refunds:process_any') ||
+        callerHasRole(req, 'system_admin')
+        ? 'FINANCE'
+        : perms.includes('support:write') || perms.includes('operations:write')
+          ? 'SUPPORT'
+          : 'NONE'
+      : callerHasRole(req, 'finance', 'admin', 'system_admin')
+        ? 'FINANCE'
+        : callerHasRole(req, 'support')
+          ? 'SUPPORT'
+          : 'NONE';
     const result = await this.paymentService.withIdempotency(
       userId,
       '/refunds',

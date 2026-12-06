@@ -354,6 +354,41 @@ export class GeographicCoverageService {
     if (decision.refusal) throw new DropOutsideServiceAreaError(decision.message ?? undefined);
   }
 
+  /// Phase 3 (Outstation): Intercity destinations may lie in another city or highway corridor
+  /// outside the pickup city boundary. Only block explicit RESTRICTED zones that forbid dropoffs.
+  async evaluateOutstationDrop(input: { lat: number; lng: number }): Promise<DropDecision> {
+    const allow: DropDecision = { allowed: true, refusal: null, message: null };
+    const city = await this.resolveCityAtPoint(input.lat, input.lng);
+    if (!city) return allow;
+
+    const zones = await this.resolveZonesAtPoint(city.code, input.lat, input.lng);
+    const restricted = zones.find((z) => z.zoneType === 'RESTRICTED' && !z.allowsDropoff);
+    if (restricted) {
+      return {
+        allowed: false,
+        refusal: 'RESTRICTED_ZONE',
+        message: restricted.riderMessage,
+      };
+    }
+    const closed = zones.find((z) => !z.allowsDropoff);
+    if (closed) {
+      return {
+        allowed: false,
+        refusal: 'DROP_OUTSIDE_SERVICE_AREA',
+        message: closed.riderMessage,
+      };
+    }
+    return allow;
+  }
+
+  async assertOutstationDropServiceable(input: { lat: number; lng: number }): Promise<void> {
+    const decision = await this.evaluateOutstationDrop(input);
+    if (decision.refusal === 'RESTRICTED_ZONE') {
+      throw new RestrictedZoneError(decision.message ?? 'Drop-off is in a restricted zone');
+    }
+    if (decision.refusal) throw new DropOutsideServiceAreaError(decision.message ?? undefined);
+  }
+
   async resolveServiceZoneIdAtPoint(
     cityCode: string,
     lat: number,

@@ -233,16 +233,35 @@ describe('Driver-scoped payment idempotency (T014/T017)', () => {
       async findById(id: string) {
         return [...intents.values()].find((row) => row.id === id) ?? null;
       },
-      async create(input: { idempotencyKey: string; userId: string; purpose: string }) {
+      async create(input: {
+        idempotencyKey: string;
+        userId: string;
+        purpose: string;
+        status?: string;
+      }) {
         if (intents.has(input.idempotencyKey)) throw new Error('unique violation');
         const row = {
           ...input,
           id: `intent_${++seq}`,
-          status: 'PENDING',
+          status: input.status ?? 'PENDING',
           amount: new Decimal(500),
         };
         intents.set(input.idempotencyKey, row);
         return row;
+      },
+      async appendWalEvent() {},
+      async lockForUpdate(id: string) {
+        return [...intents.values()].find((row) => row.id === id) ?? null;
+      },
+      async updateStatus(id: string, status: string, gatewayIntentId?: string | null) {
+        const row = [...intents.values()].find((r) => r.id === id) as
+          Record<string, unknown> | undefined;
+        if (row) {
+          row.status = status;
+          if (gatewayIntentId !== undefined) row.gatewayIntentId = gatewayIntentId;
+          return row;
+        }
+        return { id, status };
       },
     };
     const gateway = {
@@ -276,7 +295,7 @@ describe('Driver-scoped payment idempotency (T014/T017)', () => {
           return null;
         },
       } as never,
-      { isEnabled: async () => true } as never,
+      { isEnabled: async (key: string) => key !== 'payments.pilot_mode' } as never,
       {} as never,
     );
     const paymentService = new PaymentService(

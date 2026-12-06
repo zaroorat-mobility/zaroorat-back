@@ -7,6 +7,7 @@ export * from './debt/index.js';
 export * from './writeoff/index.js';
 export * from './intent/index.js';
 export * from './refund/index.js';
+export * from './review/index.js';
 export * from './settlement/index.js';
 export * from './payout/index.js';
 export * from './webhook/index.js';

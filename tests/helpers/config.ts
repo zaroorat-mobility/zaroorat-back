@@ -14,7 +14,7 @@ export interface OtpConfigOverrides {
 export function makeOtpConfig(overrides: OtpConfigOverrides = {}): OtpConfig {
   return {
     codeLength: 6,
-    ttlSeconds: 300,
+    ttlSeconds: 60,
     maxVerifyAttempts: 5,
     lockoutSeconds: 0,
     resendIntervalSeconds: 60,

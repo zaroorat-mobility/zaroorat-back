@@ -1,11 +1,12 @@
 import type { MapCapability } from '@modules/location/types/map-capabilities.types.js';
 
-export type MapProviderName = 'google' | 'mappls';
+export type MapProviderName = 'google';
 
 /** Admin GET view — never includes secret values, only configured flags. */
 export interface MapProviderConfigView {
   enabled: boolean;
   configured: boolean;
+  clientSdkConfigured?: boolean | undefined;
   baseUrl?: string | undefined;
   capabilities: MapCapability[];
   lastHealthOk?: boolean | undefined;
@@ -13,11 +14,9 @@ export interface MapProviderConfigView {
 }
 
 export interface MapSettingsView {
-  primaryProvider: string;
+  primaryProvider: MapProviderName;
   providers: {
     google: MapProviderConfigView;
-    mappls: MapProviderConfigView;
-    ola?: MapProviderConfigView;
   };
   version: number;
 }
@@ -27,28 +26,10 @@ export interface UpdateMapSettingsBody {
   expectedVersion?: number | undefined;
   providers?:
     | {
-        ola?:
-          | {
-              enabled?: boolean | undefined;
-              apiKey?: string | undefined;
-              clientSdkKey?: string | undefined;
-              baseUrl?: string | undefined;
-            }
-          | undefined;
         google?:
           | {
               enabled?: boolean | undefined;
               apiKey?: string | undefined;
-              clientSdkKey?: string | undefined;
-              baseUrl?: string | undefined;
-            }
-          | undefined;
-        mappls?:
-          | {
-              enabled?: boolean | undefined;
-              restApiKey?: string | undefined;
-              clientId?: string | undefined;
-              clientSecret?: string | undefined;
               clientSdkKey?: string | undefined;
               baseUrl?: string | undefined;
             }
@@ -60,9 +41,6 @@ export interface UpdateMapSettingsBody {
 export interface TestProviderHealthInput {
   providerName: MapProviderName;
   apiKey?: string | undefined;
-  restApiKey?: string | undefined;
-  clientId?: string | undefined;
-  clientSecret?: string | undefined;
   baseUrl?: string | undefined;
 }
 
@@ -73,7 +51,7 @@ export interface TestProviderHealthResult {
   responseTimeMs: number;
 }
 
-/** Secret-free runtime config for mobile and admin clients. */
+/** Secret-free runtime config for authenticated mobile and admin clients. */
 export interface PublicMapConfigView {
   primaryProvider: MapProviderName;
   configVersion: number;

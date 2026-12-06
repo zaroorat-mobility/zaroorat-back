@@ -242,9 +242,8 @@ describe('Admin Dashboard Phase 3 — Analytics, Live Drivers, Activity & Health
     );
     assert.ok(todayPlatformPoint, 'Today point exists');
     assert.equal(todayPlatformPoint.rideCommission, 150);
-    assert.equal(todayPlatformPoint.platformFees, 30);
-    assert.equal(todayPlatformPoint.subscriptionRevenue, 299);
-    assert.equal(todayPlatformPoint.platformRevenue, 479); // 150 + 30 + 299
+    assert.equal(todayPlatformPoint.gstAmount, 0);
+    assert.equal(todayPlatformPoint.platformRevenue, 150); // 150 commission + 0 GST (fees & subscriptions excluded)
 
     // Verify today point in gross ride value trend
     const todayGrossPoint = fin.grossRideValueTrend.find(

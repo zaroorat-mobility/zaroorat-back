@@ -84,3 +84,21 @@ export class SubscriptionModelDisabledError extends DriverError {
     this.name = 'SubscriptionModelDisabledError';
   }
 }
+
+export class InsufficientCommissionBalanceOnlineError extends DriverError {
+  constructor(requiredBalance: number, availableBalance: number) {
+    const reqText = Number.isInteger(requiredBalance)
+      ? String(requiredBalance)
+      : requiredBalance.toFixed(2);
+    const availText = Number.isInteger(availableBalance)
+      ? String(availableBalance)
+      : availableBalance.toFixed(2);
+    super(
+      `Add at least ₹${reqText} to your commission wallet to go online (available: ₹${availText})`,
+      'INSUFFICIENT_COMMISSION_BALANCE',
+      409,
+      { requiredBalance, availableBalance },
+    );
+    this.name = 'InsufficientCommissionBalanceOnlineError';
+  }
+}

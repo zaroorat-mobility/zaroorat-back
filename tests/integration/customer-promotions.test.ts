@@ -103,6 +103,8 @@ describe('customer promotions read and available APIs (integration)', () => {
     assert.equal(body.data.length, 1);
     assert.equal(body.data[0].id, activeBanner.id);
     assert.equal(body.data[0].title, 'Monsoon Savings');
+    assert.equal(body.data[0].imageFileId, file.id);
+    assert.equal(body.data[0].imageUrl, `/api/v1/promotions/banners/images/${file.id}`);
     assert.equal(body.data[0].actionUrl, 'https://zaroorat.app/offers/monsoon');
     assert.equal(body.data[0].priority, 10);
   });

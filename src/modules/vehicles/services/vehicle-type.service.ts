@@ -2,6 +2,7 @@ import {
   VehicleTypeRepository,
   type FindActiveTypesOptions,
   type UpdateVehicleTypeInput,
+  type VehicleTypeAdminMetadata,
 } from '../repositories/vehicle-type.repository.js';
 import {
   VehicleTypeInactiveError,
@@ -10,7 +11,6 @@ import {
 } from '../errors/vehicle.errors.js';
 import type { VehicleType } from '../types/index.js';
 import type { StorageProvider } from '@modules/files/utils/storage/storage.provider.js';
-import { container } from '@core/di.js';
 import { logger } from '@shared/logger/index.js';
 
 /// The one human label for a vehicle type. AC and Non-AC variants share a
@@ -36,9 +36,10 @@ export class VehicleTypeService {
     private readonly storageProvider?: StorageProvider,
   ) {}
 
-  private getStorage(): StorageProvider | null {
+  private async getStorage(): Promise<StorageProvider | null> {
     if (this.storageProvider) return this.storageProvider;
     try {
+      const { container } = await import('@core/di.js');
       if (container && container.hasRegistration('storageProvider')) {
         return container.resolve<StorageProvider>('storageProvider');
       }
@@ -62,8 +63,16 @@ export class VehicleTypeService {
     const file = await this.vehicleTypeRepository.findFileById(fileId);
     if (!file || !file.storageKey) return null;
 
-    const storage = this.getStorage();
+    const storage = await this.getStorage();
     if (!storage) return null;
+
+    if (storage.name === 's3' && file.storageProvider && file.storageProvider !== 's3') {
+      logger.warn(
+        { fileId, fileProvider: file.storageProvider, activeProvider: storage.name },
+        '[VehicleType] File was uploaded under a non-S3 storage provider; re-upload required for S3 bucket delivery',
+      );
+      return null;
+    }
 
     try {
       const signed = await storage.signDownload({
@@ -102,7 +111,7 @@ export class VehicleTypeService {
       const file = await this.vehicleTypeRepository.findFileById(fileId);
       if (!file) return;
 
-      const storage = this.getStorage();
+      const storage = await this.getStorage();
       if (storage && file.storageKey) {
         try {
           // Erase all versions and delete markers from trusted AWS S3 bucket
@@ -143,14 +152,29 @@ export class VehicleTypeService {
 
   private async enrichWithDirectUrls(type: VehicleType): Promise<VehicleType> {
     let resolvedImageUrl = type.imageUrl;
+    let resolvedImageFileId = type.imageFileId;
     let resolvedIcon = type.icon;
+    let changed = false;
 
     // 1. Enrich imageUrl if it's a fileId or relative proxy URL
     const imageFileId = type.imageFileId || this.extractFileId(type.imageUrl);
     if (imageFileId) {
       const directS3 = await this.getImageReadUrl(imageFileId);
       if (directS3) {
-        resolvedImageUrl = directS3;
+        if (directS3 !== resolvedImageUrl) {
+          resolvedImageUrl = directS3;
+          changed = true;
+        }
+      } else if (
+        resolvedImageUrl &&
+        (resolvedImageUrl.includes('/files/_local/') ||
+          resolvedImageUrl.includes('X-Amz-Signature='))
+      ) {
+        // Clear dead local-disk / expired signed URLs and unservable fileId so toVehicleTypeView
+        // does not reconstruct a 404 `/api/v1/vehicle-types/images/:id` proxy link.
+        resolvedImageUrl = null;
+        resolvedImageFileId = null;
+        changed = true;
       }
     }
 
@@ -159,14 +183,26 @@ export class VehicleTypeService {
     if (iconFileId) {
       const directS3Icon = await this.getImageReadUrl(iconFileId);
       if (directS3Icon) {
-        resolvedIcon = directS3Icon;
+        if (directS3Icon !== resolvedIcon) {
+          resolvedIcon = directS3Icon;
+          changed = true;
+        }
+      } else if (
+        resolvedIcon &&
+        (resolvedIcon.includes('/files/_local/') ||
+          resolvedIcon.includes('/vehicle-types/images/') ||
+          resolvedIcon.includes('X-Amz-Signature='))
+      ) {
+        resolvedIcon = null;
+        changed = true;
       }
     }
 
-    if (resolvedImageUrl !== type.imageUrl || resolvedIcon !== type.icon) {
+    if (changed) {
       return {
         ...type,
         imageUrl: resolvedImageUrl,
+        imageFileId: resolvedImageFileId,
         icon: resolvedIcon,
       };
     }
@@ -226,6 +262,40 @@ export class VehicleTypeService {
     return Promise.all(types.map((type) => this.enrichWithDirectUrls(type)));
   }
 
+  async listAllWithDetails(
+    includeInactive = true,
+  ): Promise<Array<{ vehicleType: VehicleType; metadata: VehicleTypeAdminMetadata }>> {
+    const types = await this.listAll(includeInactive);
+    const metadataMap = await this.vehicleTypeRepository.findAdminMetadataByTypeIds(
+      types.map((t) => t.id),
+    );
+    return types.map((vehicleType) => ({
+      vehicleType,
+      metadata: metadataMap.get(vehicleType.id) ?? {
+        pricingSummary: null,
+        cancellationPolicies: [],
+        serviceZones: [],
+        vehicleStats: { total: 0, active: 0, verified: 0, pending: 0 },
+      },
+    }));
+  }
+
+  async getWithAdminDetails(
+    vehicleType: VehicleType,
+  ): Promise<{ vehicleType: VehicleType; metadata: VehicleTypeAdminMetadata }> {
+    const enriched = await this.enrichWithDirectUrls(vehicleType);
+    const metadataMap = await this.vehicleTypeRepository.findAdminMetadataByTypeIds([enriched.id]);
+    return {
+      vehicleType: enriched,
+      metadata: metadataMap.get(enriched.id) ?? {
+        pricingSummary: null,
+        cancellationPolicies: [],
+        serviceZones: [],
+        vehicleStats: { total: 0, active: 0, verified: 0, pending: 0 },
+      },
+    };
+  }
+
   async createVehicleType(data: {
     code: string;
     name: string;
@@ -246,9 +316,9 @@ export class VehicleTypeService {
     // Check if a vehicle service with this code already exists
     const existing = await this.vehicleTypeRepository.findByCode(cleanCode);
     if (existing) {
-      if (!existing.isActive || existing.displayOrder < 0) {
-        // If it was previously disabled or deleted, gracefully reactivate and update it
-        return this.vehicleTypeRepository.update(existing.id, {
+      // Only restore soft-retired rows (displayOrder < 0); never silently reactivate an inactive service.
+      if (existing.displayOrder < 0) {
+        const restored = await this.vehicleTypeRepository.update(existing.id, {
           name: data.name.trim(),
           category: data.category || 'car',
           hasAc: data.hasAc ?? false,
@@ -261,10 +331,10 @@ export class VehicleTypeService {
           luggageCapacity: data.luggageCapacity ?? 2,
           displayOrder:
             data.displayOrder !== undefined && data.displayOrder >= 0 ? data.displayOrder : 0,
-          isActive: true,
+          isActive: data.isActive ?? true,
         });
+        return this.enrichWithDirectUrls(restored);
       }
-      // If already active, throw clean domain conflict error
       throw new VehicleTypeAlreadyExistsError(cleanCode);
     }
 

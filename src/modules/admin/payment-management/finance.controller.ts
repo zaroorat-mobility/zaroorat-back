@@ -1,19 +1,26 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { callerId } from '@core/auth';
 import { auditActor } from '../audit/index.js';
+import { FinanceAdminError } from './finance.errors.js';
 import { AdminFinanceService } from './finance.service.js';
 import {
   approveRefundBodySchema,
   assignDisputeBodySchema,
+  assignDisputeDepartmentBodySchema,
   closeDisputeBodySchema,
   createDisputeBodySchema,
   createFinanceRefundBodySchema,
+  dashboardQuerySchema,
   driverBreakdownQuerySchema,
   driverIdParamSchema,
   financeIdParamSchema,
   generateSettlementBodySchema,
+  listChargebacksQuerySchema,
   listDisputesQuerySchema,
+  listDriverWalletsQuerySchema,
   listFinanceAuditQuerySchema,
+  listFinanceCommissionsQuerySchema,
+  listFinanceGstQuerySchema,
   listFinanceRefundsQuerySchema,
   listFinanceTransactionsQuerySchema,
   listSettlementsQuerySchema,
@@ -21,6 +28,7 @@ import {
   reconcileTransactionBodySchema,
   rejectRefundBodySchema,
   resolveDisputeBodySchema,
+  retryRefundBodySchema,
   searchDriversQuerySchema,
   settlementStatusBodySchema,
   updateDisputeStatusBodySchema,
@@ -29,8 +37,9 @@ import {
 export class AdminFinanceController {
   constructor(private readonly adminFinanceService: AdminFinanceService) {}
 
-  async dashboard(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
-    reply.send({ data: await this.adminFinanceService.getDashboard() });
+  async dashboard(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = dashboardQuerySchema.parse(req.query ?? {});
+    reply.send({ data: await this.adminFinanceService.getDashboard(query) });
   }
 
   async listTransactions(req: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -111,6 +120,14 @@ export class AdminFinanceController {
     });
   }
 
+  async retryRefund(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = financeIdParamSchema.parse(req.params);
+    const body = retryRefundBodySchema.parse(req.body ?? {});
+    reply.send({
+      data: await this.adminFinanceService.retryRefund(id, callerId(req), body.notes),
+    });
+  }
+
   async listSettlements(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const query = listSettlementsQuerySchema.parse(req.query);
     reply.send(await this.adminFinanceService.listSettlements(query));
@@ -151,6 +168,16 @@ export class AdminFinanceController {
     reply.send({ data: await this.adminFinanceService.getDriverLedger(driverId) });
   }
 
+  async getDriverSummary(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { driverId } = driverIdParamSchema.parse(req.params);
+    reply.send({ data: await this.adminFinanceService.getDriverFinancialSummary(driverId) });
+  }
+
+  async listChargebacks(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = listChargebacksQuerySchema.parse(req.query);
+    reply.send(await this.adminFinanceService.listChargebacks(query));
+  }
+
   async getDriverBreakdown(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { driverId } = driverIdParamSchema.parse(req.params);
     const query = driverBreakdownQuerySchema.parse(req.query);
@@ -184,13 +211,43 @@ export class AdminFinanceController {
     const { id } = financeIdParamSchema.parse(req.params);
     const body = assignDisputeBodySchema.parse(req.body);
     reply.send({
-      data: await this.adminFinanceService.assignDispute(id, body.agentName, callerId(req)),
+      data: await this.adminFinanceService.assignDispute(
+        id,
+        body.agentName,
+        callerId(req),
+        body.concernedDepartment,
+      ),
+    });
+  }
+
+  async assignDisputeDepartment(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = financeIdParamSchema.parse(req.params);
+    const body = assignDisputeDepartmentBodySchema.parse(req.body);
+    reply.send({
+      data: await this.adminFinanceService.assignDisputeDepartment(
+        id,
+        body.concernedDepartment,
+        callerId(req),
+        body.notes,
+      ),
     });
   }
 
   async updateDisputeStatus(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = financeIdParamSchema.parse(req.params);
     const body = updateDisputeStatusBodySchema.parse(req.body);
+    if (body.status === 'resolved' || body.status === 'closed') {
+      const roles = req.auth?.roles ?? [];
+      const permissions = req.auth?.permissions ?? [];
+      const canFinalize = roles.includes('system_admin') || permissions.includes('finance:execute');
+      if (!canFinalize) {
+        throw new FinanceAdminError(
+          'Insufficient permission: resolving or closing a dispute requires finance:execute',
+          'FORBIDDEN',
+          403,
+        );
+      }
+    }
     reply.send({
       data: await this.adminFinanceService.updateDisputeStatus(
         id,
@@ -213,6 +270,7 @@ export class AdminFinanceController {
           ...(body.adjustmentAmount !== undefined
             ? { adjustmentAmount: body.adjustmentAmount }
             : {}),
+          ...(body.expectedVersion !== undefined ? { expectedVersion: body.expectedVersion } : {}),
         },
         callerId(req),
       ),
@@ -230,5 +288,20 @@ export class AdminFinanceController {
   async listAuditLogs(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const query = listFinanceAuditQuerySchema.parse(req.query);
     reply.send(await this.adminFinanceService.listAuditLogs(query));
+  }
+
+  async listCommissions(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = listFinanceCommissionsQuerySchema.parse(req.query);
+    reply.send(await this.adminFinanceService.listCommissions(query));
+  }
+
+  async listGstRecords(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = listFinanceGstQuerySchema.parse(req.query);
+    reply.send(await this.adminFinanceService.listGstRecords(query));
+  }
+
+  async listDriverWallets(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const query = listDriverWalletsQuerySchema.parse(req.query);
+    reply.send(await this.adminFinanceService.listDriverWallets(query));
   }
 }

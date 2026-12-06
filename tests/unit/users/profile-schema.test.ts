@@ -77,6 +77,13 @@ describe('user profile schema (unit)', () => {
         codeFor({ dateOfBirth: lastYear.toISOString().slice(0, 10) }, 'dateOfBirth'),
         'AGE_BELOW_MINIMUM',
       );
+
+      const seventeenYearsAgo = new Date();
+      seventeenYearsAgo.setUTCFullYear(seventeenYearsAgo.getUTCFullYear() - 17);
+      assert.equal(
+        codeFor({ dateOfBirth: seventeenYearsAgo.toISOString().slice(0, 10) }, 'dateOfBirth'),
+        'AGE_BELOW_MINIMUM',
+      );
     });
 
     it('answers one bad date with exactly one code', () => {

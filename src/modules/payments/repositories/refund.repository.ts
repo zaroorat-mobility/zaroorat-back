@@ -10,6 +10,7 @@ export interface RefundableTransaction {
   id: string;
   userId: string;
   amount: Decimal;
+  currency: string;
   status: string;
   txnType: string;
   gateway: string | null;
@@ -27,28 +28,51 @@ export class RefundRepository {
 
   async create(
     data: {
-      transactionId: string;
+      transactionId?: string | null;
       rideId?: string | null;
-      userId: string;
+      userId?: string | null;
       amount: Decimal;
       reason?: string | null;
       idempotencyKey: string;
       purpose?: string | null;
+      gateway?: string | null;
+      sourceAccount?: string | null;
+      providerPaymentId?: string | null;
+      status?: string;
+      reservedAt?: Date | null;
     },
     tx?: TransactionClient,
   ): Promise<Refund> {
     const client = tx ?? this.db.client;
     return client.refund.create({
       data: {
-        transactionId: data.transactionId,
+        transactionId: data.transactionId ?? null,
         rideId: data.rideId ?? null,
-        userId: data.userId,
+        userId: data.userId ?? null,
         amount: data.amount,
         reason: data.reason ?? null,
         idempotencyKey: data.idempotencyKey,
         purpose: data.purpose ?? null,
-        status: 'PENDING',
+        gateway: data.gateway ?? null,
+        sourceAccount: data.sourceAccount ?? null,
+        providerPaymentId: data.providerPaymentId ?? null,
+        status: data.status ?? 'PENDING',
+        reservedAt: data.reservedAt ?? null,
       },
+    });
+  }
+
+  async findByGatewayOrPayment(
+    gatewayRefundId: string,
+    providerPaymentId: string,
+    tx?: TransactionClient,
+  ): Promise<Refund | null> {
+    const client = tx ?? this.db.client;
+    const byRefund = await client.refund.findUnique({ where: { gatewayRefundId } });
+    if (byRefund) return byRefund;
+    return client.refund.findFirst({
+      where: { providerPaymentId, status: { in: ['PROCESSING', 'PENDING'] } },
+      orderBy: { createdAt: 'desc' },
     });
   }
 
@@ -83,6 +107,7 @@ export class RefundRepository {
         id: true,
         userId: true,
         amount: true,
+        currency: true,
         status: true,
         txnType: true,
         gateway: true,
@@ -175,12 +200,14 @@ export class RefundRepository {
   }
 
   async markSucceeded(id: string, gatewayRefundId: string, tx: TransactionClient): Promise<Refund> {
+    const now = new Date();
     return tx.refund.update({
       where: { id },
       data: {
         status: 'SUCCEEDED',
+        workflowStatus: 'completed',
         gatewayRefundId,
-        completedAt: new Date(),
+        completedAt: now,
         lastDispatchError: null,
       },
     });
@@ -189,7 +216,12 @@ export class RefundRepository {
   async markFailed(id: string, reason: string, tx: TransactionClient): Promise<Refund> {
     return tx.refund.update({
       where: { id },
-      data: { status: 'FAILED', failedAt: new Date(), failureReason: reason.slice(0, 500) },
+      data: {
+        status: 'FAILED',
+        workflowStatus: 'failed',
+        failedAt: new Date(),
+        failureReason: reason.slice(0, 500),
+      },
     });
   }
 

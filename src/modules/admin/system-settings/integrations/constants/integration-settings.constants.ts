@@ -49,7 +49,40 @@ export const PAYMENT_SETTING_KEYS = {
   METHOD_NETBANKING_ENABLED: 'payment.methods.netbanking_enabled',
   METHOD_WALLET_ENABLED: 'payment.methods.wallet_enabled',
   METHOD_CARD_ENABLED: 'payment.methods.card_enabled',
+  /// Comma-separated or JSON array of driver UUIDs admitted while `payments.pilot_mode` is ON.
+  PILOT_DRIVER_IDS: 'payments.pilot_driver_ids',
+  /// Optional previous Razorpay webhook secret kept briefly during zero-downtime secret rotation.
+  RAZORPAY_PREVIOUS_WEBHOOK_SECRET: 'payment.razorpay.previous_webhook_secret',
+  RAZORPAY_PREVIOUS_WEBHOOK_SECRET_EXPIRES_AT:
+    'payment.razorpay.previous_webhook_secret_expires_at',
 } as const;
+
+export function parsePilotDriverIds(raw: string | null | undefined): Set<string> {
+  if (!raw) return new Set();
+  const trimmed = raw.trim();
+  if (!trimmed) return new Set();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        return new Set(
+          parsed
+            .filter((v): v is string => typeof v === 'string')
+            .map((v) => v.trim())
+            .filter(Boolean),
+        );
+      }
+    } catch {
+      return new Set();
+    }
+  }
+  return new Set(
+    trimmed
+      .split(/[\s,]+/)
+      .map((v) => v.trim())
+      .filter(Boolean),
+  );
+}
 
 export interface DriverCheckoutSettings {
   email: string | null;

@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
-import { container } from '@core/di';
 import { callerId } from '@core/auth';
 import { errorEnvelope, isCodedError } from '@core/errors/envelope.js';
 import {
@@ -39,6 +38,7 @@ function handleFiscalError(err: unknown, req: FastifyRequest, reply: FastifyRepl
 /// Authenticated cryptographically via short-lived HMAC-SHA256 download token bound to documentId.
 export async function fiscalDocumentDownloadRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.setErrorHandler(handleFiscalError);
+  const { container } = await import('@core/di.js');
   const service = container.resolve<FiscalDocumentService>('fiscalDocumentService');
 
   /// Authenticated list of the caller's own issued fiscal documents & wallet recharge receipts.
@@ -70,6 +70,7 @@ export async function fiscalDocumentDownloadRoutes(fastify: FastifyInstance): Pr
 /// Returns only the requesting rider's or driver's issued fiscal documents with short-lived signed download paths.
 export async function rideFiscalDocumentRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.setErrorHandler(handleFiscalError);
+  const { container } = await import('@core/di.js');
   const service = container.resolve<FiscalDocumentService>('fiscalDocumentService');
 
   fastify.get('/:id/fiscal-documents', async (req, reply) => {

@@ -12,4 +12,5 @@ export async function adminRbacRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.put('/rbac/roles/:slug/permissions', manage, (req, reply) =>
     controller.replaceRolePermissions(req, reply),
   );
+  fastify.delete('/rbac/roles/:slug', manage, (req, reply) => controller.deleteRole(req, reply));
 }

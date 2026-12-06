@@ -58,10 +58,9 @@ export function isRetryableProviderError(error: unknown): boolean {
 /// Run `attempt` up to `attempts` times, backing off between tries.
 ///
 /// Only for idempotent requests — a GET of a route, a matrix, a geocode. The map
-/// clients had no retry at all, so a single dropped packet on the way to Ola
-/// failed a fare quote outright. Backoff is exponential from `baseDelayMs` with
-/// jitter, so a provider blip does not turn every in-flight request into a
-/// synchronised retry burst.
+/// clients had no retry at all, so a single dropped packet failed a fare quote
+/// outright. Backoff is exponential from `baseDelayMs` with jitter, so a
+/// provider blip does not turn every in-flight request into a synchronised retry burst.
 export async function retryIdempotent<T>(
   attempt: () => Promise<T>,
   options: { attempts?: number; baseDelayMs?: number } = {},

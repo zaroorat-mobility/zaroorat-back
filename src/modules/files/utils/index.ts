@@ -27,4 +27,9 @@ export {
   type MockUrlRejection,
   type MockUrlVerdict,
 } from './storage/mock.provider.js';
+export {
+  LocalStorageProvider,
+  type LocalSignedResult,
+  type LocalStorageOptions,
+} from './storage/local.provider.js';
 export { S3StorageProvider } from '../../../integrations/aws-s3/s3.client.js';

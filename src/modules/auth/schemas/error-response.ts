@@ -3,6 +3,7 @@ import { AuthError } from '../errors/auth.errors';
 export const AUTH_ERROR_STATUS: Record<string, number> = {
   VALIDATION: 400,
   OTP_INVALID: 401,
+  OTP_DISABLED: 403,
   OTP_EXPIRED: 410,
   OTP_LOCKED: 429,
   RATE_LIMITED: 429,
