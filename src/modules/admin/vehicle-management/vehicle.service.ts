@@ -1,5 +1,6 @@
 import { DatabaseService } from '@core/database';
 import { vehicleTypeGroup } from '@modules/vehicles/services/vehicle-type.service.js';
+import { vehicleImageDtoFields } from '@modules/vehicles/services/vehicle-image.helper.js';
 import { AdminVehicleNotFoundError } from './vehicle.errors.js';
 import type { ListVehiclesQuery } from './vehicle.schemas.js';
 
@@ -73,9 +74,11 @@ export interface VehicleDetailsDto extends VehicleListItemDto {
     model?: string;
     registrationPlate: string;
     color?: string;
+    fuelType?: string;
     seatsCapacity?: number;
     manufacturingYear?: number;
     photoUrl?: string;
+    images?: Array<{ id: string; imageType: string; imageUrl: string }>;
     rcNumber?: string;
     insuranceNo?: string;
     insuranceExpiry?: string;
@@ -236,7 +239,7 @@ export class AdminVehicleService {
       where: { id },
       include: {
         vehicleType: true,
-        images: { orderBy: { uploadedAt: 'desc' }, take: 1 },
+        images: { orderBy: { uploadedAt: 'desc' }, take: 20 },
         documents: { orderBy: { createdAt: 'asc' } },
         assignments: {
           where: { status: 'ACTIVE', releasedAt: null },
@@ -317,9 +320,10 @@ export class AdminVehicleService {
       ...(row.model ? { model: row.model } : {}),
       registrationPlate: row.registrationNumber,
       ...(row.color ? { color: row.color } : {}),
+      ...(row.fuelType ? { fuelType: row.fuelType } : {}),
       ...(row.seatingCapacity != null ? { seatsCapacity: row.seatingCapacity } : {}),
       ...(row.manufacturingYear ? { manufacturingYear: row.manufacturingYear } : {}),
-      ...(row.images?.[0]?.imageUrl ? { photoUrl: row.images[0].imageUrl } : {}),
+      ...vehicleImageDtoFields(row.images, row.documents),
       ...(rc.no ? { rcNumber: rc.no } : {}),
       ...(insurance.no ? { insuranceNo: insurance.no } : {}),
       ...(insurance.expiry ? { insuranceExpiry: insurance.expiry } : {}),

@@ -29,7 +29,7 @@ describe('maps public API (integration)', () => {
     assert.equal(res.statusCode, 401);
   });
 
-  it('returns secret-free map config for authenticated users', async () => {
+  it('returns secret-free Google Maps config for authenticated users', async () => {
     const seed = await loginAs(app, '+919876545100');
     const res = await app.inject({
       method: 'GET',
@@ -38,27 +38,30 @@ describe('maps public API (integration)', () => {
     });
     assert.equal(res.statusCode, 200, res.payload);
     const body = res.json().data;
-    assert.ok(body.primaryProvider);
+    assert.equal(body.primaryProvider, 'google');
     assert.equal(typeof body.configVersion, 'number');
     assert.ok(Array.isArray(body.capabilities));
     assert.ok(body.attribution?.text);
     assert.equal(body.providers.google.clientSdkKey, undefined);
-    assert.equal(body.providers.mappls.clientSdkKey, undefined);
+    assert.equal(body.providers.mappls, undefined);
+    assert.equal(body.providers.ola, undefined);
   });
 
-  it('treats a retired provider still stored as primary as unset, instead of failing', async () => {
-    await db().client.systemSetting.update({
-      where: { key: 'map.primary_provider' },
-      data: { value: 'ola' },
-    });
-    const seed = await loginAs(app, '+919876545102');
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/maps/config',
-      headers: { authorization: `Bearer ${seed.accessToken}` },
-    });
-    assert.equal(res.statusCode, 200, res.payload);
-    assert.equal(res.json().data.primaryProvider, 'google');
+  it('treats retired providers still stored as primary (ola or mappls) as google instead of failing', async () => {
+    for (const retired of ['ola', 'mappls']) {
+      await db().client.systemSetting.update({
+        where: { key: 'map.primary_provider' },
+        data: { value: retired },
+      });
+      const seed = await loginAs(app, '+919876545102');
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/v1/maps/config',
+        headers: { authorization: `Bearer ${seed.accessToken}` },
+      });
+      assert.equal(res.statusCode, 200, res.payload);
+      assert.equal(res.json().data.primaryProvider, 'google');
+    }
   });
 
   it('autocomplete returns normalized envelope', async () => {

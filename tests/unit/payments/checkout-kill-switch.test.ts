@@ -65,6 +65,7 @@ function intentHarness(flags: FeatureFlagService) {
     gatewayIntentId: 'order_1',
     purpose: 'DRIVER_COMMISSION_RECHARGE',
   };
+  let lastCreated: Record<string, unknown> | null = null;
   const intentRepo = {
     async findByIdempotencyKey() {
       writes.push('read:idempotency');
@@ -72,13 +73,21 @@ function intentHarness(flags: FeatureFlagService) {
     },
     async create(input: unknown) {
       writes.push('intent.create');
-      return { id: 'intent_new', ...(input as object) };
+      lastCreated = { id: 'intent_new', ...(input as object) };
+      return lastCreated;
     },
-    async lockForUpdate() {
-      return { ...stored };
+    async appendWalEvent(input: { eventType: string }) {
+      writes.push(`wal:${input.eventType}`);
     },
-    async updateStatus(_id: string, status: string) {
+    async lockForUpdate(id: string) {
+      return id === 'intent_new' && lastCreated ? { ...lastCreated } : { ...stored };
+    },
+    async updateStatus(_id: string, status: string, gatewayIntentId?: string | null) {
       writes.push(`intent.status:${status}`);
+      if (lastCreated) {
+        lastCreated = { ...lastCreated, status, ...(gatewayIntentId ? { gatewayIntentId } : {}) };
+        return lastCreated;
+      }
       return { ...stored, status };
     },
     async recordTransaction() {
@@ -220,7 +229,12 @@ describe('payment kill switches — creating intents', () => {
 
   it('keeps the two switches independent', async () => {
     const h = intentHarness(
-      new FeatureFlagService(flagDb({ [PAYMENT_FEATURE_FLAG_KEYS.DRIVER_CHECKOUT]: 'ON' }).db),
+      new FeatureFlagService(
+        flagDb({
+          [PAYMENT_FEATURE_FLAG_KEYS.DRIVER_CHECKOUT]: 'ON',
+          [PAYMENT_FEATURE_FLAG_KEYS.PILOT_MODE]: 'OFF',
+        }).db,
+      ),
     );
 
     await h.create('DRIVER_COMMISSION_RECHARGE');

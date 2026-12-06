@@ -9,11 +9,14 @@ import { EventPublisher } from '@core/events';
 import { authEvent } from '@modules/auth/events/index.js';
 import { PermissionRepository } from '@modules/auth/repositories/permission.repository.js';
 import { RoleRepository } from '@modules/auth/repositories/role.repository.js';
+import type { EpochService } from '@modules/auth/services/token/epoch.service.js';
+import type { RealtimeGateway } from '@modules/realtime/index.js';
 import { recordAdminAction, type AuditActor } from '../audit/index.js';
 import { RbacConflictError, RbacForbiddenError, RbacNotFoundError } from './rbac.errors.js';
 import type { CreateRoleBody } from './rbac.schemas.js';
 
 const LOCKED = new Set<string>(LOCKED_PERMISSION_CODES);
+const RETIRED_PERMISSIONS = new Set<string>(['school:read', 'carpooling:read']);
 const RESERVED_ROLE_SLUGS = new Set<string>([SYSTEM_ADMIN_ROLE_SLUG, ...END_USER_ROLE_SLUGS]);
 
 export function slugifyRoleName(name: string): string {
@@ -31,17 +34,21 @@ export class AdminRbacService {
     private readonly permissionRepository: PermissionRepository,
     private readonly transactionManager: TransactionManager,
     private readonly eventPublisher: EventPublisher,
+    private readonly epochService: EpochService,
+    private readonly realtimeGateway?: RealtimeGateway,
   ) {}
 
   async listPermissions() {
     const rows = await this.permissionRepository.listAll();
-    return rows.map((row) => ({
-      code: row.code,
-      resource: row.resource,
-      action: row.action,
-      description: row.description,
-      locked: LOCKED.has(row.code),
-    }));
+    return rows
+      .filter((row) => !RETIRED_PERMISSIONS.has(row.code))
+      .map((row) => ({
+        code: row.code,
+        resource: row.resource,
+        action: row.action,
+        description: row.description,
+        locked: LOCKED.has(row.code),
+      }));
   }
 
   async listRoles() {
@@ -49,7 +56,10 @@ export class AdminRbacService {
       SYSTEM_ADMIN_ROLE_SLUG,
       ...END_USER_ROLE_SLUGS,
     ]);
-    return Promise.all(roles.map((role) => this.toRoleDto(role)));
+    const countsByRole = await this.roleRepository.countActiveAssignmentsByRoleIds(
+      roles.map((r) => r.id),
+    );
+    return Promise.all(roles.map((role) => this.toRoleDto(role, countsByRole.get(role.id) ?? 0)));
   }
 
   /// Grants take effect on the next request of every holder without any token change:
@@ -136,12 +146,135 @@ export class AdminRbacService {
         tx,
       );
     });
-    return this.toRoleDto(role);
+    void this.realtimeGateway?.reauthorizeDashboardRooms();
+    void this.realtimeGateway?.emitAccessChangedToRole(role.slug, 'permissions_changed');
+    return this.toRoleDto(role, await this.roleCount(role.id));
   }
 
-  /// Locked codes (rbac:manage, staff:write) can never be granted, and every code must exist.
+  async deleteRole(slug: string, actor: AuditActor, reassignToSlug?: string) {
+    if (RESERVED_ROLE_SLUGS.has(slug) || !isAssignableStaffRoleSlug(slug)) {
+      throw new RbacForbiddenError(`The role '${slug}' is protected and cannot be deleted`);
+    }
+
+    const role = await this.roleRepository.findBySlug(slug);
+    if (!role) throw new RbacNotFoundError();
+    if (role.isSystem) {
+      throw new RbacForbiddenError(`Built-in system role '${role.slug}' cannot be deleted`);
+    }
+
+    const assignedUserIds = await this.roleRepository.listActiveAssignedUserIds(role.id);
+    if (assignedUserIds.length > 0 && !reassignToSlug) {
+      throw new RbacConflictError(
+        `Role '${role.name}' is currently assigned to ${assignedUserIds.length} active admin user${assignedUserIds.length === 1 ? '' : 's'}. Reassign them before deleting this role.`,
+        { assignedUsersCount: assignedUserIds.length, slug: role.slug },
+      );
+    }
+
+    let targetRole: Awaited<ReturnType<RoleRepository['findBySlug']>> = null;
+    if (reassignToSlug) {
+      if (reassignToSlug === slug) {
+        throw new RbacConflictError(
+          'Replacement role must be different from the role being deleted',
+        );
+      }
+      if (!isAssignableStaffRoleSlug(reassignToSlug)) {
+        throw new RbacForbiddenError(`Role '${reassignToSlug}' cannot receive staff reassignments`);
+      }
+      targetRole = await this.roleRepository.findBySlug(reassignToSlug);
+      if (!targetRole) {
+        throw new RbacNotFoundError(`Replacement role '${reassignToSlug}' was not found`);
+      }
+    }
+
+    await this.transactionManager.execute(async (tx) => {
+      const beforePermissions = await this.permissionRepository.listCodesForRole(role.id, tx);
+
+      for (const userId of assignedUserIds) {
+        await this.roleRepository.revoke(userId, role.id, undefined, tx);
+        if (targetRole) {
+          const existingTarget = await this.roleRepository.findActiveAssignment(
+            userId,
+            targetRole.id,
+            undefined,
+            tx,
+          );
+          if (!existingTarget) {
+            await this.roleRepository.grant(
+              { userId, roleId: targetRole.id, grantedBy: actor.actorId },
+              tx,
+            );
+          }
+          await recordAdminAction(tx, {
+            ...actor,
+            action: 'UPDATE',
+            entityType: 'staff_user',
+            entityId: userId,
+            summary: `Staff user reassigned from deleted role ${role.slug} to ${targetRole.slug}`,
+            before: { role: role.slug },
+            after: { role: targetRole.slug, reason: 'role_deleted' },
+            result: 'SUCCESS',
+          });
+        }
+      }
+
+      await this.roleRepository.deleteRoleWithRelations(role.id, tx);
+
+      await recordAdminAction(tx, {
+        ...actor,
+        action: 'DELETE',
+        entityType: 'role',
+        entityId: role.id,
+        summary: targetRole
+          ? `Role ${role.slug} deleted and ${assignedUserIds.length} user(s) reassigned to ${targetRole.slug}`
+          : `Role ${role.slug} deleted`,
+        before: {
+          slug: role.slug,
+          name: role.name,
+          permissionCodes: [...beforePermissions].sort(),
+          assignedUsersCount: assignedUserIds.length,
+        },
+        after: {
+          deleted: true,
+          reassignedToSlug: targetRole?.slug ?? null,
+          reassignedUsersCount: assignedUserIds.length,
+        },
+        result: 'SUCCESS',
+      });
+
+      await this.eventPublisher.publish(
+        authEvent('auth.role.permissions_changed', {
+          aggregateId: role.id,
+          data: { roleId: role.id, roleSlug: role.slug },
+        }),
+        tx,
+      );
+
+      for (const userId of assignedUserIds) {
+        await this.epochService.bump(userId);
+      }
+    });
+
+    for (const userId of assignedUserIds) {
+      await this.epochService.bump(userId);
+      this.realtimeGateway?.emitAccessChangedToUser(userId, {
+        reason: 'role_deleted',
+        ...(targetRole ? { roleSlug: targetRole.slug } : {}),
+      });
+    }
+    void this.realtimeGateway?.reauthorizeDashboardRooms();
+
+    return {
+      deletedSlug: role.slug,
+      reassignedUsersCount: assignedUserIds.length,
+      reassignedToSlug: targetRole?.slug ?? null,
+    };
+  }
+
+  /// Locked codes (rbac:manage, staff:write) and retired codes can never be granted, and every code must exist.
   private async assertGrantable(permissionCodes: string[]): Promise<void> {
-    const lockedRequested = permissionCodes.filter((code) => LOCKED.has(code));
+    const lockedRequested = permissionCodes.filter(
+      (code) => LOCKED.has(code) || RETIRED_PERMISSIONS.has(code),
+    );
     if (lockedRequested.length > 0) {
       throw new RbacForbiddenError(
         `These permissions cannot be granted: ${lockedRequested.join(', ')}`,
@@ -155,20 +288,30 @@ export class AdminRbacService {
     }
   }
 
-  private async toRoleDto(role: {
-    slug: string;
-    name: string;
-    description: string | null;
-    isSystem: boolean;
-    id: string;
-  }) {
+  private async roleCount(roleId: string): Promise<number> {
+    const map = await this.roleRepository.countActiveAssignmentsByRoleIds([roleId]);
+    return map.get(roleId) ?? 0;
+  }
+
+  private async toRoleDto(
+    role: {
+      slug: string;
+      name: string;
+      description: string | null;
+      isSystem: boolean;
+      id: string;
+    },
+    assignedUsersCount = 0,
+  ) {
+    const codes = await this.permissionRepository.listCodesForRole(role.id);
     return {
       slug: role.slug,
       name: role.name,
       description: role.description,
       isSystem: role.isSystem,
       editable: role.slug !== SYSTEM_ADMIN_ROLE_SLUG,
-      permissionCodes: await this.permissionRepository.listCodesForRole(role.id),
+      assignedUsersCount,
+      permissionCodes: codes.filter((code) => !RETIRED_PERMISSIONS.has(code)),
     };
   }
 }

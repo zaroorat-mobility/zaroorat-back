@@ -1,3 +1,5 @@
+import { config } from '@config';
+import { isDeployed } from '../../../config/env/environment.js';
 import { Decimal } from '../types/index.js';
 import { DatabaseService } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
@@ -10,12 +12,26 @@ export interface CreateIntentInput {
   methodType: string;
   paymentMethodId?: string | null;
   idempotencyKey: string;
+  status?: string;
   gateway?: string | null;
   gatewayIntentId?: string | null;
   /// Always explicit — see `GATEWAY_PAYMENT_PURPOSES`. The column's
   /// 'CUSTOMER_WALLET_TOPUP' default only describes historical rows.
   purpose: GatewayPaymentPurpose;
 }
+
+export interface AppendIntentWalEventInput {
+  intentId: string;
+  eventType: string;
+  fromStatus?: string | null;
+  toStatus: string;
+  path?: string | null;
+  providerOrderId?: string | null;
+  providerPaymentId?: string | null;
+  reason?: string | null;
+  metadata?: Record<string, unknown> | null;
+}
+
 export class IntentRepository {
   constructor(private readonly db: DatabaseService) {}
   async create(input: CreateIntentInput, tx?: TransactionClient): Promise<PaymentIntent> {
@@ -29,16 +45,36 @@ export class IntentRepository {
         methodType: input.methodType,
         paymentMethodId: input.paymentMethodId ?? null,
         idempotencyKey: input.idempotencyKey,
-        // PENDING, not CREATED: the only caller registers the intent with the
-        // gateway before this row exists, so it is already awaiting payment by
-        // the time it is written. Persisting CREATED left the row in a state
-        // the machine cannot move to SUCCEEDED, so a genuine gateway
-        // confirmation was rejected as an invalid transition.
-        status: 'PENDING',
+        status: input.status ?? 'PENDING',
         gateway: input.gateway ?? null,
         gatewayIntentId: input.gatewayIntentId ?? null,
         purpose: input.purpose,
       },
+    });
+  }
+
+  async appendWalEvent(input: AppendIntentWalEventInput, tx?: TransactionClient): Promise<void> {
+    const client = tx ?? this.db.client;
+    await client.paymentIntentEvent.create({
+      data: {
+        intentId: input.intentId,
+        eventType: input.eventType,
+        fromStatus: input.fromStatus ?? null,
+        toStatus: input.toStatus,
+        path: input.path ?? null,
+        providerOrderId: input.providerOrderId ?? null,
+        providerPaymentId: input.providerPaymentId ?? null,
+        reason: input.reason ?? null,
+        ...(input.metadata ? { metadata: input.metadata as object } : {}),
+      },
+    });
+  }
+
+  async markReconciled(id: string, reconciledAt: Date, tx?: TransactionClient): Promise<void> {
+    const client = tx ?? this.db.client;
+    await client.paymentIntent.update({
+      where: { id },
+      data: { lastReconciledAt: reconciledAt },
     });
   }
   async findById(id: string, tx?: TransactionClient): Promise<PaymentIntent | null> {
@@ -97,6 +133,8 @@ export class IntentRepository {
       status: string;
       gateway?: string | null;
       gatewayTxnId?: string | null;
+      gatewayFee?: Decimal | null;
+      gatewayTax?: Decimal | null;
       errorCode?: string | null;
       errorMessage?: string | null;
       /// The provider-reported currency of a CAPTURED_REVIEW hold row.
@@ -116,6 +154,8 @@ export class IntentRepository {
         status: data.status,
         gateway: data.gateway ?? null,
         gatewayTxnId: data.gatewayTxnId ?? null,
+        ...(data.gatewayFee != null ? { gatewayFee: data.gatewayFee } : {}),
+        ...(data.gatewayTax != null ? { gatewayTax: data.gatewayTax } : {}),
         errorCode: data.errorCode ?? null,
         errorMessage: data.errorMessage ?? null,
       },
@@ -137,6 +177,28 @@ export class IntentRepository {
       },
       select: { id: true, intentId: true, status: true },
     });
+  }
+
+  async findLatestTransactionByGatewayTxnId(
+    gateway: string,
+    gatewayTxnId: string,
+    tx?: TransactionClient,
+  ): Promise<{ id: string; intentId: string; status: string } | null> {
+    const client = tx ?? this.db.client;
+    const exact = await client.paymentTransaction.findFirst({
+      where: { gateway, gatewayTxnId, txnType: 'PAYMENT' },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, intentId: true, status: true },
+    });
+    if (exact) return exact;
+    if (!isDeployed(config.app.environment)) {
+      return client.paymentTransaction.findFirst({
+        where: { gateway: 'mock', gatewayTxnId, txnType: 'PAYMENT' },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, intentId: true, status: true },
+      });
+    }
+    return null;
   }
   async findSucceededPayment(
     intentId: string,

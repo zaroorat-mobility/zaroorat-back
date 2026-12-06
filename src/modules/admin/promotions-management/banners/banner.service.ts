@@ -3,7 +3,11 @@ import { TransactionManager, type TransactionClient } from '@core/database/Trans
 import { FileLifecycleService } from '@modules/files/services/file-lifecycle.service.js';
 import { Prisma } from '../../../../generated/prisma/index.js';
 import { lockForAudit, recordAdminAction, type AuditActor } from '../../audit/index.js';
-import { BannerNotFoundError, CampaignNotFoundError } from '../promotions.errors.js';
+import {
+  BannerNotFoundError,
+  CampaignNotFoundError,
+  PromotionsAdminError,
+} from '../promotions.errors.js';
 import type { CreateBannerBody, ListBannersQuery, UpdateBannerBody } from '../schemas.js';
 
 export interface BannerDto {
@@ -11,6 +15,7 @@ export interface BannerDto {
   campaignId: string | null;
   title: string | null;
   imageFileId: string;
+  imageUrl: string;
   placement: string;
   actionUrl: string | null;
   priority: number;
@@ -52,6 +57,7 @@ export class AdminBannerService {
       campaignId: row.campaignId,
       title: row.title,
       imageFileId: row.imageFileId,
+      imageUrl: `/api/v1/promotions/banners/images/${row.imageFileId}`,
       placement: row.placement,
       actionUrl: row.actionUrl,
       priority: row.priority,
@@ -70,6 +76,8 @@ export class AdminBannerService {
     const where: Prisma.PromoBannerWhereInput = {};
     if (query.status === 'active') where.isActive = true;
     if (query.status === 'inactive') where.isActive = false;
+    if (query.placement && query.placement !== 'all') where.placement = query.placement;
+    if (query.campaignId) where.campaignId = query.campaignId;
     if (query.search) {
       where.title = { contains: query.search, mode: 'insensitive' };
     }
@@ -153,6 +161,12 @@ export class AdminBannerService {
         if (!campaign) throw new CampaignNotFoundError();
       }
 
+      const mergedStartsAt = body.startsAt !== undefined ? body.startsAt : existing.startsAt;
+      const mergedEndsAt = body.endsAt !== undefined ? body.endsAt : existing.endsAt;
+      if (mergedStartsAt && mergedEndsAt && mergedEndsAt <= mergedStartsAt) {
+        throw new PromotionsAdminError('endsAt must be after startsAt', 'VALIDATION', 400);
+      }
+
       if (body.imageFileId !== undefined && body.imageFileId !== existing.imageFileId) {
         await this.fileLifecycleService.assertReferenceable(
           body.imageFileId,
@@ -160,7 +174,13 @@ export class AdminBannerService {
           'PROMO_BANNER',
           tx,
         );
-        await this.fileLifecycleService.supersede(existing.imageFileId, body.imageFileId, tx);
+        await this.fileLifecycleService.supersede(
+          existing.imageFileId,
+          body.imageFileId,
+          tx,
+          null,
+          { allowCrossOwner: true },
+        );
       }
 
       const row = await tx.promoBanner.update({

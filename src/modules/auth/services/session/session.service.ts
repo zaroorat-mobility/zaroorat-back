@@ -85,6 +85,7 @@ export class SessionService {
   ): Promise<number> {
     const active = await this.sessionRepository.findActiveByUser({ userId, tx });
     await this.sessionRepository.revokeAllByUser(userId, reason, undefined, tx);
+    await this.sessionRepository.revokeAllAdminSessionsByUser?.(userId, undefined, tx);
     await this.refreshTokenRepository.revokeAllByUser(userId, reason, undefined, tx);
     for (const session of active) {
       await this.eventPublisher.publish(
@@ -148,7 +149,16 @@ export class SessionService {
     const acquired = await this.sessionRepository.revoke(sessionId, reason, undefined, tx);
     if (!acquired) return false;
     await this.refreshTokenRepository.revokeBySession(sessionId, reason, undefined, tx);
-    const owner = (await this.sessionRepository.findById(sessionId, tx))?.userId ?? null;
+    const session = await this.sessionRepository.findById(sessionId, tx);
+    const owner = session?.userId ?? null;
+    if (session && typeof this.sessionRepository.revokeMatchingAdminSessions === 'function') {
+      await this.sessionRepository.revokeMatchingAdminSessions(
+        session.userId,
+        session.createdAt,
+        undefined,
+        tx,
+      );
+    }
     await this.eventPublisher.publish(
       authEvent('auth.session.revoked', {
         aggregateId: sessionId,

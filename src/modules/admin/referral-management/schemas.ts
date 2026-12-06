@@ -1,5 +1,22 @@
 import { z } from 'zod';
 
+export const REFERRAL_CODE_PATTERN = /^[A-Z0-9_-]{3,50}$/;
+const REFERRAL_CODE_FORMAT_MESSAGE =
+  'Code must be 3–50 characters using letters, numbers, hyphens, or underscores';
+
+export const strictManualCodeSchema = z
+  .string()
+  .trim()
+  .transform((v) => v.toUpperCase())
+  .refine((v) => REFERRAL_CODE_PATTERN.test(v), {
+    message: REFERRAL_CODE_FORMAT_MESSAGE,
+  });
+
+export const optionalManualCodeSchema = z.preprocess(
+  (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+  strictManualCodeSchema.optional(),
+);
+
 export const referralAudienceSchema = z.enum(['RIDER', 'DRIVER']);
 export const referralQualifyingEventSchema = z.enum([
   'SIGNUP',
@@ -70,7 +87,7 @@ export const listProgramsQuerySchema = paginationQuerySchema.extend({
 /// transform; the update schema leaves an omitted field `undefined`, which
 /// the service reads as "keep the stored value".
 const programBodyObjectSchema = z.object({
-  code: z.string().trim().min(2).max(50).optional(),
+  code: optionalManualCodeSchema,
   name: z.string().trim().max(200).optional().nullable(),
   audience: referralAudienceSchema.optional(),
   referrerReward: z.coerce.number().min(0).optional(),
@@ -116,6 +133,9 @@ export const createProgramBodySchema = programBodyObjectSchema
   });
 
 export const updateProgramBodySchema = programBodyObjectSchema
+  .extend({
+    code: strictManualCodeSchema.optional(),
+  })
   .partial()
   .refine((b) => b.validFrom == null || b.validTo == null || b.validTo > b.validFrom, {
     message: 'validTo must be after validFrom',
@@ -153,6 +173,37 @@ export const listCodesQuerySchema = paginationQuerySchema.extend({
 });
 
 export type ListCodesQuery = z.infer<typeof listCodesQuerySchema>;
+
+export const listCodeOwnersQuerySchema = z.object({
+  audience: referralAudienceSchema.optional().default('RIDER'),
+  search: z.string().trim().max(120).optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(25),
+});
+
+export type ListCodeOwnersQuery = z.infer<typeof listCodeOwnersQuerySchema>;
+
+export const createCodeBodySchema = z
+  .object({
+    userId: z.string().uuid(),
+    programId: z.string().uuid(),
+    code: strictManualCodeSchema,
+    maxUses: z.coerce.number().int().min(1).optional().nullable(),
+    isActive: z.boolean().optional(),
+  })
+  .transform((body) => ({
+    ...body,
+    isActive: body.isActive ?? true,
+  }));
+
+export type CreateCodeBody = z.infer<typeof createCodeBodySchema>;
+
+export const updateCodeBodySchema = z.object({
+  code: strictManualCodeSchema.optional(),
+  maxUses: z.coerce.number().int().min(1).optional().nullable(),
+  isActive: z.boolean().optional(),
+});
+
+export type UpdateCodeBody = z.infer<typeof updateCodeBodySchema>;
 
 export const listReferralsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),

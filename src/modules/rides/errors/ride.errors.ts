@@ -385,6 +385,18 @@ export class ScheduledTooSoonError extends RideError {
     this.name = 'ScheduledTooSoonError';
   }
 }
+
+export class ScheduledTooFarError extends RideError {
+  constructor(maxAdvanceDays: number) {
+    super(
+      `A scheduled ride cannot be booked more than ${maxAdvanceDays} days in advance`,
+      'SCHEDULED_TOO_FAR',
+      422,
+      { maxAdvanceDays },
+    );
+    this.name = 'ScheduledTooFarError';
+  }
+}
 export class DestinationChangeNotAllowedError extends RideError {
   constructor(status: string) {
     super(
@@ -470,5 +482,73 @@ export class WalletRidesNotAcceptedError extends RideError {
       422,
     );
     this.name = 'WalletRidesNotAcceptedError';
+  }
+}
+
+export class RentalPackageNotFoundError extends RideError {
+  constructor(id: string) {
+    super(`Rental package '${id}' was not found`, 'RENTAL_PACKAGE_NOT_FOUND', 404);
+    this.name = 'RentalPackageNotFoundError';
+  }
+}
+
+export class RentalPackageInactiveError extends RideError {
+  constructor(id: string) {
+    super(`Rental package '${id}' is currently unavailable`, 'RENTAL_PACKAGE_INACTIVE', 409);
+    this.name = 'RentalPackageInactiveError';
+  }
+}
+
+export class RentalFareNotConfiguredError extends RideError {
+  constructor(vehicleTypeId: string, packageId: string) {
+    super(
+      `Rental fare is not configured for vehicle type '${vehicleTypeId}' on package '${packageId}'`,
+      'RENTAL_FARE_NOT_CONFIGURED',
+      404,
+    );
+    this.name = 'RentalFareNotConfiguredError';
+  }
+}
+
+export class OutstationNotConfiguredError extends RideError {
+  constructor(vehicleTypeId?: string) {
+    super(
+      vehicleTypeId
+        ? `Outstation pricing is not configured for vehicle type '${vehicleTypeId}'`
+        : 'Outstation intercity service is not configured in this area',
+      'OUTSTATION_FARE_NOT_CONFIGURED',
+      404,
+    );
+    this.name = 'OutstationNotConfiguredError';
+  }
+}
+
+export class OutstationDistanceTooShortError extends RideError {
+  constructor(minKm: number, actualKm: number) {
+    super(
+      `Outstation trips require at least ${minKm} km (route is ${actualKm.toFixed(1)} km). Book a standard local ride instead.`,
+      'OUTSTATION_DISTANCE_TOO_SHORT',
+      400,
+      { minKm, actualKm },
+    );
+    this.name = 'OutstationDistanceTooShortError';
+  }
+}
+
+export class OutstationTripModeNotEnabledError extends RideError {
+  constructor(tripMode: string) {
+    super(
+      `Outstation ${tripMode === 'ROUND_TRIP' ? 'Round-Trip' : 'One-Way'} is not enabled for this vehicle`,
+      'OUTSTATION_TRIP_MODE_DISABLED',
+      409,
+    );
+    this.name = 'OutstationTripModeNotEnabledError';
+  }
+}
+
+export class OutstationInvalidReturnTimeError extends RideError {
+  constructor(message = 'Return date and time must be at least 2 hours after departure') {
+    super(message, 'OUTSTATION_INVALID_RETURN_TIME', 400);
+    this.name = 'OutstationInvalidReturnTimeError';
   }
 }

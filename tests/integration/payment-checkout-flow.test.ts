@@ -193,6 +193,10 @@ describe('driver checkout: payload, status and verify (integration)', () => {
     assert.equal(res.statusCode, 200, res.payload);
     const data = res.json().data;
     assert.ok(Array.isArray(data.options));
+    assert.equal(typeof data.minRecharge, 'number');
+    assert.equal(typeof data.maxRecharge, 'number');
+    assert.ok(data.minRecharge > 0);
+    assert.ok(data.maxRecharge >= data.minRecharge);
     assert.deepEqual(data.checkout, {
       provider: 'razorpay',
       keyId: FAKE_RAZORPAY_KEY_ID,
@@ -398,12 +402,30 @@ describe('driver checkout: payload, status and verify (integration)', () => {
     const down = await send();
     assert.equal(down.statusCode, 503, down.payload);
     assert.equal(down.json().error.code, 'PAYMENT_GATEWAY_UNAVAILABLE');
-    assert.equal(await intents(), 0, 'no intent for the failed attempt');
+    assert.equal(await intents(), 1, 'pre-gateway WAL CREATED row persisted before gateway call');
+    const createdRow = await db().client.paymentIntent.findFirstOrThrow({
+      where: { userId: driver.userId, purpose: 'DRIVER_COMMISSION_RECHARGE' },
+    });
+    assert.equal(createdRow.status, 'CREATED');
+    assert.equal(createdRow.gatewayIntentId, null);
+    const walEventsAfterDown = await db().client.paymentIntentEvent.findMany({
+      where: { intentId: createdRow.id },
+      orderBy: { createdAt: 'asc' },
+    });
+    assert.deepEqual(
+      walEventsAfterDown.map((e) => e.eventType),
+      ['WAL_CREATED', 'GATEWAY_CREATE_FAILED'],
+    );
     assert.deepEqual(createdOrders, [], 'no order was created');
 
     ordersUnavailable = false;
     const retry = await send();
     assert.equal(retry.statusCode, 200, retry.payload);
+    assert.equal(
+      retry.json().data.intentId,
+      createdRow.id,
+      'same-key retry resumes the CREATED WAL intent',
+    );
     const replay = await send();
     assert.equal(replay.statusCode, 200, replay.payload);
     assert.equal(replay.json().data.intentId, retry.json().data.intentId, 'the same key replays');
@@ -431,13 +453,23 @@ describe('driver checkout: payload, status and verify (integration)', () => {
     const res = await send();
     assert.equal(res.statusCode, 503, res.payload);
     assert.equal(res.json().error.code, 'PAYMENT_GATEWAY_UNAVAILABLE');
-    assert.equal(await intents(), 0, 'no intent for the failed attempt');
+    assert.equal(await intents(), 1, 'pre-gateway WAL CREATED row persisted before gateway call');
+    const subCreated = await db().client.paymentIntent.findFirstOrThrow({
+      where: { userId: driver.userId, purpose: 'DRIVER_SUBSCRIPTION_PAYMENT' },
+    });
+    assert.equal(subCreated.status, 'CREATED');
+    assert.equal(subCreated.gatewayIntentId, null);
     assert.deepEqual(createdOrders, []);
 
-    // The failed attempt's PENDING_PAYMENT row is reused, never duplicated.
+    // The failed attempt's PENDING_PAYMENT + CREATED WAL rows are reused, never duplicated.
     ordersUnavailable = false;
     const retry = await send();
     assert.equal(retry.statusCode, 200, retry.payload);
+    assert.equal(
+      retry.json().data.intentId,
+      subCreated.id,
+      'same-key retry resumes the CREATED WAL intent',
+    );
     const replay = await send();
     assert.deepEqual(replay.json().data, retry.json().data, 'the same key replays');
     assert.equal(await intents(), 1, 'exactly one intent');

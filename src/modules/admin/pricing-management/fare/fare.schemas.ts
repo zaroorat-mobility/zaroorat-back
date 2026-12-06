@@ -11,18 +11,10 @@ import { z } from 'zod';
 /// answer the question correctly.
 export const vehicleTypeCodeSchema = z.string().trim().min(1).max(40);
 
-/// BD-5 option B. `SCHEDULED`, `RENTAL` and `OUTSTATION` are removed from what an
-/// admin may create, because nothing in the ride paths ever passes a
-/// `serviceType` — `findBestActiveRule` defaults to `INSTANT`, so a rule created
-/// for any of the other three was listable, activatable and unreachable by every
-/// ride the platform will ever price.
-///
-/// The enum values stay in the database and in `findBestActiveRule`, which
-/// resolves them correctly and has a committed test proving it. What is removed
-/// is the ability to write rows the runtime cannot read. Threading `serviceType`
-/// through booking is its own feature, with the scheduled- and rental-flow
-/// product decisions that go with it.
-export const rideServiceTypeSchema = z.enum(['instant', 'INSTANT']);
+/// Phase 1 enables `INSTANT` and `SCHEDULED` fare rules (both threaded through
+/// quote, booking, and completion via `RideServiceType`). `RENTAL` and
+/// `OUTSTATION` remain blocked here until their dedicated flows are built in Phases 2 & 3.
+export const rideServiceTypeSchema = z.enum(['instant', 'scheduled', 'INSTANT', 'SCHEDULED']);
 
 export const listFareRulesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
@@ -30,6 +22,7 @@ export const listFareRulesQuerySchema = z.object({
   search: z.string().trim().max(120).optional(),
   status: z.enum(['all', 'active', 'inactive']).optional().default('all'),
   cityCode: z.string().trim().max(20).optional(),
+  serviceType: rideServiceTypeSchema.optional(),
 });
 
 export const fareRuleIdParamSchema = z.object({

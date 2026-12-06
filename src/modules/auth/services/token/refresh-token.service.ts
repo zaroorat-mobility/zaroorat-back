@@ -47,6 +47,19 @@ export class RefreshTokenService {
     );
     return { token: raw, id: row.id, expiresAt };
   }
+  private async isParentSessionActive(tx: TransactionClient, sessionId: string): Promise<boolean> {
+    if (typeof tx.userSession?.findUnique !== 'function') return true;
+    const parentSession = await tx.userSession.findUnique({
+      where: { id: sessionId },
+      select: { revokedAt: true, expiresAt: true },
+    });
+    return Boolean(
+      parentSession &&
+      parentSession.revokedAt === null &&
+      parentSession.expiresAt.getTime() > Date.now(),
+    );
+  }
+
   async rotate(presentedToken: string): Promise<RotationResult> {
     const outcome = await this.transactionManager.execute(async (tx) => {
       const existing = await this.refreshTokenRepository.findByHash(this.hash(presentedToken), tx);
@@ -59,6 +72,9 @@ export class RefreshTokenService {
           existing.revokedReason === 'rotated' &&
           Date.now() - existing.revokedAt.getTime() <= 30_000;
         if (isRecentRotation) {
+          if (!(await this.isParentSessionActive(tx, existing.sessionId))) {
+            return { kind: 'expired' } as const;
+          }
           const raw = this.generateRawToken();
           const created = await this.refreshTokenRepository.create(
             {
@@ -82,6 +98,9 @@ export class RefreshTokenService {
           latest?.revokedAt &&
           Date.now() - latest.revokedAt.getTime() <= 30_000;
         if (isRecentRotation && latest) {
+          if (!(await this.isParentSessionActive(tx, latest.sessionId))) {
+            return { kind: 'expired' } as const;
+          }
           const raw = this.generateRawToken();
           const created = await this.refreshTokenRepository.create(
             {
@@ -96,6 +115,9 @@ export class RefreshTokenService {
           return { kind: 'rotated', existing: latest, created, raw } as const;
         }
         return { kind: 'reuse', token: existing } as const;
+      }
+      if (!(await this.isParentSessionActive(tx, existing.sessionId))) {
+        return { kind: 'expired' } as const;
       }
       const raw = this.generateRawToken();
       const created = await this.refreshTokenRepository.create(

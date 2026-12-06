@@ -6,7 +6,9 @@ import {
   appendTimeline,
   asTimeline,
   displayName,
+  entityTypeFromFinanceEntity,
   expiryStatus,
+  mapCommissionWalletTxnType,
   mapDocType,
   mapGateway,
   mapPaymentMethod,
@@ -15,6 +17,7 @@ import {
   mapTxnType,
   mapVerificationStatus,
   mapWalletTxnType,
+  moduleFromFinanceEntity,
   pageMeta,
 } from '../../../src/modules/admin/payment-management/finance.mappers.js';
 
@@ -54,8 +57,15 @@ describe('finance.mappers (unit)', () => {
   });
 
   describe('mapTxnType', () => {
-    it('classifies charge, refund, settlement, and adjustment types', () => {
+    it('classifies charge, refund, settlement, and adjustment types, and respects intent purpose', () => {
       assert.equal(mapTxnType('CHARGE').type, 'ride_payment');
+      assert.equal(mapTxnType('CHARGE', 'DRIVER_COMMISSION_RECHARGE').type, 'commission_recharge');
+      assert.equal(
+        mapTxnType('CHARGE', 'DRIVER_SUBSCRIPTION_PAYMENT').type,
+        'subscription_payment',
+      );
+      assert.equal(mapTxnType('CHARGE', 'CUSTOMER_WALLET_TOPUP').type, 'wallet_topup');
+      assert.equal(mapTxnType('REFUND', 'DRIVER_COMMISSION_RECHARGE').type, 'refund');
       assert.equal(mapTxnType('REFUND').type, 'refund');
       assert.equal(mapTxnType('PAYOUT').type, 'settlement');
       assert.equal(mapTxnType('ADJUSTMENT').type, 'adjustment');
@@ -65,11 +75,13 @@ describe('finance.mappers (unit)', () => {
   });
 
   describe('mapPaymentMethod / mapGateway', () => {
-    it('normalizes payment methods', () => {
+    it('normalizes payment methods without misleading defaults', () => {
       assert.equal(mapPaymentMethod('UPI'), 'upi');
       assert.equal(mapPaymentMethod('CARD'), 'card');
       assert.equal(mapPaymentMethod('WALLET'), 'wallet');
       assert.equal(mapPaymentMethod('CASH'), 'cash');
+      assert.equal(mapPaymentMethod('NETBANKING'), 'netbanking');
+      assert.equal(mapPaymentMethod(null), 'unknown');
     });
 
     it('normalizes gateway names', () => {
@@ -133,6 +145,14 @@ describe('finance.mappers (unit)', () => {
     it('maps wallet and settlement statuses', () => {
       assert.equal(mapWalletTxnType('WITHDRAWAL'), 'SETTLEMENT_PAYOUT');
       assert.equal(mapWalletTxnType('REFUND'), 'REFUND_DEDUCTION');
+      assert.equal(mapCommissionWalletTxnType('RIDE_COMMISSION'), 'PLATFORM_COMMISSION');
+      assert.equal(mapCommissionWalletTxnType('RIDE_GST_RECOVERY'), 'GST_RECOVERY');
+      assert.equal(mapCommissionWalletTxnType('ADMIN_DEBIT'), 'ADMIN_DEBIT');
+      assert.equal(mapCommissionWalletTxnType('MANUAL_RECHARGE'), 'BONUS');
+      assert.equal(moduleFromFinanceEntity('driver_payout'), 'payouts');
+      assert.equal(moduleFromFinanceEntity('payment_review_case'), 'review_cases');
+      assert.equal(moduleFromFinanceEntity('outbox_event'), 'outbox');
+      assert.equal(entityTypeFromFinanceEntity('driver_payout'), 'settlement');
       assert.equal(mapSettlementDriverStatus('PAID'), 'paid');
       assert.equal(mapSettlementDriverStatus('PENDING'), 'pending');
     });

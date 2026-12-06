@@ -1,7 +1,7 @@
 name: Release
 
-# Cuts a GitHub Release from a pushed tag. Publishing that release is what
-# triggers production.yml, so this workflow never deploys anything itself.
+# Cuts a GitHub Release from a pushed tag after full CI and security gates pass.
+# Publishing that release triggers production.yml.
 on:
   push:
     tags: ['v*.*.*']
@@ -17,29 +17,31 @@ env:
   HUSKY: '0'
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  security:
+    name: Security
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+
   release:
     name: Create GitHub Release
+    needs: [ci, security]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version-file: .nvmrc
           cache: npm
-
-      - run: npm ci
-
-      # Do not tag something that does not build.
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm test
-        env:
-          APP_ENV: test
-      - run: npm run build
 
       - name: Verify tag matches package.json version
         run: |
@@ -50,8 +52,6 @@ jobs:
             exit 1
           fi
 
-      # Conventional commits are enforced by commitlint, so the log is
-      # already structured enough to generate notes from.
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:

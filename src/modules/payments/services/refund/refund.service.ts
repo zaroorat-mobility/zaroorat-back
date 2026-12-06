@@ -173,6 +173,9 @@ export class RefundService {
       const row = await this.refundRepo.lockForUpdate(refundId, tx);
       if (!row) throw new RefundNotAllowedError('Refund was not found');
       if (row.status !== 'PENDING') return row;
+      if (!row.transactionId) {
+        throw new RefundNotAllowedError('This transaction cannot be refunded');
+      }
       const txn = await this.refundRepo.lockTransaction(row.transactionId, tx);
       if (!txn) throw new RefundNotAllowedError('This transaction cannot be refunded');
       const purpose = await this.assertRefundable(txn, row.amount, tx, row.id);
@@ -339,14 +342,121 @@ export class RefundService {
     }
   }
 
+  /// Creates and reserves a refund backed by `PAYMENT_SUSPENSE` inside an
+  /// active DB transaction (used when resolving held/unknown review cases or
+  /// overpayments). Caller must call `dispatchReservedRefund(refund)` after commit.
+  async reserveSuspenseRefundInTx(
+    input: {
+      transactionId?: string | null;
+      userId?: string | null;
+      rideId?: string | null;
+      gateway: string;
+      providerPaymentId: string;
+      amount: Decimal;
+      currency?: string;
+      purpose?: string | null;
+      reason: string;
+      idempotencyKey: string;
+      referenceId?: string | null;
+    },
+    tx: TransactionClient,
+  ): Promise<Refund> {
+    if (!input.amount.isFinite() || input.amount.lte(0)) {
+      throw new RefundNotAllowedError('Refund amount must be strictly greater than zero');
+    }
+    const existing = await this.refundRepo.findByIdempotencyKey(input.idempotencyKey, tx);
+    if (existing) return existing;
+
+    const currency = input.currency ?? 'INR';
+    const refund = await this.refundRepo.create(
+      {
+        transactionId: input.transactionId ?? null,
+        rideId: input.rideId ?? null,
+        userId: input.userId ?? null,
+        amount: input.amount,
+        reason: input.reason,
+        idempotencyKey: input.idempotencyKey,
+        purpose: input.purpose ?? null,
+        gateway: input.gateway,
+        sourceAccount: 'PAYMENT_SUSPENSE',
+        providerPaymentId: input.providerPaymentId,
+        status: 'PROCESSING',
+        reservedAt: new Date(),
+      },
+      tx,
+    );
+
+    const ref = { referenceType: 'REFUND', referenceId: refund.id };
+    await this.ledgerService.postTransactionGroup(
+      [
+        {
+          account: 'PAYMENT_SUSPENSE',
+          direction: 'DEBIT',
+          amount: input.amount,
+          currency,
+          ...ref,
+          description: `Suspense refund ${refund.id} reserved${input.referenceId ? ` (case ${input.referenceId})` : ''}`,
+        },
+        {
+          account: 'REFUND_IN_TRANSIT',
+          direction: 'CREDIT',
+          amount: input.amount,
+          currency,
+          ...ref,
+          description: `Suspense refund ${refund.id} awaiting provider`,
+        },
+      ],
+      tx,
+    );
+    return refund;
+  }
+
+  async dispatchReservedRefund(refund: Refund): Promise<Refund> {
+    if (refund.status !== 'PROCESSING') return refund;
+    return this.sendToProvider(refund);
+  }
+
+  async applyProviderRefundStatus(
+    refundId: string,
+    providerRefund: { id: string; status: string },
+    tx: TransactionClient,
+  ): Promise<Refund> {
+    const row = await this.refundRepo.lockForUpdate(refundId, tx);
+    if (!row || row.status === 'SUCCEEDED' || row.status === 'FAILED') {
+      return row as Refund;
+    }
+    const txn = row.transactionId
+      ? await this.refundRepo.findRefundableTransaction(row.transactionId, tx)
+      : null;
+    if (providerRefund.status === 'processed') {
+      return this.settleInTx(row, txn, providerRefund.id, tx);
+    }
+    if (providerRefund.status === 'failed') {
+      return this.failInTx(row, txn, 'The provider reported the refund as failed', tx);
+    }
+    if (!row.gatewayRefundId && providerRefund.id) {
+      return this.refundRepo.setGatewayRefundId(row.id, providerRefund.id, tx);
+    }
+    return row;
+  }
+
   /// Find-before-create with our Refund.id as the reference: a refund the
   /// provider already has is picked up rather than created again. A lookup
   /// that fails is UNKNOWN, and nothing is created on the strength of it.
   private async askProvider(refund: Refund): Promise<ProviderOutcome> {
     try {
-      const txn = await this.refundRepo.findRefundableTransaction(refund.transactionId);
+      const txn = refund.transactionId
+        ? await this.refundRepo.findRefundableTransaction(refund.transactionId)
+        : null;
+      const gatewayName = txn?.gateway ?? refund.gateway;
+      if (!gatewayName) {
+        return {
+          kind: 'REJECTED',
+          reason: 'Missing payment gateway reference on refund transaction',
+        };
+      }
       const provider = await this.gatewayResolver.forProviderName(
-        (txn?.gateway ?? 'mock') as Parameters<PaymentGatewayResolverService['forProviderName']>[0],
+        gatewayName as Parameters<PaymentGatewayResolverService['forProviderName']>[0],
       );
       const providerPaymentId = refund.providerPaymentId as string;
       const found = await provider.findRefund(providerPaymentId, refund.id);
@@ -375,8 +485,12 @@ export class RefundService {
       if (outcome.kind === 'RESOLVED' && outcome.result.status === 'PENDING') {
         return this.refundRepo.setGatewayRefundId(row.id, outcome.result.gatewayRefundId, tx);
       }
-      const txn = await this.refundRepo.findRefundableTransaction(row.transactionId, tx);
-      if (!txn) throw new Error(`Refund ${row.id} lost its payment transaction`);
+      const txn = row.transactionId
+        ? await this.refundRepo.findRefundableTransaction(row.transactionId, tx)
+        : null;
+      if (!txn && row.sourceAccount !== 'PAYMENT_SUSPENSE') {
+        throw new Error(`Refund ${row.id} lost its payment transaction`);
+      }
       if (outcome.kind === 'RESOLVED' && outcome.result.status === 'SUCCEEDED') {
         return this.settleInTx(row, txn, outcome.result.gatewayRefundId, tx);
       }
@@ -386,12 +500,29 @@ export class RefundService {
     });
   }
 
+  private async resolveSuspenseCurrency(
+    row: Refund,
+    txn: RefundableTransaction | null,
+    tx: TransactionClient,
+  ): Promise<string> {
+    if (txn?.currency) return txn.currency;
+    if (row.sourceAccount === 'PAYMENT_SUSPENSE') {
+      const c = await tx.paymentReviewCase.findFirst({
+        where: { refundId: row.id },
+        select: { observedCurrency: true },
+      });
+      if (c?.observedCurrency) return c.observedCurrency;
+    }
+    return 'INR';
+  }
+
   private async settleInTx(
     row: Refund,
-    txn: RefundableTransaction,
+    txn: RefundableTransaction | null,
     gatewayRefundId: string,
     tx: TransactionClient,
   ): Promise<Refund> {
+    const currency = await this.resolveSuspenseCurrency(row, txn, tx);
     const ref = { referenceType: 'REFUND', referenceId: row.id };
     await this.ledgerService.postTransactionGroup(
       [
@@ -399,6 +530,7 @@ export class RefundService {
           account: 'REFUND_IN_TRANSIT',
           direction: 'DEBIT',
           amount: row.amount,
+          currency,
           ...ref,
           description: `Refund ${row.id} confirmed by provider`,
         },
@@ -406,6 +538,7 @@ export class RefundService {
           account: 'GATEWAY_CLEARING',
           direction: 'CREDIT',
           amount: row.amount,
+          currency,
           ...ref,
           description: `Provider refund ${gatewayRefundId}`,
         },
@@ -414,13 +547,14 @@ export class RefundService {
     );
     const updated = await this.refundRepo.markSucceeded(row.id, gatewayRefundId, tx);
     this.paymentMetrics.refundProcessed({ refundId: row.id });
+    const subjectId = txn?.userId ?? row.userId ?? row.id;
     await this.eventPublisher.publish(
-      paymentEvent(PAYMENT_EVENT_CATALOG.REFUND_PROCESSED, txn.userId, {
+      paymentEvent(PAYMENT_EVENT_CATALOG.REFUND_PROCESSED, subjectId, {
         refundId: row.id,
-        transactionId: txn.id,
-        paymentIntentId: txn.intentId,
+        transactionId: txn?.id ?? null,
+        paymentIntentId: txn?.intentId ?? null,
         purpose: row.purpose,
-        userId: txn.userId,
+        userId: txn?.userId ?? row.userId ?? null,
         amount: row.amount.toNumber(),
       }),
       tx,
@@ -432,14 +566,23 @@ export class RefundService {
   /// REFUND_IN_TRANSIT is cleared back into the account it came from.
   private async failInTx(
     row: Refund,
-    txn: RefundableTransaction,
+    txn: RefundableTransaction | null,
     reason: string,
     tx: TransactionClient,
   ): Promise<Refund> {
     const amount = row.amount;
+    const currency = await this.resolveSuspenseCurrency(row, txn, tx);
     const ref = { referenceType: 'REFUND', referenceId: row.id };
     let destination: LedgerItemInput;
-    if (row.purpose === 'CUSTOMER_WALLET_TOPUP') {
+    if (row.sourceAccount === 'PAYMENT_SUSPENSE') {
+      destination = {
+        account: 'PAYMENT_SUSPENSE',
+        direction: 'CREDIT',
+        amount,
+        currency,
+        ...ref,
+      };
+    } else if (row.purpose === 'CUSTOMER_WALLET_TOPUP' && txn) {
       await this.walletService.creditInTx(txn.userId, amount, tx, {
         ...ref,
         txnType: 'REFUND_REVERSAL',
@@ -452,7 +595,7 @@ export class RefundService {
         amount,
         ...ref,
       };
-    } else if (row.purpose === 'DRIVER_COMMISSION_RECHARGE') {
+    } else if (row.purpose === 'DRIVER_COMMISSION_RECHARGE' && txn) {
       const driverId = await this.payerDriverId(txn, tx);
       await this.commissionWalletService.restoreRefundedCreditInTx(driverId, amount, tx, {
         referenceId: row.id,
@@ -474,6 +617,7 @@ export class RefundService {
           account: 'REFUND_IN_TRANSIT',
           direction: 'DEBIT',
           amount,
+          currency,
           ...ref,
           description: `Refund ${row.id} refused by provider`,
         },
@@ -482,11 +626,12 @@ export class RefundService {
       tx,
     );
     const updated = await this.refundRepo.markFailed(row.id, reason, tx);
-    this.paymentMetrics.refundFailure({ transactionId: txn.id });
+    this.paymentMetrics.refundFailure({ transactionId: txn?.id ?? row.id });
+    const subjectId = txn?.userId ?? row.userId ?? row.id;
     await this.eventPublisher.publish(
-      paymentEvent(PAYMENT_EVENT_CATALOG.REFUND_FAILED, txn.userId, {
+      paymentEvent(PAYMENT_EVENT_CATALOG.REFUND_FAILED, subjectId, {
         refundId: row.id,
-        transactionId: txn.id,
+        transactionId: txn?.id ?? null,
         purpose: row.purpose,
         reason,
       }),
@@ -508,7 +653,7 @@ export class RefundService {
 /// The provider's own payment id, in the shape that provider issues. Our
 /// internal UUIDs never pass; nor does a Razorpay ORDER id (`order_…`), which
 /// `gatewayTxnId` falls back to when a webhook carried no payment id.
-function isRefundableProviderReference(gateway: string | null, ref: string | null): boolean {
+export function isRefundableProviderReference(gateway: string | null, ref: string | null): boolean {
   if (!ref) return false;
   if (gateway === 'razorpay') return ref.startsWith('pay_');
   if (gateway === 'stripe') return ref.startsWith('ch_') || ref.startsWith('pi_');

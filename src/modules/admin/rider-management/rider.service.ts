@@ -1,14 +1,31 @@
 import { DatabaseService } from '@core/database';
 import type { UserStatus } from '@core/database/types';
+import { Prisma } from '../../../generated/prisma/index.js';
 import { SessionService } from '@modules/auth/services/session/session.service.js';
 import type { EpochService } from '@modules/auth/services/token/epoch.service.js';
 import { UserRepository } from '@modules/auth/repositories/user.repository.js';
 import { recordAdminAction, type AuditActor } from '../audit/index.js';
 import { RiderConflictError, RiderNotFoundError } from './rider.errors.js';
-import type { ListRidersQuery, RiderStatusDto } from './rider.schemas.js';
+import {
+  emptyCustomerLtv,
+  normalizeCustomerLtvRow,
+  resolveCustomerLtvDateBounds,
+  type CustomerLtvDateRange,
+  type CustomerLtvDto,
+  type CustomerLtvRawRow,
+} from './rider-ltv.calculator.js';
+import type {
+  DeletionRequestStatusDto,
+  ListDeletionRequestsQuery,
+  ListRidersQuery,
+  RiderDetailQuery,
+  RiderOverviewQuery,
+  RiderStatusDto,
+} from './rider.schemas.js';
 
 type RiderListRow = {
   id: string;
+  customerCode?: string | null;
   phoneNumber: string;
   email: string | null;
   status: UserStatus;
@@ -63,11 +80,43 @@ export interface RiderListItemDto {
   ratingAvg: number;
   totalRides: number;
   walletBalance: number;
+  ltv: CustomerLtvDto;
   joinedAt: string;
   lastActiveAt?: string;
   emergencyContacts: Array<{ name: string; phone: string }>;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RiderDeletionRequestItemDto {
+  id: string;
+  userId: string;
+  riderId: string;
+  fullName: string;
+  mobileNumber: string;
+  email?: string;
+  riderStatus: RiderStatusDto;
+  status: DeletionRequestStatusDto;
+  requestedAt: string;
+  scheduledFor: string;
+  erasedAt?: string;
+  cancelledAt?: string;
+}
+
+export interface RiderOverviewDto {
+  counts: {
+    totalCustomers: number;
+    activeCustomers: number;
+    suspendedCustomers: number;
+    blockedCustomers: number;
+    phoneVerifiedCustomers: number;
+    customersWithRides: number;
+    repeatCustomers: number;
+    pendingDeletionRequests: number;
+  };
+  ltv: CustomerLtvDto;
+  recentCustomers: RiderListItemDto[];
+  upcomingDeletions: RiderDeletionRequestItemDto[];
 }
 
 export interface RiderDeviceDto {
@@ -179,7 +228,7 @@ export interface RiderDetailsDto extends RiderListItemDto {
   hasRidePin: boolean;
   ridePinVersion: number;
   ridePinUpdatedAt?: string;
-  languageCode: string;
+  languageCode?: string;
   referralCode?: string;
   referralsCount: number;
   deletionRequest?: {
@@ -278,15 +327,51 @@ export class AdminRiderService {
     private readonly epochService: EpochService,
   ) {}
 
-  async list(query: ListRidersQuery): Promise<{
-    data: RiderListItemDto[];
-    meta: { currentPage: number; totalPages: number; pageSize: number; totalCount: number };
-  }> {
-    const skip = (query.page - 1) * query.limit;
-    const where = this.riderWhere(query);
-    const [rows, totalCount] = await Promise.all([
+  async getOverview(query?: RiderOverviewQuery): Promise<RiderOverviewDto> {
+    const baseWhere = this.baseCustomerUserWhere(false);
+    const ltvRange: CustomerLtvDateRange = {
+      startDate: query?.startDate,
+      endDate: query?.endDate,
+    };
+
+    const [
+      totalCustomers,
+      activeCustomers,
+      suspendedCustomers,
+      blockedCustomers,
+      phoneVerifiedCustomers,
+      customersWithRides,
+      pendingDeletionRequests,
+      allCustomerRows,
+      recentRows,
+      upcomingDeletionRows,
+      repeatCustomerRows,
+    ] = await Promise.all([
+      this.databaseService.client.user.count({ where: baseWhere }),
+      this.databaseService.client.user.count({
+        where: { ...baseWhere, status: { in: ['ACTIVE', 'UNVERIFIED'] } },
+      }),
+      this.databaseService.client.user.count({
+        where: { ...baseWhere, status: 'SUSPENDED' },
+      }),
+      this.databaseService.client.user.count({
+        where: { ...baseWhere, status: 'DEACTIVATED' },
+      }),
+      this.databaseService.client.user.count({
+        where: { ...baseWhere, isPhoneVerified: true },
+      }),
+      this.databaseService.client.user.count({
+        where: { ...baseWhere, customerRides: { some: {} } },
+      }),
+      this.databaseService.client.accountDeletionRequest.count({
+        where: { status: 'PENDING', user: this.baseCustomerUserWhere(true) },
+      }),
       this.databaseService.client.user.findMany({
-        where,
+        where: baseWhere,
+        select: { id: true },
+      }),
+      this.databaseService.client.user.findMany({
+        where: baseWhere,
         include: {
           profile: true,
           customerWallet: true,
@@ -295,13 +380,172 @@ export class AdminRiderService {
           _count: { select: { customerRides: true } },
         },
         orderBy: { createdAt: 'desc' },
+        take: 5,
+      }),
+      this.databaseService.client.accountDeletionRequest.findMany({
+        where: { status: 'PENDING', user: this.baseCustomerUserWhere(true) },
+        include: { user: { include: { profile: true } } },
+        orderBy: { scheduledFor: 'asc' },
+        take: 5,
+      }),
+      this.databaseService.client.ride.groupBy({
+        by: ['customerId'],
+        where: { status: 'COMPLETED', customer: baseWhere },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const customerIds = allCustomerRows.map((row) => row.id);
+    const ltvMap = await this.computeCustomerLtvMap(customerIds, ltvRange);
+    const cohortLtv = this.sumCustomerLtvMap(ltvMap, ltvRange);
+
+    const recentCustomers = (recentRows as RiderListRow[]).map((row) =>
+      this.toListDto(row, ltvMap.get(row.id) ?? emptyCustomerLtv(ltvRange)),
+    );
+    const upcomingDeletions = upcomingDeletionRows.map((row) => this.toDeletionRequestDto(row));
+    const repeatCustomers = repeatCustomerRows.filter((row) => row._count._all >= 2).length;
+
+    return {
+      counts: {
+        totalCustomers,
+        activeCustomers,
+        suspendedCustomers,
+        blockedCustomers,
+        phoneVerifiedCustomers,
+        customersWithRides,
+        repeatCustomers,
+        pendingDeletionRequests,
+      },
+      ltv: cohortLtv,
+      recentCustomers,
+      upcomingDeletions,
+    };
+  }
+
+  private customerSearchOr(search: string) {
+    return [
+      { customerCode: { contains: search, mode: 'insensitive' as const } },
+      { phoneNumber: { contains: search } },
+      { email: { contains: search, mode: 'insensitive' as const } },
+      { profile: { firstName: { contains: search, mode: 'insensitive' as const } } },
+      { profile: { lastName: { contains: search, mode: 'insensitive' as const } } },
+    ];
+  }
+
+  async listDeletionRequests(query: ListDeletionRequestsQuery): Promise<{
+    data: RiderDeletionRequestItemDto[];
+    meta: { currentPage: number; totalPages: number; pageSize: number; totalCount: number };
+    counts: { all: number; pending: number; erased: number; cancelled: number };
+  }> {
+    const skip = (query.page - 1) * query.limit;
+    const baseUserWhere = this.baseCustomerUserWhere(true);
+    const userSearchFilter = query.search
+      ? {
+          AND: [
+            baseUserWhere,
+            {
+              OR: this.customerSearchOr(query.search),
+            },
+          ],
+        }
+      : baseUserWhere;
+
+    const where = {
+      user: userSearchFilter,
+      ...(query.status && query.status !== 'all' ? { status: query.status } : {}),
+    };
+
+    const [rows, totalCount, pending, erased, cancelled] = await Promise.all([
+      this.databaseService.client.accountDeletionRequest.findMany({
+        where,
+        include: { user: { include: { profile: true } } },
+        orderBy: [{ requestedAt: 'desc' }],
         skip,
         take: query.limit,
       }),
-      this.databaseService.client.user.count({ where }),
+      this.databaseService.client.accountDeletionRequest.count({ where }),
+      this.databaseService.client.accountDeletionRequest.count({
+        where: { user: userSearchFilter, status: 'PENDING' },
+      }),
+      this.databaseService.client.accountDeletionRequest.count({
+        where: { user: userSearchFilter, status: 'ERASED' },
+      }),
+      this.databaseService.client.accountDeletionRequest.count({
+        where: { user: userSearchFilter, status: 'CANCELLED' },
+      }),
     ]);
 
-    const data = (rows as RiderListRow[]).map((row) => this.toListDto(row));
+    const totalPages = Math.max(1, Math.ceil(totalCount / query.limit));
+    return {
+      data: rows.map((row) => this.toDeletionRequestDto(row)),
+      meta: {
+        currentPage: query.page,
+        totalPages,
+        pageSize: query.limit,
+        totalCount,
+      },
+      counts: {
+        all: pending + erased + cancelled,
+        pending,
+        erased,
+        cancelled,
+      },
+    };
+  }
+
+  async list(query: ListRidersQuery): Promise<{
+    data: RiderListItemDto[];
+    meta: { currentPage: number; totalPages: number; pageSize: number; totalCount: number };
+    counts: { all: number; active: number; suspended: number; blocked: number };
+    cohortLtv: CustomerLtvDto;
+  }> {
+    const skip = (query.page - 1) * query.limit;
+    const where = this.riderWhere(query);
+    const whereWithoutStatus = this.riderWhere({ ...query, status: 'all' });
+    const ltvRange: CustomerLtvDateRange = {
+      startDate: query.startDate,
+      endDate: query.endDate,
+    };
+    const [rows, totalCount, activeCount, suspendedCount, blockedCount, allFilteredRows] =
+      await Promise.all([
+        this.databaseService.client.user.findMany({
+          where,
+          include: {
+            profile: true,
+            customerWallet: true,
+            customerRatingAggregate: true,
+            emergencyContacts: { orderBy: { priority: 'asc' }, take: 5 },
+            _count: { select: { customerRides: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+          skip,
+          take: query.limit,
+        }),
+        this.databaseService.client.user.count({ where }),
+        this.databaseService.client.user.count({
+          where: { AND: [whereWithoutStatus, { status: { in: ['ACTIVE', 'UNVERIFIED'] } }] },
+        }),
+        this.databaseService.client.user.count({
+          where: { AND: [whereWithoutStatus, { status: 'SUSPENDED' }] },
+        }),
+        this.databaseService.client.user.count({
+          where: { AND: [whereWithoutStatus, { status: 'DEACTIVATED' }] },
+        }),
+        this.databaseService.client.user.findMany({
+          where,
+          select: { id: true },
+        }),
+      ]);
+
+    const typedRows = rows as RiderListRow[];
+    const ltvMap = await this.computeCustomerLtvMap(
+      allFilteredRows.map((row) => row.id),
+      ltvRange,
+    );
+    const data = typedRows.map((row) =>
+      this.toListDto(row, ltvMap.get(row.id) ?? emptyCustomerLtv(ltvRange)),
+    );
+    const cohortLtv = this.sumCustomerLtvMap(ltvMap, ltvRange);
     const totalPages = Math.max(1, Math.ceil(totalCount / query.limit));
     return {
       data,
@@ -311,12 +555,23 @@ export class AdminRiderService {
         pageSize: query.limit,
         totalCount,
       },
+      counts: {
+        all: activeCount + suspendedCount + blockedCount,
+        active: activeCount,
+        suspended: suspendedCount,
+        blocked: blockedCount,
+      },
+      cohortLtv,
     };
   }
 
-  async getById(id: string): Promise<RiderDetailsDto> {
+  async getById(id: string, query?: RiderDetailQuery): Promise<RiderDetailsDto> {
     const row = await this.findRiderRow(id);
     if (!row) throw new RiderNotFoundError();
+    const ltvRange: CustomerLtvDateRange = {
+      startDate: query?.startDate,
+      endDate: query?.endDate,
+    };
 
     const [
       rides,
@@ -324,6 +579,7 @@ export class AdminRiderService {
       activityLogs,
       paymentMethod,
       cancelStats,
+      ltvMap,
       devices,
       savedPlaces,
       supportTickets,
@@ -364,6 +620,7 @@ export class AdminRiderService {
         orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
       }),
       this.computeCancelStats(id),
+      this.computeCustomerLtvMap([id], ltvRange),
       this.databaseService.client.userDevice.findMany({
         where: { userId: id },
         orderBy: { lastSeenAt: 'desc' },
@@ -416,7 +673,8 @@ export class AdminRiderService {
       }),
     ]);
 
-    const base = this.toListDto(row);
+    const ltv = ltvMap.get(id) ?? emptyCustomerLtv(ltvRange);
+    const base = this.toListDto(row, ltv);
     const timeline = [
       {
         id: `created-${row.id}`,
@@ -458,7 +716,7 @@ export class AdminRiderService {
       hasRidePin: Boolean(row.ridePinVerifier),
       ridePinVersion: row.ridePinVersion,
       ...(row.ridePinUpdatedAt ? { ridePinUpdatedAt: row.ridePinUpdatedAt.toISOString() } : {}),
-      languageCode: row.profile?.languageCode ?? 'en',
+      ...(row.profile?.languageCode ? { languageCode: row.profile.languageCode } : {}),
       ...(row.profile?.referralCode ? { referralCode: row.profile.referralCode } : {}),
       referralsCount,
       ...(deletionRequest
@@ -707,6 +965,100 @@ export class AdminRiderService {
     return this.getById(id);
   }
 
+  private async computeCustomerLtvMap(
+    customerIds: string[],
+    range?: CustomerLtvDateRange,
+  ): Promise<Map<string, CustomerLtvDto>> {
+    const map = new Map<string, CustomerLtvDto>();
+    if (customerIds.length === 0) return map;
+
+    const bounds = resolveCustomerLtvDateBounds(range);
+    const startFilter = bounds.start
+      ? Prisma.sql`AND r."completed_at" >= ${bounds.start}`
+      : Prisma.empty;
+    const endFilter = bounds.endExclusive
+      ? Prisma.sql`AND r."completed_at" < ${bounds.endExclusive}`
+      : Prisma.empty;
+
+    const rows = await this.databaseService.client.$queryRaw<CustomerLtvRawRow[]>`
+      WITH completed AS (
+        SELECT r."id", r."customer_id"
+        FROM "rides" r
+        WHERE r."customer_id" = ANY(${customerIds}::uuid[])
+          AND r."status" = 'COMPLETED'::"RideStatus"
+          ${startFilter}
+          ${endFilter}
+      ),
+      ride_legs AS (
+        SELECT
+          ple."reference_id" AS ride_id,
+          COALESCE(
+            SUM(
+              CASE
+                WHEN ple."account" = 'PLATFORM_COMMISSION'
+                  THEN (CASE WHEN ple."direction" = 'CREDIT' THEN ple."amount" ELSE -ple."amount" END)
+                ELSE 0
+              END
+            ),
+            0
+          ) AS commission,
+          COALESCE(
+            SUM(
+              CASE
+                WHEN ple."account" = 'TAX_PAYABLE'
+                  THEN (CASE WHEN ple."direction" = 'CREDIT' THEN ple."amount" ELSE -ple."amount" END)
+                ELSE 0
+              END
+            ),
+            0
+          ) AS tax_ledger,
+          BOOL_OR(ple."account" = 'TAX_PAYABLE') AS has_tax_ledger
+        FROM "payment_ledger_entries" ple
+        WHERE ple."account" IN ('PLATFORM_COMMISSION', 'TAX_PAYABLE')
+          AND ple."reference_type" = 'RIDE'
+          AND ple."reference_id" IN (SELECT "id" FROM completed)
+        GROUP BY 1
+      )
+      SELECT
+        c."customer_id"::text AS customer_id,
+        COUNT(c."id")::int AS completed_rides,
+        COALESCE(SUM(f."total_fare"), 0) AS total_gmv,
+        COALESCE(SUM(COALESCE(l.commission, 0)), 0) AS commission,
+        COALESCE(
+          SUM(
+            COALESCE(l.tax_ledger, 0) +
+            CASE WHEN COALESCE(l.has_tax_ledger, false) THEN 0 ELSE COALESCE(f."tax_amount", 0) END
+          ),
+          0
+        ) AS gst
+      FROM completed c
+      LEFT JOIN "ride_fares" f ON f."ride_id" = c."id"
+      LEFT JOIN ride_legs l ON l.ride_id = c."id"
+      GROUP BY c."customer_id"
+    `;
+
+    for (const row of rows) {
+      map.set(row.customer_id, normalizeCustomerLtvRow(row, range));
+    }
+
+    return map;
+  }
+
+  private sumCustomerLtvMap(
+    ltvMap: Map<string, CustomerLtvDto>,
+    range?: CustomerLtvDateRange,
+  ): CustomerLtvDto {
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    const sum = emptyCustomerLtv(range);
+    for (const item of ltvMap.values()) {
+      sum.totalGmv = round2(sum.totalGmv + item.totalGmv);
+      sum.commission = round2(sum.commission + item.commission);
+      sum.gst = round2(sum.gst + item.gst);
+      sum.completedRides += item.completedRides;
+    }
+    return sum;
+  }
+
   private async computeCancelStats(customerId: string): Promise<RiderRideStatsDto> {
     const [totalRides, completedRides, cancelledByCustomer, cancelledByDriver, noShows, fareSum] =
       await Promise.all([
@@ -753,22 +1105,85 @@ export class AdminRiderService {
     };
   }
 
-  private riderWhere(query: ListRidersQuery) {
-    const statusFilter = statusesForFilter(query.status);
-    const riderFilter = {
-      deletedAt: null,
+  private baseCustomerUserWhere(includeDeleted: boolean) {
+    const now = new Date();
+    return {
+      ...(includeDeleted ? {} : { deletedAt: null }),
       roleAssignments: {
         some: {
           revokedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
           role: { slug: 'customer' },
         },
         none: {
           revokedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
           role: { slug: { notIn: ['customer', 'driver'] } },
         },
       },
+    };
+  }
+
+  private toDeletionRequestDto(row: {
+    id: string;
+    userId: string;
+    status: DeletionRequestStatusDto;
+    requestedAt: Date;
+    scheduledFor: Date;
+    erasedAt: Date | null;
+    cancelledAt: Date | null;
+    user: {
+      id: string;
+      customerCode?: string | null;
+      phoneNumber: string;
+      email: string | null;
+      status: UserStatus;
+      profile: { firstName: string | null; lastName: string | null } | null;
+    };
+  }): RiderDeletionRequestItemDto {
+    return {
+      id: row.id,
+      userId: row.userId,
+      riderId: row.user.customerCode ?? riderDisplayId(row.userId),
+      fullName: displayName(row.user.profile, row.user.phoneNumber),
+      mobileNumber: row.user.phoneNumber,
+      ...(row.user.email ? { email: row.user.email } : {}),
+      riderStatus: toRiderStatus(row.user.status),
+      status: row.status,
+      requestedAt: row.requestedAt.toISOString(),
+      scheduledFor: row.scheduledFor.toISOString(),
+      ...(row.erasedAt ? { erasedAt: row.erasedAt.toISOString() } : {}),
+      ...(row.cancelledAt ? { cancelledAt: row.cancelledAt.toISOString() } : {}),
+    };
+  }
+
+  private riderWhere(query: ListRidersQuery) {
+    const statusFilter = statusesForFilter(query.status);
+    const joinedBounds = resolveCustomerLtvDateBounds({
+      startDate: query.joinedFrom,
+      endDate: query.joinedTo,
+    });
+    const createdAtFilter =
+      joinedBounds.start || joinedBounds.endExclusive
+        ? {
+            createdAt: {
+              ...(joinedBounds.start ? { gte: joinedBounds.start } : {}),
+              ...(joinedBounds.endExclusive ? { lt: joinedBounds.endExclusive } : {}),
+            },
+          }
+        : {};
+    const activityFilter =
+      query.activity === 'with_trips'
+        ? { customerRides: { some: { status: 'COMPLETED' as const } } }
+        : query.activity === 'no_trips'
+          ? { customerRides: { none: {} } }
+          : query.activity === 'rated'
+            ? { customerRatingAggregate: { is: { totalRatings: { gt: 0 } } } }
+            : {};
+    const riderFilter = {
+      ...this.baseCustomerUserWhere(false),
+      ...createdAtFilter,
+      ...activityFilter,
       ...(statusFilter ? { status: { in: statusFilter } } : {}),
     };
 
@@ -777,12 +1192,7 @@ export class AdminRiderService {
       AND: [
         riderFilter,
         {
-          OR: [
-            { phoneNumber: { contains: query.search } },
-            { email: { contains: query.search, mode: 'insensitive' as const } },
-            { profile: { firstName: { contains: query.search, mode: 'insensitive' as const } } },
-            { profile: { lastName: { contains: query.search, mode: 'insensitive' as const } } },
-          ],
+          OR: this.customerSearchOr(query.search),
         },
       ],
     };
@@ -792,19 +1202,7 @@ export class AdminRiderService {
     const row = await this.databaseService.client.user.findFirst({
       where: {
         id,
-        deletedAt: null,
-        roleAssignments: {
-          some: {
-            revokedAt: null,
-            OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-            role: { slug: 'customer' },
-          },
-          none: {
-            revokedAt: null,
-            OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-            role: { slug: { notIn: ['customer', 'driver'] } },
-          },
-        },
+        ...this.baseCustomerUserWhere(false),
       },
       include: {
         profile: true,
@@ -817,10 +1215,10 @@ export class AdminRiderService {
     return row as RiderListRow | null;
   }
 
-  private toListDto(row: RiderListRow): RiderListItemDto {
+  private toListDto(row: RiderListRow, ltv: CustomerLtvDto): RiderListItemDto {
     return {
       id: row.id,
-      riderId: riderDisplayId(row.id),
+      riderId: row.customerCode ?? riderDisplayId(row.id),
       fullName: displayName(row.profile, row.phoneNumber),
       mobileNumber: row.phoneNumber,
       ...(row.email ? { email: row.email } : {}),
@@ -835,6 +1233,7 @@ export class AdminRiderService {
           : 0,
       totalRides: row._count.customerRides,
       walletBalance: row.customerWallet ? Number(row.customerWallet.balance) : 0,
+      ltv,
       joinedAt: row.createdAt.toISOString(),
       ...(row.lastLoginAt ? { lastActiveAt: row.lastLoginAt.toISOString() } : {}),
       emergencyContacts: row.emergencyContacts.map((contact) => ({

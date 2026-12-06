@@ -89,8 +89,10 @@ describe('admin driver monetization views (integration)', () => {
     assert.deepEqual(row.totals, {
       recharged: 300,
       commissionDeducted: 0,
+      gstRecovered: 0,
       refunded: 0,
       adminCredited: 25,
+      adminDebited: 0,
     });
     assert.equal(row.canCoverCommission, true);
 
@@ -186,5 +188,62 @@ describe('admin driver monetization views (integration)', () => {
       (await get('/api/v1/admin/finance/driver-subscriptions?status=PAID')).statusCode,
       400,
     );
+  });
+
+  it('supports manual wallet adjustment with Idempotency-Key, recharge pack CRUD, subscription plan CRUD, and driver summary', async () => {
+    const user = await loginAs(app, '+919876545119');
+    const driverId = await makeDriver(user.userId, {
+      paymentModel: 'COMMISSION',
+      commissionWalletBalance: 200,
+    });
+
+    // Credit with Idempotency-Key
+    const creditRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/finance/commission-wallets/${driverId}/adjust`,
+      headers: { ...admin.headers, 'idempotency-key': 'adj-credit-1' },
+      payload: { direction: 'CREDIT', amount: 150, reason: 'Manual bonus credit' },
+    });
+    assert.equal(creditRes.statusCode, 200, creditRes.payload);
+    assert.equal(creditRes.json().data.balance, 350);
+
+    // Debit with Idempotency-Key
+    const debitRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/finance/commission-wallets/${driverId}/adjust`,
+      headers: { ...admin.headers, 'idempotency-key': 'adj-debit-1' },
+      payload: { direction: 'DEBIT', amount: 50, reason: 'Manual deduction test' },
+    });
+    assert.equal(debitRes.statusCode, 200, debitRes.payload);
+    assert.equal(debitRes.json().data.balance, 300);
+
+    // Recharge option CRUD
+    const createPack = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/finance/recharge-options',
+      headers: admin.headers,
+      payload: { amount: 500, label: 'Popular Pack', sortOrder: 1 },
+    });
+    assert.equal(createPack.statusCode, 201, createPack.payload);
+    const packId = createPack.json().data.id as string;
+
+    const listPacks = await get('/api/v1/admin/finance/recharge-options');
+    assert.equal(listPacks.statusCode, 200, listPacks.payload);
+    assert.ok(listPacks.json().data.some((p: { id: string }) => p.id === packId));
+
+    // Subscription plan CRUD
+    const createPlan = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/finance/subscription-plans',
+      headers: admin.headers,
+      payload: { name: 'Pro Weekly', billingPeriod: 'WEEKLY', price: 399 },
+    });
+    assert.equal(createPlan.statusCode, 201, createPlan.payload);
+
+    // Driver summary
+    const summaryRes = await get(`/api/v1/admin/finance/drivers/${driverId}/summary`);
+    assert.equal(summaryRes.statusCode, 200, summaryRes.payload);
+    assert.equal(summaryRes.json().data.commissionWallet.balance, 300);
+    assert.equal(summaryRes.json().data.paymentModel, 'COMMISSION');
   });
 });

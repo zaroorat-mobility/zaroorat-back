@@ -72,19 +72,43 @@ model PaymentIntent {
   /// historical row) | 'DRIVER_COMMISSION_RECHARGE' | 'DRIVER_SUBSCRIPTION_PAYMENT'.
   /// IntentService.applyConfirmation dispatches its SUCCEEDED effect on this
   /// field instead of unconditionally crediting the customer wallet.
-  purpose         String   @default("CUSTOMER_WALLET_TOPUP")
-  createdAt       DateTime @default(now()) @map("created_at")
-  updatedAt       DateTime @updatedAt @map("updated_at")
+  purpose          String    @default("CUSTOMER_WALLET_TOPUP")
+  lastReconciledAt DateTime? @map("last_reconciled_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
 
   ride          Ride?                @relation(fields: [rideId], references: [id])
   user          User                 @relation(fields: [userId], references: [id])
   paymentMethod PaymentInstrument?   @relation(fields: [paymentMethodId], references: [id])
   transactions  PaymentTransaction[]
   reviewCases   PaymentReviewCase[]
+  events        PaymentIntentEvent[]
 
   @@index([rideId])
   @@index([userId])
+  @@index([status, lastReconciledAt, createdAt])
   @@map("payment_intents")
+}
+
+/// Append-only payment state-transition WAL (D-wal). Written before calling
+/// the gateway (CREATED) and on every status transition of the intent.
+model PaymentIntentEvent {
+  id                String   @id @default(uuid(7)) @db.Uuid
+  intentId          String   @map("intent_id") @db.Uuid
+  eventType         String   @map("event_type")
+  fromStatus        String?  @map("from_status")
+  toStatus          String   @map("to_status")
+  path              String?
+  providerOrderId   String?  @map("provider_order_id")
+  providerPaymentId String?  @map("provider_payment_id")
+  reason            String?
+  metadata          Json?
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  intent PaymentIntent @relation(fields: [intentId], references: [id], onDelete: Restrict)
+
+  @@index([intentId, createdAt])
+  @@map("payment_intent_events")
 }
 
 model PaymentTransaction {
@@ -99,6 +123,7 @@ model PaymentTransaction {
   gateway          String?
   gatewayTxnId     String?   @map("gateway_txn_id")
   gatewayFee       Decimal   @default(0) @map("gateway_fee") @db.Decimal(10, 2)
+  gatewayTax       Decimal   @default(0) @map("gateway_tax") @db.Decimal(10, 2)
   errorCode        String?   @map("error_code")
   errorMessage     String?   @map("error_message")
   varianceStatus   String?   @map("variance_status")
@@ -119,25 +144,30 @@ model PaymentTransaction {
 }
 
 model GatewayEvent {
-  id             String    @id @default(uuid(7)) @db.Uuid
-  gateway        String
-  eventType      String    @map("event_type")
-  gatewayEventId String    @map("gateway_event_id")
-  payload        Json
-  signature      String?
-  processed      Boolean   @default(false)
-  processedAt    DateTime? @map("processed_at")
-  receivedAt     DateTime  @default(now()) @map("received_at")
+  id                 String    @id @default(uuid(7)) @db.Uuid
+  gateway            String
+  eventType          String    @map("event_type")
+  gatewayEventId     String    @map("gateway_event_id")
+  payload            Json
+  signature          String?
+  processed          Boolean   @default(false)
+  processedAt        DateTime? @map("processed_at")
+  receivedAt         DateTime  @default(now()) @map("received_at")
+  outcome            String?
+  processingAttempts Int       @default(0) @map("processing_attempts")
+  lastError          String?   @map("last_error")
+  lastAttemptAt      DateTime? @map("last_attempt_at")
 
   @@unique([gateway, gatewayEventId])
+  @@index([processed, processingAttempts, receivedAt])
   @@map("gateway_events")
 }
 
 model Refund {
   id              String    @id @default(uuid(7)) @db.Uuid
-  transactionId   String    @map("transaction_id") @db.Uuid
+  transactionId   String?   @map("transaction_id") @db.Uuid
   rideId          String?   @map("ride_id") @db.Uuid
-  userId          String    @map("user_id") @db.Uuid
+  userId          String?   @map("user_id") @db.Uuid
   amount          Decimal   @db.Decimal(10, 2)
   reason          String?
   /// PENDING    — requested; nothing reserved, no provider call (admin review).
@@ -159,6 +189,8 @@ model Refund {
   /// payment id (`PaymentTransaction.gatewayTxnId`) — never our internal id.
   purpose           String?   @map("purpose")
   providerPaymentId String?   @map("provider_payment_id")
+  gateway           String?   @map("gateway")
+  sourceAccount     String?   @map("source_account")
   reservedAt        DateTime? @map("reserved_at")
   dispatchAttempts  Int       @default(0) @map("dispatch_attempts")
   lastDispatchAt    DateTime? @map("last_dispatch_at")
@@ -180,9 +212,9 @@ model Refund {
   timeline       Json?
   riderName      String?   @map("rider_name")
 
-  transaction PaymentTransaction  @relation(fields: [transactionId], references: [id])
+  transaction PaymentTransaction? @relation(fields: [transactionId], references: [id])
   ride        Ride?               @relation(fields: [rideId], references: [id])
-  user        User                @relation(fields: [userId], references: [id])
+  user        User?               @relation(fields: [userId], references: [id])
   reviewCases PaymentReviewCase[]
 
   @@index([transactionId])
@@ -328,9 +360,10 @@ model PaymentDispute {
   driverId         String    @map("driver_id") @db.Uuid
   driverName       String    @map("driver_name")
   amount           Decimal   @db.Decimal(10, 2)
-  requestedAmount  Decimal?  @map("requested_amount") @db.Decimal(10, 2)
-  reason           String
-  assignedTo       String?   @map("assigned_to")
+  requestedAmount     Decimal?  @map("requested_amount") @db.Decimal(10, 2)
+  reason              String
+  concernedDepartment String?   @map("concerned_department") @db.VarChar(64)
+  assignedTo          String?   @map("assigned_to")
   assignedAt       DateTime? @map("assigned_at")
   resolvedBy       String?   @map("resolved_by")
   resolvedAt       DateTime? @map("resolved_at")

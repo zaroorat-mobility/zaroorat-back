@@ -12,10 +12,14 @@ import {
   DriverNotVerifiedError,
   DriverSuspendedError,
   DriverOnTripError,
+  InsufficientCommissionBalanceOnlineError,
 } from '../../errors/driver.errors.js';
 import { driverEvent, DRIVER_EVENT_CATALOG } from '../../events/catalog.js';
 import { DriverMetrics } from '../../metrics/driver.metrics.js';
 import { GeoService } from '@modules/location';
+import { REV5_PRICING_FLAGS, type FeatureFlagReader } from '@modules/pricing/constants.js';
+import { paymentConfig } from '@config/payment/payment.config.js';
+import type { CommissionWalletService } from '@modules/payments/services/commission-wallet/commission-wallet.service.js';
 import { DriverSubscriptionRepository } from '@modules/subscriptions/repositories/driver-subscription.repository.js';
 import type { DriverOnlineStatus } from '../../types';
 export class StatusService {
@@ -30,6 +34,22 @@ export class StatusService {
     private readonly driverMetrics: DriverMetrics,
     private readonly geoService: GeoService,
     private readonly driverSubscriptionRepository: DriverSubscriptionRepository,
+    private readonly featureFlagService?: FeatureFlagReader,
+    private readonly commissionWalletService?: Pick<
+      CommissionWalletService,
+      'getAvailableBalanceInTx'
+    >,
+    private readonly platformConfigResolver?: {
+      getRideConfig: () => Promise<{ commissionMinOnlineBalance: number }>;
+    },
+    private readonly commissionService?: {
+      isWalletDeductionEnabled: () => Promise<boolean>;
+      hasAnyActiveRule?: (tx?: TransactionClient) => Promise<boolean>;
+      resolve: (
+        ctx: { cityCode?: string | null; vehicleTypeId?: string | null },
+        tx?: TransactionClient,
+      ) => Promise<{ isEnabled: boolean; commissionRatePct: number }>;
+    },
   ) {}
   async setOnline(
     driverId: string,
@@ -60,22 +80,26 @@ export class StatusService {
       // VEHICLE_MISSING, VEHICLE_INACTIVE, VEHICLE_NOT_VERIFIED,
       // VEHICLE_DOCUMENTS_INCOMPLETE — rather than folding into the driver
       // document error above, so the app can tell the four apart.
-      await this.vehicleEligibilityService.assertOperable(driverId, tx);
+      const vehicle = await this.vehicleEligibilityService.assertOperable(driverId, tx);
       // Last: accepting refuses a driver with no payment model (rides'
       // PAYMENT_MODEL_NOT_SELECTED, spec FR-000), so going online without one only
       // collects offers that must fail.
       if (!driver.paymentModel) {
+        const subEnabled = this.featureFlagService
+          ? await this.featureFlagService.isEnabledReadOnly(
+              REV5_PRICING_FLAGS.SUBSCRIPTION_MODEL_ENABLED,
+            )
+          : true;
         throw new DriverError(
-          'Choose a payment plan (Commission or Subscription) before going online',
+          subEnabled
+            ? 'Choose a payment plan (Commission or Subscription) before going online'
+            : 'Confirm your Pay as you go (Commission) plan before going online',
           'PAYMENT_MODEL_NOT_SELECTED',
           409,
         );
       }
-      // Same rule and code as acceptance (DRIVER_SUBSCRIPTION_REQUIRED): an
-      // expired or unpaid plan can never accept, so it must not go online to
-      // collect offers. Server time decides expiry, not the device's clock.
-      // ponytail: no wallet gate for COMMISSION here — no minimum balance to go
-      // online is defined; dispatch skips drivers whose wallet cannot cover a ride.
+      // Same rule as acceptance for SUBSCRIPTION: an expired or unpaid pass
+      // can never accept, so it must not go online to collect offers.
       if (driver.paymentModel === 'SUBSCRIPTION') {
         const subscription = await this.driverSubscriptionRepository.findActive(driverId, tx);
         if (!subscription?.expiryDate || subscription.expiryDate <= new Date()) {
@@ -85,6 +109,8 @@ export class StatusService {
             409,
           );
         }
+      } else if (driver.paymentModel === 'COMMISSION' && this.commissionWalletService) {
+        await this.assertSufficientCommissionBalance(driverId, vehicle.vehicleTypeId ?? null, tx);
       }
       const shift = await this.shiftRepo.startShift(driverId, tx);
       await this.driverRepo.updateAvailability(driverId, true, tx);
@@ -109,6 +135,46 @@ export class StatusService {
       );
       return onlineStatus;
     });
+  }
+
+  private async assertSufficientCommissionBalance(
+    driverId: string,
+    vehicleTypeId: string | null,
+    tx: TransactionClient,
+  ): Promise<void> {
+    if (!this.commissionWalletService) return;
+    const minOnlineBalance = this.platformConfigResolver
+      ? (await this.platformConfigResolver.getRideConfig()).commissionMinOnlineBalance
+      : paymentConfig.commissionWalletMinOnlineBalance;
+    if (!(minOnlineBalance > 0)) return;
+
+    let requiresBalance = true;
+    if (this.commissionService) {
+      const walletDeductionOn = await this.commissionService.isWalletDeductionEnabled();
+      try {
+        const cfg = await this.commissionService.resolve({ vehicleTypeId }, tx);
+        requiresBalance = cfg.isEnabled && cfg.commissionRatePct > 0;
+      } catch {
+        // When no GLOBAL/GLOBAL_VEHICLE rule matched (e.g. city-only scopes or
+        // unconfigured test harness), still enforce if wallet deduction is ON
+        // or at least one enforced commission rule > 0% is active.
+        requiresBalance =
+          walletDeductionOn ||
+          (this.commissionService.hasAnyActiveRule
+            ? await this.commissionService.hasAnyActiveRule(tx)
+            : false);
+      }
+    }
+    if (!requiresBalance) return;
+
+    const { availableBalance } = await this.commissionWalletService.getAvailableBalanceInTx(
+      driverId,
+      tx,
+    );
+    const available = Number(availableBalance.toString());
+    if (available < minOnlineBalance) {
+      throw new InsufficientCommissionBalanceOnlineError(minOnlineBalance, available);
+    }
   }
   async setOffline(driverId: string, reason = 'DRIVER_REQUESTED'): Promise<DriverOnlineStatus> {
     const status = await this.txManager.execute(async (tx) =>

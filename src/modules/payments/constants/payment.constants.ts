@@ -77,6 +77,11 @@ export const LEDGER_ACCOUNTS = {
   /// from driver wallet GST recovery (G3: Dr DRIVER_COMMISSION_WALLET / Cr DRIVER_GST_RECOVERY_CLEARING).
   /// Mode B rides (recovery OFF) NEVER touch this account.
   DRIVER_GST_RECOVERY_CLEARING: 'DRIVER_GST_RECOVERY_CLEARING',
+  /// Suspense liability (UD-2 option a) holding captured gateway funds that
+  /// failed the validation gate until Finance credits or refunds them.
+  PAYMENT_SUSPENSE: 'PAYMENT_SUSPENSE',
+  /// Clearing account balancing Finance/Admin manual commission-wallet credits.
+  ADMIN_ADJUSTMENT_CLEARING: 'ADMIN_ADJUSTMENT_CLEARING',
 } as const;
 export type LedgerAccount = (typeof LEDGER_ACCOUNTS)[keyof typeof LEDGER_ACCOUNTS];
 export const LEDGER_DIRECTION = {

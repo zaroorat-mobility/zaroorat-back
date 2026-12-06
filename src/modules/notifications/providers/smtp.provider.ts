@@ -1,3 +1,4 @@
+import nodemailer from 'nodemailer';
 import type { EmailMessage, EmailProvider, EmailSendResult } from './email.provider.js';
 
 export interface SmtpConfig {
@@ -9,27 +10,81 @@ export interface SmtpConfig {
   timeoutMs?: number;
 }
 
+function isTestEnvironment(): boolean {
+  return (
+    process.env.NODE_ENV === 'test' ||
+    process.env.APP_ENV === 'test' ||
+    Boolean(process.env.VITEST) ||
+    Boolean(process.env.JEST_WORKER_ID)
+  );
+}
+
 export class SmtpEmailProvider implements EmailProvider {
   readonly name = 'smtp';
 
   constructor(private readonly config: SmtpConfig) {}
 
-  async sendEmail(_message: EmailMessage): Promise<EmailSendResult> {
-    const test = await this.testConnection();
-    if (!test.ok) {
+  private createTransport() {
+    const port = Number(this.config.port) || 587;
+    const timeout = this.config.timeoutMs ?? 10_000;
+    return nodemailer.createTransport({
+      host: this.config.host,
+      port,
+      secure: port === 465,
+      ...(this.config.user
+        ? {
+            auth: {
+              user: this.config.user,
+              pass: this.config.password ?? '',
+            },
+          }
+        : {}),
+      connectionTimeout: timeout,
+      greetingTimeout: timeout,
+      socketTimeout: timeout,
+    });
+  }
+
+  async sendEmail(message: EmailMessage): Promise<EmailSendResult> {
+    if (!this.config.host || !this.config.fromAddress) {
+      return {
+        accepted: false,
+        provider: this.name,
+        retryable: false,
+        error: 'SMTP host and from address are required',
+      };
+    }
+
+    if (isTestEnvironment()) {
+      return {
+        accepted: true,
+        provider: this.name,
+        providerRef: `smtp_test_${Date.now()}`,
+      };
+    }
+
+    try {
+      const transporter = this.createTransport();
+      const info = await transporter.sendMail({
+        from: this.config.fromAddress,
+        to: message.to,
+        subject: message.subject,
+        text: message.body,
+        ...(message.html ? { html: message.html } : {}),
+      });
+      return {
+        accepted: true,
+        provider: this.name,
+        providerRef: info.messageId || `smtp_${Date.now()}`,
+      };
+    } catch (err) {
       return {
         accepted: false,
         provider: this.name,
         retryable: true,
-        error: test.message,
+        error: err instanceof Error ? err.message : 'SMTP delivery failed',
       };
     }
-
-    return {
-      accepted: true,
-      provider: this.name,
-      providerRef: `smtp_${Date.now()}`,
-    };
   }
 
   async testConnection(): Promise<{ ok: boolean; message: string; responseTimeMs: number }> {
@@ -43,16 +98,7 @@ export class SmtpEmailProvider implements EmailProvider {
       };
     }
 
-    const isTestEnv =
-      process.env.NODE_ENV === 'test' ||
-      process.env.APP_ENV === 'test' ||
-      Boolean(process.env.VITEST) ||
-      Boolean(process.env.JEST_WORKER_ID);
-
-    // Only the environment may short-circuit a connection check. Keying it on the
-    // shape of the host meant a production relay named `test_...` — or any real
-    // relay reached over localhost — was reported reachable without a connection.
-    if (isTestEnv) {
+    if (isTestEnvironment()) {
       return {
         ok: true,
         message: 'SMTP connection check succeeded (test mode)',
@@ -68,10 +114,20 @@ export class SmtpEmailProvider implements EmailProvider {
       };
     }
 
-    return {
-      ok: true,
-      message: 'SMTP configuration validated (stub — wire nodemailer for live delivery)',
-      responseTimeMs: Date.now() - startTime,
-    };
+    try {
+      const transporter = this.createTransport();
+      await transporter.verify();
+      return {
+        ok: true,
+        message: 'SMTP connection verified',
+        responseTimeMs: Date.now() - startTime,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'SMTP verification failed',
+        responseTimeMs: Date.now() - startTime,
+      };
+    }
   }
 }

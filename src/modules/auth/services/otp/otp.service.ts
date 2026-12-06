@@ -1,5 +1,7 @@
 import { RedisService } from '@core/cache';
+import { container } from '@core/di';
 import { EventPublisher } from '@core/events';
+import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
 import type { OtpPurpose } from '@core/database/types';
 import type { OtpConfig } from '@config/otp/otp.config';
 import { config } from '@config';
@@ -16,6 +18,7 @@ import {
   type UpdateOutcomeOptions,
 } from '../../repositories/otp.repository';
 import {
+  OtpDisabledError,
   OtpExpiredError,
   OtpInvalidError,
   OtpLockedError,
@@ -64,16 +67,48 @@ export class OtpService {
     private readonly otpConfig: OtpConfig,
     private readonly otpProducer: OtpDeliveryProducer,
   ) {}
+  private async resolveRuntimeOtpConfig() {
+    let dbOtp: {
+      enabled: boolean;
+      codeLength: number;
+      ttlSeconds: number;
+      maxVerifyAttempts: number;
+      lockoutSeconds: number;
+      resendIntervalSeconds: number;
+    } | null = null;
+    try {
+      if (container.hasRegistration('platformConfigResolver')) {
+        dbOtp = await container
+          .resolve<PlatformConfigResolver>('platformConfigResolver')
+          .getOtpConfig();
+      }
+    } catch {
+      // Fall back to boot-time env config when running isolated unit tests without DI/DB
+    }
+    return {
+      enabled: dbOtp?.enabled ?? true,
+      codeLength: dbOtp?.codeLength ?? this.otpConfig.codeLength,
+      ttlSeconds: dbOtp?.ttlSeconds ?? this.otpConfig.ttlSeconds,
+      maxVerifyAttempts: dbOtp?.maxVerifyAttempts ?? this.otpConfig.maxVerifyAttempts,
+      lockoutSeconds: dbOtp?.lockoutSeconds ?? this.otpConfig.lockoutSeconds,
+      resendIntervalSeconds: dbOtp?.resendIntervalSeconds ?? this.otpConfig.resendIntervalSeconds,
+    };
+  }
+
   async send(input: SendOtpInput): Promise<SendOtpResult> {
+    const runtimeCfg = await this.resolveRuntimeOtpConfig();
+    if (!runtimeCfg.enabled) {
+      throw new OtpDisabledError();
+    }
     const { phoneNumber, purpose } = input;
     const challengeId = uuidV7();
-    const otpExpiresAt = Date.now() + this.otpConfig.ttlSeconds * 1000;
+    const otpExpiresAt = Date.now() + runtimeCfg.ttlSeconds * 1000;
     const claim = await this.redisService.otp.claimChallenge(
       purpose,
       phoneNumber,
       { challengeId, otpExpiresAt },
       {
-        cooldownSeconds: this.otpConfig.resendIntervalSeconds,
+        cooldownSeconds: runtimeCfg.resendIntervalSeconds,
         rateLimitScope: this.otpConfig.rateLimits.perPhone.scope,
         limit: this.otpConfig.rateLimits.perPhone.limit,
         windowSeconds: this.otpConfig.rateLimits.perPhone.windowSeconds,
@@ -102,7 +137,7 @@ export class OtpService {
       throw new RateLimitedError(secondary.retryAfterSeconds);
     }
     try {
-      const code = this.otpGenerator.generate();
+      const code = this.otpGenerator.generate(runtimeCfg.codeLength);
       logger.debug(
         {
           ...(shouldLogDevOtp(config.app.environment, process.env.SMS_PROVIDER)
@@ -117,7 +152,7 @@ export class OtpService {
         purpose,
         phoneNumber,
         this.otpHasher.hash(code),
-        this.otpConfig.ttlSeconds,
+        runtimeCfg.ttlSeconds,
       );
       await this.eventPublisher.publish(
         authEvent('auth.otp.requested', { data: { phoneNumber, purpose } }),
@@ -149,18 +184,19 @@ export class OtpService {
     this.otpMetrics.queued({ purpose });
     return {
       challengeId,
-      expiresInSec: this.otpConfig.ttlSeconds,
-      resendAvailableInSec: this.otpConfig.resendIntervalSeconds,
+      expiresInSec: runtimeCfg.ttlSeconds,
+      resendAvailableInSec: runtimeCfg.resendIntervalSeconds,
     };
   }
   async verify(input: VerifyOtpInput): Promise<void> {
+    const runtimeCfg = await this.resolveRuntimeOtpConfig();
     const { phoneNumber, purpose } = input;
     if (await this.otpRateLimiter.isLocked(purpose, phoneNumber)) {
-      throw new OtpLockedError(this.otpConfig.lockoutSeconds);
+      throw new OtpLockedError(runtimeCfg.lockoutSeconds);
     }
-    await this.assertChallengeBelongsToCaller(input);
+    await this.assertChallengeBelongsToCaller(input, runtimeCfg);
     const matched =
-      this.otpValidator.isValidFormat(input.code) &&
+      this.otpValidator.isValidFormat(input.code, runtimeCfg.codeLength) &&
       (await this.redisService.otp.consume(purpose, phoneNumber, this.otpHasher.hash(input.code)));
     if (matched) {
       await this.otpRateLimiter.clearAttempts(purpose, phoneNumber);
@@ -174,7 +210,10 @@ export class OtpService {
       this.otpMetrics.expired({ purpose });
       throw new OtpExpiredError();
     }
-    const { locked } = await this.otpRateLimiter.registerFailedAttempt(purpose, phoneNumber);
+    const { locked } = await this.otpRateLimiter.registerFailedAttempt(purpose, phoneNumber, {
+      maxVerifyAttempts: runtimeCfg.maxVerifyAttempts,
+      lockoutSeconds: runtimeCfg.lockoutSeconds,
+    });
     await this.recordOutcome(input.challengeId, locked ? 'locked' : 'failed', {
       failureReason: locked ? 'locked_out' : 'wrong_code',
     });
@@ -186,12 +225,15 @@ export class OtpService {
     if (locked) {
       await this.notifyLocked(phoneNumber);
       this.otpMetrics.locked({ purpose });
-      throw new OtpLockedError(this.otpConfig.lockoutSeconds);
+      throw new OtpLockedError(runtimeCfg.lockoutSeconds);
     }
     this.otpMetrics.failed({ purpose });
     throw new OtpInvalidError();
   }
-  private async assertChallengeBelongsToCaller(input: VerifyOtpInput): Promise<void> {
+  private async assertChallengeBelongsToCaller(
+    input: VerifyOtpInput,
+    runtimeCfg: { maxVerifyAttempts: number; lockoutSeconds: number },
+  ): Promise<void> {
     if (!input.challengeId) return;
     const challenge = await this.otpRepository.findById(input.challengeId);
     const bound =
@@ -203,6 +245,10 @@ export class OtpService {
     const { locked } = await this.otpRateLimiter.registerFailedAttempt(
       input.purpose,
       input.phoneNumber,
+      {
+        maxVerifyAttempts: runtimeCfg.maxVerifyAttempts,
+        lockoutSeconds: runtimeCfg.lockoutSeconds,
+      },
     );
     await this.eventPublisher.publish(
       authEvent('auth.login.failed', {
@@ -216,7 +262,7 @@ export class OtpService {
     if (locked) {
       await this.notifyLocked(input.phoneNumber);
       this.otpMetrics.locked({ purpose: input.purpose });
-      throw new OtpLockedError(this.otpConfig.lockoutSeconds);
+      throw new OtpLockedError(runtimeCfg.lockoutSeconds);
     }
     this.otpMetrics.failed({ purpose: input.purpose });
     throw new OtpInvalidError();

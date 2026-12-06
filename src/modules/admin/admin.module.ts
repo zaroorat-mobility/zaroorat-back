@@ -24,6 +24,10 @@ import {
   AdminPricingGovernanceService,
   AdminFiscalDocumentController,
   AdminFiscalDocumentService,
+  AdminRentalController,
+  AdminRentalService,
+  AdminOutstationController,
+  AdminOutstationService,
 } from './pricing-management/index.js';
 import {
   promotionsManagementRoutes,
@@ -59,6 +63,8 @@ import {
   AdminPaymentManagementController,
   AdminFinanceController,
   AdminFinanceService,
+  AdminPaymentOpsController,
+  AdminPaymentOpsService,
   DocumentComplianceController,
   DocumentComplianceService,
 } from './payment-management/index.js';
@@ -66,6 +72,7 @@ import {
   staffManagementRoutes,
   AdminStaffController,
   AdminStaffService,
+  StaffInviteService,
 } from './staff-management/index.js';
 import {
   rbacManagementRoutes,
@@ -184,6 +191,10 @@ export function registerAdminModule(container: AwilixContainer): void {
     adminPricingGovernanceController: asClass(AdminPricingGovernanceController).singleton(),
     adminFiscalDocumentService: asClass(AdminFiscalDocumentService).singleton(),
     adminFiscalDocumentController: asClass(AdminFiscalDocumentController).singleton(),
+    adminRentalService: asClass(AdminRentalService).singleton(),
+    adminRentalController: asClass(AdminRentalController).singleton(),
+    adminOutstationService: asClass(AdminOutstationService).singleton(),
+    adminOutstationController: asClass(AdminOutstationController).singleton(),
     adminPromotionService: asClass(AdminPromotionService).singleton(),
     adminCampaignService: asClass(AdminCampaignService).singleton(),
     adminSegmentService: asClass(AdminSegmentService).singleton(),
@@ -205,10 +216,13 @@ export function registerAdminModule(container: AwilixContainer): void {
     adminPaymentManagementController: asClass(AdminPaymentManagementController).singleton(),
     adminFinanceService: asClass(AdminFinanceService).singleton(),
     adminFinanceController: asClass(AdminFinanceController).singleton(),
+    adminPaymentOpsService: asClass(AdminPaymentOpsService).singleton(),
+    adminPaymentOpsController: asClass(AdminPaymentOpsController).singleton(),
     adminDriverMonetizationService: asClass(AdminDriverMonetizationService).singleton(),
     adminDriverMonetizationController: asClass(AdminDriverMonetizationController).singleton(),
     documentComplianceService: asClass(DocumentComplianceService).singleton(),
     documentComplianceController: asClass(DocumentComplianceController).singleton(),
+    staffInviteService: asClass(StaffInviteService).singleton(),
     adminStaffService: asClass(AdminStaffService).singleton(),
     adminStaffController: asClass(AdminStaffController).singleton(),
     adminRbacService: asClass(AdminRbacService).singleton(),

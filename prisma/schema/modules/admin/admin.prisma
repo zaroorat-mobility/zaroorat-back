@@ -268,10 +268,12 @@ model ServiceZone {
   createdAt     DateTime                               @default(now()) @map("created_at")
   updatedAt     DateTime                               @updatedAt @map("updated_at")
 
-  city         City                     @relation(fields: [cityId], references: [id])
-  pricingRules PricingRule[]
-  surgeWindows SurgeWindow[]
-  vehicleTypes ServiceZoneVehicleType[]
+  city               City                     @relation(fields: [cityId], references: [id])
+  pricingRules       PricingRule[]
+  surgeWindows       SurgeWindow[]
+  vehicleTypes        ServiceZoneVehicleType[]
+  rentalPackageFares  RentalPackageFare[]
+  outstationRatePlans OutstationRatePlan[]
 
   @@unique([cityId, code])
   @@index([cityId, zoneType])

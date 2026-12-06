@@ -32,6 +32,12 @@ export class PaymentReviewCaseRepository {
     });
     return count === 1;
   }
+  async findByKindAndPayment(kind: string, providerPaymentId: string, tx?: TransactionClient) {
+    const client = tx ?? this.db.client;
+    return client.paymentReviewCase.findUnique({
+      where: { kind_providerPaymentId: { kind, providerPaymentId } },
+    });
+  }
   async listOpen(limit = 100, tx?: TransactionClient) {
     const client = tx ?? this.db.client;
     return client.paymentReviewCase.findMany({

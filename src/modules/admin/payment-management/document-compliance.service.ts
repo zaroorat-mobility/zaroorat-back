@@ -276,9 +276,9 @@ export class DocumentComplianceService {
       driverName: name,
       mobile: driver.user.phoneNumber,
       onboardedOn: isoDate(driver.approvedAt ?? driver.createdAt),
-      city: driver.profile?.city ?? 'Srinagar',
+      city: driver.profile?.city ?? null,
       totalTrips: driver.totalRides ?? 0,
-      ratingAvg: driver.rating ? Number(driver.rating) : 5.0,
+      ratingAvg: driver.rating != null ? Number(driver.rating) : null,
       drivingExpYears: driver.profile?.drivingExperienceYears ?? 0,
       walletBalance: driver.wallet?.balance ? Number(driver.wallet.balance) : 0,
       vehiclePlate: vehicleInfo?.plate ?? null,
@@ -445,13 +445,31 @@ export class DocumentComplianceService {
 
     const vehicleDoc = await this.client.vehicleDocument.findUnique({ where: { id: documentId } });
     if (vehicleDoc) {
-      const reviewed = await this.client.vehicleDocument.update({
-        where: { id: documentId },
-        data: {
-          verificationStatus: status,
-          rejectionReason: rejectionReason ?? null,
-          ...(status === 'VERIFIED' ? { verifiedAt: new Date(), verifiedBy: actor.actorId } : {}),
-        },
+      const reviewed = await this.client.$transaction(async (tx) => {
+        const updated = await tx.vehicleDocument.update({
+          where: { id: documentId },
+          data: {
+            verificationStatus: status,
+            rejectionReason: rejectionReason ?? null,
+            ...(status === 'VERIFIED'
+              ? { verifiedAt: new Date(), verifiedBy: actor.actorId }
+              : { verifiedAt: null, verifiedBy: null }),
+          },
+        });
+        await recordAdminAction(tx, {
+          ...actor,
+          action: status === 'VERIFIED' ? 'APPROVE' : status === 'REJECTED' ? 'REJECT' : 'UPDATE',
+          entityType: 'vehicle_document',
+          entityId: documentId,
+          summary: `Vehicle document review status set to ${status}`,
+          before: { verificationStatus: vehicleDoc.verificationStatus },
+          after: {
+            verificationStatus: status,
+            ...(rejectionReason ? { rejectionReason } : {}),
+          },
+          result: 'SUCCESS',
+        });
+        return updated;
       });
 
       return {

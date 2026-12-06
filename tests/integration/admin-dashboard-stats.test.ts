@@ -118,8 +118,7 @@ describe('admin dashboard stats (integration)', () => {
       assert.equal(typeof point.earnings, 'number');
       assert.equal(typeof point.platformRevenue, 'number');
       assert.equal(typeof point.rideCommission, 'number');
-      assert.equal(typeof point.subscriptionRevenue, 'number');
-      assert.equal(typeof point.platformFees, 'number');
+      assert.equal(typeof point.gstAmount, 'number');
       assert.equal(typeof point.grossRideValue, 'number');
       assert.equal(typeof point.ridesCount, 'number');
     }
@@ -206,7 +205,7 @@ describe('admin dashboard stats (integration)', () => {
     assert.notEqual(todayBucket.platformRevenue, 500);
   });
 
-  it('Scenario 2: Driver subscription payment (₹199) is recognized as platform subscription revenue', async () => {
+  it('Scenario 2: Driver subscription payment (₹199) is excluded from dashboard revenue', async () => {
     const { authorization } = await loginAdmin();
     const now = new Date();
 
@@ -231,9 +230,8 @@ describe('admin dashboard stats (integration)', () => {
 
     assert.equal(res.statusCode, 200);
     const todayBucket = res.json().earningTrend[res.json().earningTrend.length - 1];
-    assert.equal(todayBucket.subscriptionRevenue, 199);
-    assert.equal(todayBucket.platformRevenue, 199);
-    assert.equal(todayBucket.earnings, 199);
+    assert.equal(todayBucket.platformRevenue, 0);
+    assert.equal(todayBucket.earnings, 0);
   });
 
   it('Scenario 3: Commission wallet recharge (₹500) is a liability and NOT recognized as platform revenue', async () => {
@@ -297,29 +295,27 @@ describe('admin dashboard stats (integration)', () => {
     assert.equal(todayBucket.earnings, 30);
   });
 
-  it('Scenario 5: Refunded subscription reverses recognized subscription revenue', async () => {
+  it('Scenario 5: Refunded GST reverses recognized GST revenue', async () => {
     const { authorization } = await loginAdmin();
     const now = new Date();
 
-    // 1. Subscription paid: CREDIT SUBSCRIPTION_REVENUE 199
     await db().client.paymentLedgerEntry.create({
       data: {
         entryGroup: randomUUID(),
-        account: 'SUBSCRIPTION_REVENUE',
+        account: 'TAX_PAYABLE',
         direction: 'CREDIT',
-        amount: 199,
+        amount: 45,
         currency: 'INR',
         createdAt: now,
       },
     });
 
-    // 2. Subscription refunded: DEBIT SUBSCRIPTION_REVENUE 199
     await db().client.paymentLedgerEntry.create({
       data: {
         entryGroup: randomUUID(),
-        account: 'SUBSCRIPTION_REVENUE',
+        account: 'TAX_PAYABLE',
         direction: 'DEBIT',
-        amount: 199,
+        amount: 45,
         currency: 'INR',
         createdAt: now,
       },
@@ -333,11 +329,11 @@ describe('admin dashboard stats (integration)', () => {
 
     assert.equal(res.statusCode, 200);
     const todayBucket = res.json().earningTrend[res.json().earningTrend.length - 1];
-    assert.equal(todayBucket.subscriptionRevenue, 0);
+    assert.equal(todayBucket.gstAmount, 0);
     assert.equal(todayBucket.platformRevenue, 0);
   });
 
-  it('Scenario 6: Aggregates multiple revenue types (commission + subscription + fee) on the same day', async () => {
+  it('Scenario 6: Aggregates commission and GST on the same day while excluding fees & subscriptions', async () => {
     const { authorization } = await loginAdmin();
     const now = new Date();
 
@@ -348,6 +344,14 @@ describe('admin dashboard stats (integration)', () => {
           account: 'PLATFORM_COMMISSION',
           direction: 'CREDIT',
           amount: 40,
+          currency: 'INR',
+          createdAt: now,
+        },
+        {
+          entryGroup: randomUUID(),
+          account: 'TAX_PAYABLE',
+          direction: 'CREDIT',
+          amount: 12,
           currency: 'INR',
           createdAt: now,
         },
@@ -379,10 +383,9 @@ describe('admin dashboard stats (integration)', () => {
     assert.equal(res.statusCode, 200);
     const todayBucket = res.json().earningTrend[res.json().earningTrend.length - 1];
     assert.equal(todayBucket.rideCommission, 40);
-    assert.equal(todayBucket.subscriptionRevenue, 199);
-    assert.equal(todayBucket.platformFees, 15);
-    assert.equal(todayBucket.platformRevenue, 254);
-    assert.equal(todayBucket.earnings, 254);
+    assert.equal(todayBucket.gstAmount, 12);
+    assert.equal(todayBucket.platformRevenue, 52);
+    assert.equal(todayBucket.earnings, 52);
   });
 
   it('Scenario 7: Accurately separates revenue across multiple calendar days', async () => {
@@ -402,9 +405,9 @@ describe('admin dashboard stats (integration)', () => {
         },
         {
           entryGroup: randomUUID(),
-          account: 'SUBSCRIPTION_REVENUE',
+          account: 'TAX_PAYABLE',
           direction: 'CREDIT',
-          amount: 300,
+          amount: 30,
           currency: 'INR',
           createdAt: today,
         },
@@ -424,10 +427,10 @@ describe('admin dashboard stats (integration)', () => {
 
     assert.equal(yesterdayBucket.platformRevenue, 75);
     assert.equal(yesterdayBucket.rideCommission, 75);
-    assert.equal(yesterdayBucket.subscriptionRevenue, 0);
+    assert.equal(yesterdayBucket.gstAmount, 0);
 
-    assert.equal(todayBucket.platformRevenue, 300);
-    assert.equal(todayBucket.subscriptionRevenue, 300);
+    assert.equal(todayBucket.platformRevenue, 30);
+    assert.equal(todayBucket.gstAmount, 30);
     assert.equal(todayBucket.rideCommission, 0);
   });
 
@@ -485,8 +488,7 @@ describe('admin dashboard stats (integration)', () => {
       assert.equal(point.platformRevenue, 0);
       assert.equal(point.earnings, 0);
       assert.equal(point.rideCommission, 0);
-      assert.equal(point.subscriptionRevenue, 0);
-      assert.equal(point.platformFees, 0);
+      assert.equal(point.gstAmount, 0);
       assert.equal(point.grossRideValue, 0);
       assert.equal(point.ridesCount, 0);
     }

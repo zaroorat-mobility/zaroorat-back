@@ -78,16 +78,21 @@ export async function authPlugin(app: FastifyInstance): Promise<void> {
         }
         if (requiredPermissions.length > 0) {
           let held: string[];
-          try {
-            held = await permissionRepository.findAllowedCodesForUser(auth.userId);
-          } catch (err) {
-            request.log.error({ err }, '[auth] permission lookup failed \u2014 failing closed');
-            return replyAuthError(
-              request,
-              reply,
-              'SERVICE_UNAVAILABLE',
-              'Authorization is temporarily unavailable',
-            );
+          if (auth.permissions) {
+            held = auth.permissions;
+          } else {
+            try {
+              held = await permissionRepository.findAllowedCodesForUser(auth.userId);
+              auth.permissions = held;
+            } catch (err) {
+              request.log.error({ err }, '[auth] permission lookup failed \u2014 failing closed');
+              return replyAuthError(
+                request,
+                reply,
+                'SERVICE_UNAVAILABLE',
+                'Authorization is temporarily unavailable',
+              );
+            }
           }
           if (!requiredPermissions.some((code) => held.includes(code))) {
             return replyAuthError(request, reply, 'FORBIDDEN', 'Insufficient permission');

@@ -14,10 +14,10 @@ import {
 /// at all, so one dropped packet failed a fare quote.
 describe('provider http error classification', () => {
   it('classifies auth failures on 401 and 403 only', () => {
-    assert.equal(new ProviderHttpError('Ola Maps', 401, '').isAuthFailure, true);
-    assert.equal(new ProviderHttpError('Ola Maps', 403, '').isAuthFailure, true);
-    assert.equal(new ProviderHttpError('Ola Maps', 429, '').isAuthFailure, false);
-    assert.equal(new ProviderHttpError('Ola Maps', 500, '').isAuthFailure, false);
+    assert.equal(new ProviderHttpError('Google Maps', 401, '').isAuthFailure, true);
+    assert.equal(new ProviderHttpError('Google Maps', 403, '').isAuthFailure, true);
+    assert.equal(new ProviderHttpError('Google Maps', 429, '').isAuthFailure, false);
+    assert.equal(new ProviderHttpError('Google Maps', 500, '').isAuthFailure, false);
   });
 
   it('classifies quota failures on 429 only', () => {
@@ -26,10 +26,13 @@ describe('provider http error classification', () => {
   });
 
   it('names the provider and status in the message without inventing a body', () => {
-    assert.equal(new ProviderHttpError('Mappls', 502, '').message, 'Mappls API error (502)');
     assert.equal(
-      new ProviderHttpError('Mappls', 502, 'upstream down').message,
-      'Mappls API error (502): upstream down',
+      new ProviderHttpError('Google Maps', 502, '').message,
+      'Google Maps API error (502)',
+    );
+    assert.equal(
+      new ProviderHttpError('Google Maps', 502, 'upstream down').message,
+      'Google Maps API error (502): upstream down',
     );
   });
 
@@ -42,13 +45,13 @@ describe('provider http error classification', () => {
   });
 
   it('retries 5xx, timeouts and transport failures but never 429 or 4xx', () => {
-    assert.equal(isRetryableProviderError(new ProviderHttpError('Ola Maps', 500, '')), true);
-    assert.equal(isRetryableProviderError(new ProviderHttpError('Ola Maps', 503, '')), true);
+    assert.equal(isRetryableProviderError(new ProviderHttpError('Google Maps', 500, '')), true);
+    assert.equal(isRetryableProviderError(new ProviderHttpError('Google Maps', 503, '')), true);
     // Replaying a rate limit inside the backoff window spends the remaining
     // budget faster — that is how a throttle becomes an outage.
-    assert.equal(isRetryableProviderError(new ProviderHttpError('Ola Maps', 429, '')), false);
-    assert.equal(isRetryableProviderError(new ProviderHttpError('Ola Maps', 401, '')), false);
-    assert.equal(isRetryableProviderError(new ProviderHttpError('Ola Maps', 400, '')), false);
+    assert.equal(isRetryableProviderError(new ProviderHttpError('Google Maps', 429, '')), false);
+    assert.equal(isRetryableProviderError(new ProviderHttpError('Google Maps', 401, '')), false);
+    assert.equal(isRetryableProviderError(new ProviderHttpError('Google Maps', 400, '')), false);
     assert.equal(
       isRetryableProviderError(Object.assign(new Error('x'), { name: 'TimeoutError' })),
       true,
@@ -74,7 +77,7 @@ describe('retryIdempotent', () => {
     const result = await retryIdempotent(
       async () => {
         calls++;
-        if (calls < 3) throw new ProviderHttpError('Ola Maps', 503, '');
+        if (calls < 3) throw new ProviderHttpError('Google Maps', 503, '');
         return 'recovered';
       },
       { baseDelayMs: 1 },
@@ -89,7 +92,7 @@ describe('retryIdempotent', () => {
       retryIdempotent(
         async () => {
           calls++;
-          throw new ProviderHttpError('Ola Maps', 503, 'still down');
+          throw new ProviderHttpError('Google Maps', 503, 'still down');
         },
         { attempts: 3, baseDelayMs: 1 },
       ),
@@ -104,7 +107,7 @@ describe('retryIdempotent', () => {
       retryIdempotent(
         async () => {
           calls++;
-          throw new ProviderHttpError('Ola Maps', 401, 'bad key');
+          throw new ProviderHttpError('Google Maps', 401, 'bad key');
         },
         { baseDelayMs: 1 },
       ),

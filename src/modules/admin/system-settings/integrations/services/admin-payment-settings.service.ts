@@ -8,6 +8,7 @@ import { PaymentGatewayResolverService } from '../../../../payments/services/gat
 import {
   PAYMENT_SETTING_KEYS,
   PAYMENT_SETTINGS_CATEGORY,
+  parsePilotDriverIds,
   readDriverCheckoutSettings,
 } from '../constants/integration-settings.constants.js';
 import {
@@ -84,6 +85,12 @@ export class AdminPaymentSettingsService {
       PAYMENT_SETTING_KEYS.RAZORPAY_WEBHOOK_SECRET,
       env.razorpayWebhookSecret,
     );
+    const razorpayPreviousWebhookSecret = readString(
+      PAYMENT_SETTING_KEYS.RAZORPAY_PREVIOUS_WEBHOOK_SECRET,
+      env.razorpayWebhookPreviousSecret,
+    );
+    const razorpayPreviousWebhookSecretExpiresAt =
+      readString(PAYMENT_SETTING_KEYS.RAZORPAY_PREVIOUS_WEBHOOK_SECRET_EXPIRES_AT, '') || null;
 
     const stripeSecretKey = readString(PAYMENT_SETTING_KEYS.STRIPE_SECRET_KEY, env.stripeSecretKey);
     const stripeWebhookSecret = readString(
@@ -108,6 +115,8 @@ export class AdminPaymentSettingsService {
           keyId: maskSecret(razorpayKeyId),
           keySecret: maskSecret(razorpayKeySecret),
           webhookSecret: maskSecret(razorpayWebhookSecret),
+          previousWebhookSecret: maskSecret(razorpayPreviousWebhookSecret),
+          previousWebhookSecretExpiresAt: razorpayPreviousWebhookSecretExpiresAt,
         },
         stripe: {
           enabled: readBool(PAYMENT_SETTING_KEYS.STRIPE_ENABLED, true),
@@ -128,6 +137,9 @@ export class AdminPaymentSettingsService {
           wallet: driverCheckout.methods.wallet,
           card: driverCheckout.methods.card,
         },
+        pilotDriverIds: [
+          ...parsePilotDriverIds(settings.get(PAYMENT_SETTING_KEYS.PILOT_DRIVER_IDS)?.value),
+        ],
       },
     };
   }
@@ -188,6 +200,16 @@ export class AdminPaymentSettingsService {
       secret(PAYMENT_SETTING_KEYS.RAZORPAY_KEY_ID, p.razorpay.keyId);
       secret(PAYMENT_SETTING_KEYS.RAZORPAY_KEY_SECRET, p.razorpay.keySecret);
       secret(PAYMENT_SETTING_KEYS.RAZORPAY_WEBHOOK_SECRET, p.razorpay.webhookSecret);
+      secret(
+        PAYMENT_SETTING_KEYS.RAZORPAY_PREVIOUS_WEBHOOK_SECRET,
+        p.razorpay.previousWebhookSecret,
+      );
+      if (p.razorpay.previousWebhookSecretExpiresAt !== undefined) {
+        plain(
+          PAYMENT_SETTING_KEYS.RAZORPAY_PREVIOUS_WEBHOOK_SECRET_EXPIRES_AT,
+          p.razorpay.previousWebhookSecretExpiresAt ?? '',
+        );
+      }
     }
     if (p?.stripe) {
       if (p.stripe.enabled !== undefined) {
@@ -208,6 +230,9 @@ export class AdminPaymentSettingsService {
       flag(PAYMENT_SETTING_KEYS.METHOD_NETBANKING_ENABLED, d.methods?.netbanking);
       flag(PAYMENT_SETTING_KEYS.METHOD_WALLET_ENABLED, d.methods?.wallet);
       flag(PAYMENT_SETTING_KEYS.METHOD_CARD_ENABLED, d.methods?.card);
+      if (d.pilotDriverIds !== undefined) {
+        plain(PAYMENT_SETTING_KEYS.PILOT_DRIVER_IDS, JSON.stringify(d.pilotDriverIds));
+      }
     }
 
     await saveIntegrationSettings(

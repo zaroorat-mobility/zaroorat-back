@@ -182,12 +182,7 @@ describe('Dashboard realtime bridge', () => {
     });
   }
 
-  const financeEvents = [
-    'ride.completed',
-    'payment.ride.collected',
-    'driver.subscription.payment.completed',
-    'payment.refund.processed',
-  ];
+  const financeEvents = ['ride.completed', 'payment.ride.collected', 'payment.refund.processed'];
   for (const domainEvent of financeEvents) {
     it(`tells only the finance room that ${domainEvent} moved the ledger, with no data`, async () => {
       const world = makeWorld();

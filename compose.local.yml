@@ -110,10 +110,11 @@ services:
           '-e',
           "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
         ]
-      interval: 15s
+      # tsx watch over Windows bind-mounted ./src takes ~45-50s to boot; grant 60s grace window
+      interval: 10s
       timeout: 3s
-      retries: 3
-      start_period: 15s
+      retries: 5
+      start_period: 60s
     restart: unless-stopped
 
   worker:
@@ -150,10 +151,11 @@ services:
           '-e',
           "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
         ]
-      interval: 15s
+      # tsx watch over Windows bind-mounted ./src takes ~45-50s to boot; grant 60s grace window
+      interval: 10s
       timeout: 3s
-      retries: 3
-      start_period: 15s
+      retries: 5
+      start_period: 60s
     restart: unless-stopped
 
 volumes:

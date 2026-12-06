@@ -76,6 +76,13 @@ export const JOB_SCHEDULES: readonly JobSchedule[] = Object.freeze([
   },
   {
     queue: QUEUE_NAMES.PAYMENTS_MAINTENANCE,
+    name: JOB_NAMES.PAYMENT_PROVIDER_SWEEP,
+    // Every ten minutes: overlapping provider `listPayments` catch-up window
+    // so missed/dropped webhooks are applied or held for review.
+    pattern: process.env.PAYMENT_PROVIDER_SWEEP_CRON ?? '*/10 * * * *',
+  },
+  {
+    queue: QUEUE_NAMES.PAYMENTS_MAINTENANCE,
     name: JOB_NAMES.REFUND_RECONCILIATION,
     // A refund with an unknown provider outcome stays PROCESSING; this asks the
     // provider again (same reference, never a second refund) after 5 minutes.
@@ -118,6 +125,13 @@ export const JOB_SCHEDULES: readonly JobSchedule[] = Object.freeze([
     // Every five minutes: expiry gates whether a subscription driver can
     // accept new rides, so this shouldn't lag a paid period's end by much.
     pattern: process.env.SUBSCRIPTION_EXPIRY_CRON ?? '*/5 * * * *',
+  },
+  {
+    queue: QUEUE_NAMES.SUBSCRIPTIONS_MAINTENANCE,
+    name: JOB_NAMES.SUBSCRIPTION_RECONCILIATION,
+    // Every five minutes: activates subscriptions whose payment intent succeeded
+    // if the outbox event was delayed or dropped.
+    pattern: process.env.SUBSCRIPTION_RECONCILIATION_CRON ?? '*/5 * * * *',
   },
   {
     queue: QUEUE_NAMES.NOTIFICATIONS_MAINTENANCE,

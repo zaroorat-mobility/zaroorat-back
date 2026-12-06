@@ -25,6 +25,7 @@ import {
   SettlementService,
   PayoutService,
   WebhookService,
+  PaymentReviewService,
   PaymentService,
   RideCollectionService,
   DebtService,
@@ -47,6 +48,7 @@ import {
   SettlementJob,
   ReconciliationJob,
   PaymentIntentReconciliationJob,
+  ProviderSweepJob,
   RefundReconciliationJob,
   CollectionSweepJob,
   ReceivableWriteOffJob,
@@ -103,6 +105,7 @@ export function registerPaymentsModule(container: AwilixContainer): void {
     settlementService: asClass(SettlementService).singleton(),
     payoutService: asClass(PayoutService).singleton(),
     webhookService: asClass(WebhookService).singleton(),
+    paymentReviewService: asClass(PaymentReviewService).singleton(),
     paymentService: asClass(PaymentService)
       .singleton()
       .inject((c) => ({
@@ -138,6 +141,7 @@ export function registerPaymentsModule(container: AwilixContainer): void {
     receivableWriteOffJob: asClass(ReceivableWriteOffJob).singleton(),
     reconciliationJob: asClass(ReconciliationJob).singleton(),
     paymentIntentReconciliationJob: asClass(PaymentIntentReconciliationJob).singleton(),
+    providerSweepJob: asClass(ProviderSweepJob).singleton(),
     refundReconciliationJob: asClass(RefundReconciliationJob).singleton(),
     intentRepo: aliasTo('intentRepository'),
     ledgerRepo: aliasTo('ledgerRepository'),

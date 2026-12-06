@@ -207,12 +207,6 @@ export const PERMISSION_SEED = [
     description: 'Refund a transaction belonging to another user',
   },
   {
-    code: 'school:read',
-    resource: 'school',
-    action: 'read',
-    description: 'View school mobility configuration',
-  },
-  {
     code: 'campaigns:read',
     resource: 'campaigns',
     action: 'read',
@@ -241,12 +235,6 @@ export const PERMISSION_SEED = [
     resource: 'documents',
     action: 'read',
     description: 'View document-controller expiry and compliance queues',
-  },
-  {
-    code: 'carpooling:read',
-    resource: 'carpooling',
-    action: 'read',
-    description: 'View carpooling rules',
   },
   {
     code: 'audit:read',

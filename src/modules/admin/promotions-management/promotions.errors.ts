@@ -74,3 +74,17 @@ export class BannerNotFoundError extends PromotionsAdminError {
     this.name = 'BannerNotFoundError';
   }
 }
+
+export class CouponNotFoundError extends PromotionsAdminError {
+  constructor(message = 'Coupon was not found') {
+    super(message, 'COUPON_NOT_FOUND', 404);
+    this.name = 'CouponNotFoundError';
+  }
+}
+
+export class CouponConflictError extends PromotionsAdminError {
+  constructor(message: string) {
+    super(message, 'COUPON_CONFLICT', 409);
+    this.name = 'CouponConflictError';
+  }
+}

@@ -222,22 +222,36 @@ describe('admin fare rules (integration)', () => {
     assert.equal(edited.json().data.status, 'inactive');
   });
 
-  /// BD-5 B. `scheduled`, `rental` and `outstation` are no longer creatable:
-  /// nothing in the ride paths passes a `serviceType`, so a rule created for any
-  /// of them was listable, activatable and unreachable by every ride the platform
-  /// prices. Rejecting the write is the point — the previous version of this test
-  /// asserted that such a rule could be created, which was true and useless.
-  it('refuses a service type no ride path can ever select (BD-5)', async () => {
+  /// Phase 1 unlocks `scheduled` alongside `instant`; `rental` and `outstation`
+  /// remain blocked until their booking and billing flows are implemented in Phases 2 & 3.
+  it('allows creating a scheduled fare rule while refusing unimplemented service types', async () => {
     const authHeader = await loginAdmin();
     await ensureCity('SGR', 'Srinagar', 'Jammu & Kashmir');
+
+    const instant = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/fare-rules',
+      headers: authHeader,
+      payload: basePayload({ cityCode: 'SGR', serviceType: 'instant' }),
+    });
+    assert.equal(instant.statusCode, 201, instant.payload);
 
     const scheduled = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/fare-rules',
       headers: authHeader,
-      payload: basePayload({ cityCode: 'SGR', serviceType: 'scheduled' }),
+      payload: basePayload({ cityCode: 'SGR', serviceType: 'scheduled', baseFare: 75 }),
     });
-    assert.equal(scheduled.statusCode, 400, scheduled.payload);
+    assert.equal(scheduled.statusCode, 201, scheduled.payload);
+    assert.equal(scheduled.json().data.serviceType, 'scheduled');
+
+    const rental = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/fare-rules',
+      headers: authHeader,
+      payload: basePayload({ cityCode: 'SGR', serviceType: 'rental' }),
+    });
+    assert.equal(rental.statusCode, 400, rental.payload);
   });
 
   it('creates SGR rules with zone and fee fields', async () => {

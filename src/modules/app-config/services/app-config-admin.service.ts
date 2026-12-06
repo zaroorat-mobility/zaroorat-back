@@ -1,3 +1,4 @@
+import { SOCKET_EVENT, emitPublicInvalidation } from '@modules/realtime/index.js';
 import type { Prisma } from '../../../generated/prisma/index.js';
 import { TransactionManager, type TransactionClient } from '@core/database/TransactionManager.js';
 import {
@@ -276,6 +277,10 @@ export class AppConfigAdminService {
       return { value, version };
     });
     await this.appConfigCache.purgeAll();
+    emitPublicInvalidation(SOCKET_EVENT.APP_BRANDING_UPDATED, {
+      version,
+      timestamp: Date.now(),
+    });
     return { value, version };
   }
 }

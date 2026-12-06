@@ -65,6 +65,16 @@ const SANCTIONED_PUBLIC: ReadonlyMap<string, string> = new Map([
   ['GET /api/v1/vehicle-types', 'Public vehicle catalog for the pre-login fare picker.'],
   ['GET /api/v1/vehicle-types/', 'Same catalog route with a trailing slash.'],
   [
+    'GET /api/v1/rentals/packages',
+    'Public hourly + km rental catalog for the pre-login package picker.',
+  ],
+  ['GET /api/v1/rentals/packages/', 'Same rental catalog route with a trailing slash.'],
+  [
+    'GET /api/v1/outstation/plans',
+    'Public intercity outstation catalog for the pre-login outstation picker.',
+  ],
+  ['GET /api/v1/outstation/plans/', 'Same outstation catalog route with a trailing slash.'],
+  [
     'GET /api/v1/vehicle-types/images/:fileId',
     'Vehicle icons for the catalog. Serves only a VEHICLE_IMAGE file that a vehicle type ' +
       'references (VehicleTypeRepository.isVehicleTypeImage); any other file id is a 404.',

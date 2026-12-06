@@ -37,15 +37,18 @@ export class OtpRateLimiter {
   async registerFailedAttempt(
     purpose: OtpPurpose,
     phoneNumber: string,
+    overrides?: { maxVerifyAttempts?: number; lockoutSeconds?: number },
   ): Promise<FailedAttemptResult> {
     if (rateLimitsBypassed()) return { locked: false };
+    const lockoutSeconds = overrides?.lockoutSeconds ?? this.otpConfig.lockoutSeconds;
+    const maxVerifyAttempts = overrides?.maxVerifyAttempts ?? this.otpConfig.maxVerifyAttempts;
     const count = await this.redisService.otp.incrementAttempts(
       purpose,
       phoneNumber,
-      this.otpConfig.lockoutSeconds,
+      lockoutSeconds,
     );
-    if (count >= this.otpConfig.maxVerifyAttempts) {
-      await this.redisService.otp.lock(purpose, phoneNumber, this.otpConfig.lockoutSeconds);
+    if (count >= maxVerifyAttempts) {
+      await this.redisService.otp.lock(purpose, phoneNumber, lockoutSeconds);
       return { locked: true };
     }
     return { locked: false };

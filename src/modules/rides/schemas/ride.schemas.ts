@@ -37,20 +37,117 @@ export const serviceabilityQuerySchema = z.object({
 /// server had broken. Required here, it is a 400 VALIDATION naming the fields,
 /// like every other required field on these routes.
 
-export const quoteFareSchema = z.object({
-  pickupLat: latitudeSchema,
-  pickupLng: longitudeSchema,
-  dropLat: latitudeSchema,
-  dropLng: longitudeSchema,
-  /// Optional: omit to price every active category in one call (the customer
-  /// app's picker), supply one to price just that category.
-  vehicleTypeId: z.string().uuid().optional(),
-  cityId: z.string().uuid().optional(),
-  promoCode: z.string().max(50).optional(),
-  cityCode: z.string().trim().max(40).optional(),
-  /// Intermediate stops in travel order; the fare prices every leg.
-  stops: stopsSchema.optional(),
-});
+const rideServiceTypeInputSchema = z.enum([
+  'instant',
+  'scheduled',
+  'rental',
+  'outstation',
+  'INSTANT',
+  'SCHEDULED',
+  'RENTAL',
+  'OUTSTATION',
+]);
+
+const outstationTripModeInputSchema = z.enum(['one_way', 'round_trip', 'ONE_WAY', 'ROUND_TRIP']);
+
+const MIN_OUTSTATION_ROUND_TRIP_MS = 2 * 60 * 60 * 1000;
+
+function refineServiceTypeAndDrop(
+  body: {
+    dropLat?: number | undefined;
+    dropLng?: number | undefined;
+    serviceType?: string | undefined;
+    rentalPackageId?: string | undefined;
+    tripMode?: string | undefined;
+    scheduledFor?: Date | undefined;
+    returnAt?: Date | undefined;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if ((body.dropLat === undefined) !== (body.dropLng === undefined)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: [body.dropLat === undefined ? 'dropLat' : 'dropLng'],
+      message: 'dropLat and dropLng must be provided together',
+    });
+  }
+  const normalizedType = body.serviceType?.toUpperCase();
+  const isRental = normalizedType === 'RENTAL' || body.rentalPackageId !== undefined;
+  if (isRental) {
+    if (normalizedType && normalizedType !== 'RENTAL') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['serviceType'],
+        message: 'rentalPackageId is only valid when serviceType is RENTAL',
+      });
+    }
+    if (!body.rentalPackageId) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['rentalPackageId'],
+        message: 'rentalPackageId is required for RENTAL service',
+      });
+    }
+    return;
+  }
+  if (body.dropLat === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['dropLat'], message: 'Required' });
+  }
+  if (body.dropLng === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['dropLng'], message: 'Required' });
+  }
+  const normalizedTripMode = body.tripMode?.toUpperCase();
+  if (normalizedType === 'OUTSTATION') {
+    if (normalizedTripMode === 'ROUND_TRIP') {
+      if (!body.returnAt) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['returnAt'],
+          message: 'returnAt is required for ROUND_TRIP outstation bookings',
+        });
+      } else {
+        const depMs = body.scheduledFor ? body.scheduledFor.getTime() : Date.now();
+        if (body.returnAt.getTime() < depMs + MIN_OUTSTATION_ROUND_TRIP_MS) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['returnAt'],
+            message: 'returnAt must be at least 2 hours after departure',
+          });
+        }
+      }
+    }
+  } else if (body.tripMode !== undefined || body.returnAt !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['serviceType'],
+      message: 'tripMode and returnAt are only supported when serviceType is OUTSTATION',
+    });
+  }
+}
+
+export const quoteFareSchema = z
+  .object({
+    pickupLat: latitudeSchema,
+    pickupLng: longitudeSchema,
+    dropLat: latitudeSchema.optional(),
+    dropLng: longitudeSchema.optional(),
+    destinationAddress: z.string().trim().max(255).optional(),
+    /// Optional: omit to price every active category in one call (the customer
+    /// app's picker), supply one to price just that category.
+    vehicleTypeId: z.string().uuid().optional(),
+    cityId: z.string().uuid().optional(),
+    promoCode: z.string().max(50).optional(),
+    cityCode: z.string().trim().max(40).optional(),
+    /// Optional scheduled pickup time or explicit serviceType (`INSTANT | SCHEDULED | RENTAL | OUTSTATION`).
+    scheduledFor: z.coerce.date().optional(),
+    serviceType: rideServiceTypeInputSchema.optional(),
+    rentalPackageId: z.string().uuid().optional(),
+    tripMode: outstationTripModeInputSchema.optional(),
+    returnAt: z.coerce.date().optional(),
+    /// Intermediate stops in travel order; the fare prices every leg.
+    stops: stopsSchema.optional(),
+  })
+  .superRefine(refineServiceTypeAndDrop);
 export type QuoteFareBody = z.infer<typeof quoteFareSchema>;
 export const FARE_BOOST_AMOUNTS = RIDE_BOOST_AMOUNTS;
 export const rideBoostAmountSchema = z.coerce
@@ -68,11 +165,8 @@ export const createRideRequestSchema = z
     pickupLat: latitudeSchema,
     pickupLng: longitudeSchema,
     pickupAddress: z.string().max(255).optional(),
-    // Required for the same reason as on `quoteFareSchema`: booking priced the
-    // ride through the same `calculateFareQuote`, so a request without a drop was
-    // a 500 too. `dropAddress` stays optional — a label is not a location.
-    dropLat: latitudeSchema,
-    dropLng: longitudeSchema,
+    dropLat: latitudeSchema.optional(),
+    dropLng: longitudeSchema.optional(),
     dropAddress: z.string().max(255).optional(),
     /// D1. WALLET is not accepted for a new ride — see NEW_RIDE_PAYMENT_METHODS.
     paymentMethod: z.enum(NEW_RIDE_PAYMENT_METHODS).optional(),
@@ -85,6 +179,10 @@ export const createRideRequestSchema = z
     /// ISO-8601. The lead-time rule lives in the service so it is enforced
     /// against the server clock, not the one that parsed the body.
     scheduledFor: z.coerce.date().optional(),
+    serviceType: rideServiceTypeInputSchema.optional(),
+    rentalPackageId: z.string().uuid().optional(),
+    tripMode: outstationTripModeInputSchema.optional(),
+    returnAt: z.coerce.date().optional(),
     boostAmount: rideBoostAmountSchema.optional(),
     /// Phase 1 (M-01). Optional persisted quote ID to lock the displayed fare.
     quoteId: z.string().uuid().optional(),
@@ -92,6 +190,7 @@ export const createRideRequestSchema = z
     expectedFare: z.number().finite().nonnegative().optional(),
   })
   .superRefine((body, ctx) => {
+    refineServiceTypeAndDrop(body, ctx);
     if ((body.passengerName === undefined) !== (body.passengerPhone === undefined)) {
       ctx.addIssue({
         code: 'custom',

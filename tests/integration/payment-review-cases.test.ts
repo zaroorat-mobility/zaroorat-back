@@ -169,7 +169,19 @@ describe('payment review cases (integration)', () => {
       assert.equal(cases[0]!.expectedAmount?.toFixed(2), '500.00');
       assert.equal(cases[0]!.observedAmount.toFixed(2), '499.99');
       const evidence = cases[0]!.evidence as Record<string, unknown>;
-      assert.equal(evidence.ledger, 'NOT_POSTED_UD2_OPEN', 'the case reports the ledger gap');
+      assert.equal(
+        evidence.ledger,
+        'POSTED_PAYMENT_SUSPENSE',
+        'the case posts balance into PAYMENT_SUSPENSE',
+      );
+      const suspenseEntries = await db().client.paymentLedgerEntry.findMany({
+        where: { referenceType: 'PAYMENT_REVIEW_CASE', referenceId: cases[0]!.id },
+      });
+      assert.equal(
+        suspenseEntries.length,
+        2,
+        'balanced Dr GATEWAY_CLEARING / Cr PAYMENT_SUSPENSE entries',
+      );
       for (const pii of ['email', 'contact', 'vpa', 'card']) assert.ok(!(pii in evidence));
 
       await assertNoMoneyMoved(intentId);

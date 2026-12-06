@@ -281,12 +281,29 @@ describe('admin operations support tickets (integration)', () => {
 
     assert.equal(msgRes.statusCode, 201, msgRes.payload);
     const updated = msgRes.json().data;
+    assert.equal(updated.status, 'WAITING_CUSTOMER');
     assert.equal(updated.messages.length, 2);
     assert.equal(
       updated.messages[1].body,
       'We are investigating this incident with the driver partner.',
     );
     assert.equal(updated.messages[1].isInternal, false);
+
+    const internalRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/admin/operations/tickets/${fixture.ticket.id}/messages`,
+      headers: { authorization: authHeader.authorization },
+      payload: {
+        body: 'Called driver to verify fare dispute.',
+        isInternal: true,
+        authorType: 'AGENT',
+      },
+    });
+    assert.equal(internalRes.statusCode, 201, internalRes.payload);
+    const afterInternal = internalRes.json().data;
+    assert.equal(afterInternal.status, 'WAITING_CUSTOMER');
+    assert.equal(afterInternal.messages.length, 3);
+    assert.equal(afterInternal.messages[2].isInternal, true);
   });
 
   it('resolves a ticket with resolution notes', async () => {

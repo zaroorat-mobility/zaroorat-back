@@ -26,7 +26,7 @@ export class AppConfigController {
 
     const data = await this.appConfigService.getPublicBundle(query.app, query.locale);
     reply.header('ETag', etagForVersion(data.version));
-    reply.header('Cache-Control', 'public, max-age=300');
+    reply.header('Cache-Control', 'no-cache, must-revalidate');
     reply.send({ data });
   }
 

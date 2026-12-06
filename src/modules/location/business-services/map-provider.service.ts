@@ -19,13 +19,9 @@ import {
 import type { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import type { RedisService } from '@core/cache';
 import { GoogleMapsProvider } from '../providers/google-maps.provider.js';
-import { MapplsProvider } from '../providers/mappls.provider.js';
-import {
-  buildMapplsProviderConfig,
-  resolveMapCredential,
-} from '../../../integrations/mappls/mappls-credentials.util.js';
 import { isTimeoutError, ProviderHttpError } from '../../../integrations/provider-http-error.js';
 import type { MapCapability, MapResultMeta } from '../types/map-capabilities.types.js';
+import { resolveMapCredential } from '@modules/admin/system-settings/map/constants/map-settings.constants.js';
 import type { MapProviderName } from '@modules/admin/system-settings/map/types/map-settings.types.js';
 import {
   buildMapSettingsFromEnv,
@@ -52,6 +48,7 @@ function attachMeta<T extends { providerName: string; meta?: MapResultMeta }>(
 export class MapProviderService {
   private readonly staticProviders: MapProvider[];
   private readonly registry: Record<string, MapProvider>;
+  private readonly providerCredentials: Record<string, string> = {};
   private readonly systemSettingService?: SystemSettingService | undefined;
   private readonly redisService?: RedisService | undefined;
 
@@ -83,7 +80,7 @@ export class MapProviderService {
         const cachedJson = await redis.provider.client.get(CACHE_KEY);
         if (cachedJson) {
           const cached = JSON.parse(cachedJson) as CachedMapSettings;
-          if (cached.primaryProvider) return cached;
+          if (cached.primaryProvider === 'google') return cached;
           await redis.provider.client.del(CACHE_KEY);
         }
       } catch (err) {
@@ -107,13 +104,7 @@ export class MapProviderService {
     }
   }
 
-  /// The single active provider, as a one-element list.
-  ///
-  /// Every capability call resolves its primary through here, so this stays the
-  /// one seam that decides which provider serves a request. It was briefly a
-  /// parallel path that nothing called, which meant the resilience tests stubbed
-  /// it, the real provider ran anyway, and a provider outage that should have
-  /// surfaced as a 503 quietly returned a route.
+  /// Resolves the active Google Maps provider.
   async resolveProviderChain(): Promise<MapProvider[]> {
     const policy = await this.resolvePolicy();
     const provider = this.buildProvider(policy.primaryProvider, policy);
@@ -121,30 +112,33 @@ export class MapProviderService {
   }
 
   private buildProvider(name: MapProviderName, policy: CachedMapSettings): MapProvider | null {
-    let provider = this.registry[name];
-    if (provider?.isConfigured()) return provider;
+    const existing = this.registry[name];
 
-    if (name === 'google') {
-      const apiKey = resolveMapCredential(policy.keys?.googleKey, process.env.GOOGLE_MAPS_API_KEY);
-      if (apiKey) {
-        const baseUrl = policy.baseUrls?.googleUrl || process.env.GOOGLE_MAPS_BASE_URL;
-        provider = new GoogleMapsProvider({ apiKey, ...(baseUrl ? { baseUrl } : {}) });
-        this.registry['google'] = provider;
-      }
-    } else if (name === 'mappls') {
-      const config = buildMapplsProviderConfig({
-        ...(policy.keys?.mapplsRestKey ? { restApiKey: policy.keys.mapplsRestKey } : {}),
-        ...(policy.keys?.mapplsId ? { clientId: policy.keys.mapplsId } : {}),
-        ...(policy.keys?.mapplsSecret ? { clientSecret: policy.keys.mapplsSecret } : {}),
-        ...(policy.baseUrls?.mapplsUrl ? { baseUrl: policy.baseUrls.mapplsUrl } : {}),
-      });
-      if (config) {
-        provider = new MapplsProvider(config);
-        this.registry['mappls'] = provider;
-      }
+    // Unit tests without DB settings pass prebuilt providers via providersRegistry
+    // with `policy.keys` undefined — keep those static providers untouched.
+    if (!policy.keys) {
+      return existing?.isConfigured() ? existing : null;
     }
 
-    return provider?.isConfigured() ? provider : null;
+    if (name === 'google') {
+      const apiKey = resolveMapCredential(policy.keys.googleKey, process.env.GOOGLE_MAPS_API_KEY);
+      if (!apiKey) {
+        delete this.registry['google'];
+        delete this.providerCredentials['google'];
+        return null;
+      }
+      const baseUrl = policy.baseUrls?.googleUrl || process.env.GOOGLE_MAPS_BASE_URL || '';
+      const signature = `${apiKey}|${baseUrl}`;
+      if (existing?.isConfigured() && this.providerCredentials['google'] === signature) {
+        return existing;
+      }
+      const provider = new GoogleMapsProvider({ apiKey, ...(baseUrl ? { baseUrl } : {}) });
+      this.registry['google'] = provider;
+      this.providerCredentials['google'] = signature;
+      return provider;
+    }
+
+    return existing?.isConfigured() ? existing : null;
   }
 
   private async providerForCapability(
@@ -179,15 +173,6 @@ export class MapProviderService {
     };
   }
 
-  /// Turn a provider failure into the narrowest error that describes it.
-  ///
-  /// Everything used to collapse into `RoutingProviderUnavailableError` (503),
-  /// so a revoked key, an exhausted quota and a real outage were the same event
-  /// to anyone reading logs or dashboards — and `MapProviderAuthError` /
-  /// `MapProviderQuotaError` / `MapProviderTimeoutError` were declared but never
-  /// thrown. The distinction decides the response: a quota failure is 429 and
-  /// worth retrying later, an auth failure is 502 and needs an operator, and only
-  /// an unclassifiable failure is a 503.
   private classifyProviderError(err: unknown): never {
     if (err instanceof MapProviderAuthError || err instanceof MapProviderQuotaError) throw err;
     if (err instanceof MapProviderTimeoutError) throw err;
@@ -201,7 +186,7 @@ export class MapProviderService {
       if (err.isAuthFailure) {
         throw new MapProviderAuthError(
           `${err.provider} rejected the configured credential (${err.status}). ` +
-            'Check the key in Admin → Settings → Maps.',
+            'Check the key in Admin → Maps.',
         );
       }
       if (err.isQuotaFailure) {
@@ -219,13 +204,6 @@ export class MapProviderService {
     throw new RoutingProviderUnavailableError();
   }
 
-  /// Run one capability call against the single active provider.
-  ///
-  /// This was `withFallback`, iterating `[primary, ...fallbacks]`. The fallback
-  /// list was always empty — see `MapPolicySettings` — so the loop only ever ran
-  /// once, while reading like failover the platform did not have. A provider
-  /// failure is now classified and raised immediately rather than being swallowed
-  /// into a retry against nothing.
   private async withProvider<T extends { providerName: string }>(
     capability: MapCapability,
     pinnedProvider: MapProviderName | undefined,
@@ -264,12 +242,6 @@ export class MapProviderService {
       return { status: 'no_drivers', cells: [], providerName: 'none' };
     }
 
-    // A provider outage raises 503 rather than substituting straight-line
-    // distances. The degraded branch that used to live here returned a haversine
-    // matrix labelled `internal_haversine`; the one internal caller
-    // (`RideRequestService`) accepts only `status === 'ok'`, so it was never used
-    // for a driver ETA, and on the public route-matrix endpoint it served
-    // fabricated distances under a 200.
     return this.withProvider('route_matrix', pinnedProvider, (provider) =>
       provider.getDistanceMatrix(origins, destinations),
     );
@@ -311,8 +283,6 @@ export class MapProviderService {
     });
   }
 
-  /// Pinned to the provider that produced the place id: an id from one provider
-  /// means nothing to another.
   async getPlaceDetails(
     placeId: string,
     providerName: MapProviderName,

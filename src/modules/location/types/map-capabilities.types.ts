@@ -25,14 +25,6 @@ export const DEFAULT_PROVIDER_CAPABILITIES: Record<MapProviderName, readonly Map
     MAP_CAPABILITY.ROUTE_MATRIX,
     MAP_CAPABILITY.SNAP_TO_ROAD,
   ],
-  mappls: [
-    MAP_CAPABILITY.AUTOCOMPLETE,
-    MAP_CAPABILITY.GEOCODE,
-    MAP_CAPABILITY.REVERSE_GEOCODE,
-    MAP_CAPABILITY.ROUTE,
-    MAP_CAPABILITY.ROUTE_MATRIX,
-    MAP_CAPABILITY.SNAP_TO_ROAD,
-  ],
 };
 
 export interface MapProviderAttribution {
@@ -54,15 +46,7 @@ export interface MapResultMeta {
   provenance: string;
 }
 
-/// Exactly one provider serves every capability.
-///
-/// There used to be `fallbackEnabled` and `fallbackByCapability` here, driving a
-/// candidate chain in `MapProviderService`. It could never run: the admin
-/// validator refused to enable any provider other than the primary, and
-/// `resolveMapPolicyFromSettings` returned `enabledProviders: [primary]`, so the
-/// chain filtered to empty on every path. It read as outage protection that did
-/// not exist. If real failover is wanted later, it needs a policy that can
-/// enable a second provider — not this.
+/// Google Maps serves every capability.
 export interface MapPolicySettings {
   primaryProvider: MapProviderName;
   enabledProviders: MapProviderName[];

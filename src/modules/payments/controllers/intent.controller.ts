@@ -1,5 +1,5 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { assertOwnerOrStaff, callerId, ForbiddenResourceError } from '@core/auth';
+import { assertOwnerOrStaff, callerId, callerIsStaff, ForbiddenResourceError } from '@core/auth';
 import { PaymentNotFoundError } from '../errors/payment.errors.js';
 import { PaymentService } from '../services/payment.service.js';
 import type { CheckoutCallback } from '../services/intent/intent.service.js';
@@ -22,7 +22,8 @@ export class IntentController {
       idempotencyKey,
       { intentId },
       async () => {
-        const intent = await this.paymentService.intent.confirmIntent(intentId, 'STAFF_CONFIRM');
+        const path = callerIsStaff(req) ? 'STAFF_CONFIRM' : 'VERIFY';
+        const intent = await this.paymentService.intent.confirmIntent(intentId, path);
         return {
           id: intent.id,
           userId: intent.userId,

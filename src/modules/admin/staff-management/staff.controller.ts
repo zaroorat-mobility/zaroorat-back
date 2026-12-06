@@ -8,8 +8,29 @@ import {
   updateStaffBodySchema,
 } from './staff.schemas.js';
 
+function extractPortalBaseUrl(req: FastifyRequest): string | undefined {
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.trim()) {
+    return originHeader.trim();
+  }
+  const refererHeader = req.headers.referer;
+  if (typeof refererHeader === 'string' && refererHeader.trim()) {
+    try {
+      return new URL(refererHeader).origin;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 export class AdminStaffController {
   constructor(private readonly adminStaffService: AdminStaffService) {}
+
+  async listRoles(_req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const roles = await this.adminStaffService.listAssignableRoles();
+    reply.send({ data: roles });
+  }
 
   async list(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const query = listStaffQuerySchema.parse(req.query);
@@ -25,8 +46,22 @@ export class AdminStaffController {
 
   async create(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const body = createStaffBodySchema.parse(req.body);
-    const user = await this.adminStaffService.create(body, auditActor(req));
-    reply.status(201).send({ data: user });
+    const { notification, ...user } = await this.adminStaffService.create(
+      body,
+      auditActor(req),
+      extractPortalBaseUrl(req),
+    );
+    reply.status(201).send({ data: user, ...(notification ? { notification } : {}) });
+  }
+
+  async resendInvite(req: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const { id } = staffIdParamSchema.parse(req.params);
+    const notification = await this.adminStaffService.resendInvite(
+      id,
+      auditActor(req),
+      extractPortalBaseUrl(req),
+    );
+    reply.send({ data: notification });
   }
 
   async update(req: FastifyRequest, reply: FastifyReply): Promise<void> {

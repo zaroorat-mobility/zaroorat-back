@@ -100,6 +100,27 @@ export class VehicleDocumentService {
         );
       }
 
+      if (input.documentType === 'VEHICLE_PHOTOS') {
+        const photoFiles = await tx.file.findMany({
+          where: {
+            id: { in: [input.fileId, ...(input.backFileId ? [input.backFileId] : [])] },
+          },
+          select: { contentType: true, fileName: true },
+        });
+        for (const photo of photoFiles) {
+          if (
+            photo.contentType?.toLowerCase().includes('pdf') ||
+            photo.fileName?.toLowerCase().endsWith('.pdf')
+          ) {
+            throw new VehicleError(
+              'Vehicle photos must be JPG, PNG, or WEBP images (PDF is not allowed)',
+              'INVALID_VEHICLE_PHOTO_FORMAT',
+              422,
+            );
+          }
+        }
+      }
+
       const created = await this.vehicleDocumentRepository.upsertDocument(
         {
           vehicleId: input.vehicleId,

@@ -40,6 +40,12 @@ export interface ProviderPayment {
   status: ProviderPaymentStatus;
   method: string | null;
   createdAt: Date | null;
+  /// Provider-reported fee & tax on fee in integer minor units (paise).
+  feePaise?: number | null;
+  taxPaise?: number | null;
+  /// Failure diagnostics reported by the gateway on failed attempts.
+  errorCode?: string | null;
+  errorDescription?: string | null;
 }
 /// Every payment on one order, reduced by the selection rules of contract §2:
 /// the first capture is the candidate; further captures go to review.

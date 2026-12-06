@@ -79,6 +79,29 @@ export class RideDispatchRepository {
       include: {
         request: {
           include: {
+            rentalPackage: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                durationMinutes: true,
+                includedKm: true,
+              },
+            },
+            outstationRatePlan: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                minDailyKm: true,
+                minOneWayKm: true,
+                driverAllowancePerDay: true,
+                oneWayDriverAllowance: true,
+                nightHaltAllowance: true,
+                tollIncluded: true,
+                statePermitNote: true,
+              },
+            },
             stops: {
               select: { sequence: true, lat: true, lng: true, address: true },
               orderBy: { sequence: 'asc' },

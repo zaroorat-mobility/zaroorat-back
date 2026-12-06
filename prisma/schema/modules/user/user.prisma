@@ -1,5 +1,6 @@
 model User {
   id              String     @id @default(uuid(7)) @db.Uuid
+  customerCode    String?    @unique @map("customer_code")
   phoneNumber     String     @map("phone_number") // E.164 (+91…); active-uniqueness is PARTIAL (doc 03 §4)
   email           String?    @unique // reserved (OD-7), nullable
   passwordHash    String?    @map("password_hash") // reserved (OD-7), nullable

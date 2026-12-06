@@ -20,6 +20,13 @@ export class SubscriptionPlanRepository {
     });
   }
 
+  async listAll(tx?: TransactionClient): Promise<SubscriptionPlan[]> {
+    const client = tx ?? this.db.client;
+    return client.subscriptionPlan.findMany({
+      orderBy: [{ status: 'asc' }, { price: 'asc' }],
+    });
+  }
+
   async create(
     data: { name: string; billingPeriod: string; price: Decimal; currency?: string },
     tx?: TransactionClient,
@@ -32,6 +39,28 @@ export class SubscriptionPlanRepository {
         price: data.price,
         currency: data.currency ?? 'INR',
         status: 'ACTIVE',
+      },
+    });
+  }
+
+  async update(
+    id: string,
+    data: {
+      name?: string;
+      billingPeriod?: string;
+      price?: Decimal;
+      status?: 'ACTIVE' | 'INACTIVE';
+    },
+    tx?: TransactionClient,
+  ): Promise<SubscriptionPlan> {
+    const client = tx ?? this.db.client;
+    return client.subscriptionPlan.update({
+      where: { id },
+      data: {
+        ...(data.name !== undefined ? { name: data.name } : {}),
+        ...(data.billingPeriod !== undefined ? { billingPeriod: data.billingPeriod } : {}),
+        ...(data.price !== undefined ? { price: data.price } : {}),
+        ...(data.status !== undefined ? { status: data.status } : {}),
       },
     });
   }

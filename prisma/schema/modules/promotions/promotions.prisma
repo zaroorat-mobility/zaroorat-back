@@ -12,6 +12,7 @@ model Promotion {
   applicableCity        String?  @map("applicable_city")
   applicableVehicleType String?  @map("applicable_vehicle_type") @db.Uuid
   firstRideOnly         Boolean  @default(false) @map("first_ride_only")
+  maxEligibleRides      Int?     @map("max_eligible_rides")
   usageLimitTotal       Int?     @map("usage_limit_total")
   usageLimitPerUser     Int?     @map("usage_limit_per_user")
   usedCount             Int      @default(0) @map("used_count")

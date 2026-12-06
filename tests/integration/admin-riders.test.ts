@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 
 import { bootApp, db, loginAs, resetState } from './helpers/harness.js';
-import { grantRole } from './helpers/fixtures.js';
+import {
+  grantRole,
+  makeDriver,
+  makeRide,
+  makeRideRequest,
+  makeVehicle,
+  vehicleTypeIdByCode,
+} from './helpers/fixtures.js';
 import { hashPassword } from '../../src/modules/auth/utils/password.js';
 
 const ADMIN_PHONE = '+919876542001';
@@ -94,6 +102,8 @@ describe('admin riders (integration)', () => {
     assert.equal(match.walletBalance, 250);
     assert.equal(match.emergencyContacts.length, 1);
 
+    assert.ok(listBody.counts && typeof listBody.counts.all === 'number');
+    assert.ok(listBody.cohortLtv && typeof listBody.cohortLtv.totalGmv === 'number');
     const detail = await app.inject({
       method: 'GET',
       url: `/api/v1/admin/riders/${rider.userId}`,
@@ -103,6 +113,7 @@ describe('admin riders (integration)', () => {
     const riderDetail = detail.json().data;
     assert.equal(riderDetail.id, rider.userId);
     assert.equal(riderDetail.fullName, 'Aamina Jan');
+    assert.equal(riderDetail.languageCode, undefined);
     assert.ok(Array.isArray(riderDetail.rideHistory));
     assert.ok(Array.isArray(riderDetail.ledger));
     assert.ok(Array.isArray(riderDetail.timeline));
@@ -194,5 +205,238 @@ describe('admin riders (integration)', () => {
       headers: admin.authHeader,
     });
     assert.equal(missing.statusCode, 404);
+  });
+
+  it('CUST-01: calculates customer totalGmv, commission, and separated gst with IST date filters', async () => {
+    const admin = await loginStaff(ADMIN_PHONE, 'system_admin');
+    const rider = await seedRider();
+    const driverUser = await loginAs(app, '+919876542088');
+    const driverId = await makeDriver(driverUser.userId);
+    const vTypeId = await vehicleTypeIdByCode('AUTO');
+    const vId = await makeVehicle(vTypeId);
+
+    const day1 = new Date('2026-10-10T10:00:00.000Z');
+    const day2 = new Date('2026-10-20T10:00:00.000Z');
+
+    const req1 = await makeRideRequest(rider.userId, vTypeId);
+    const ride1 = await makeRide({
+      requestId: req1,
+      customerId: rider.userId,
+      driverId,
+      vehicleId: vId,
+      vehicleTypeId: vTypeId,
+      status: 'COMPLETED',
+    });
+    await db().client.$executeRaw`
+      UPDATE "rides" SET "completed_at" = ${day1} WHERE "id" = ${ride1}::uuid
+    `;
+    await db().client.rideFare.create({
+      data: {
+        rideId: ride1,
+        currency: 'INR',
+        baseFare: 100,
+        distanceFare: 300,
+        timeFare: 100,
+        subtotal: 500,
+        taxAmount: 25,
+        totalFare: 500,
+        driverEarning: 425,
+        platformCommission: 50,
+      },
+    });
+    await db().client.paymentLedgerEntry.createMany({
+      data: [
+        {
+          entryGroup: randomUUID(),
+          account: 'PLATFORM_COMMISSION',
+          direction: 'CREDIT',
+          amount: 50,
+          referenceType: 'RIDE',
+          referenceId: ride1,
+          createdAt: day1,
+        },
+        {
+          entryGroup: randomUUID(),
+          account: 'TAX_PAYABLE',
+          direction: 'CREDIT',
+          amount: 25,
+          referenceType: 'RIDE',
+          referenceId: ride1,
+          createdAt: day1,
+        },
+      ],
+    });
+
+    const req2 = await makeRideRequest(rider.userId, vTypeId);
+    const ride2 = await makeRide({
+      requestId: req2,
+      customerId: rider.userId,
+      driverId,
+      vehicleId: vId,
+      vehicleTypeId: vTypeId,
+      status: 'COMPLETED',
+    });
+    await db().client.$executeRaw`
+      UPDATE "rides" SET "completed_at" = ${day2} WHERE "id" = ${ride2}::uuid
+    `;
+    await db().client.rideFare.create({
+      data: {
+        rideId: ride2,
+        currency: 'INR',
+        baseFare: 100,
+        distanceFare: 150,
+        timeFare: 50,
+        subtotal: 300,
+        taxAmount: 15,
+        totalFare: 300,
+        driverEarning: 255,
+        platformCommission: 30,
+      },
+    });
+    await db().client.paymentLedgerEntry.create({
+      data: {
+        entryGroup: randomUUID(),
+        account: 'PLATFORM_COMMISSION',
+        direction: 'CREDIT',
+        amount: 30,
+        referenceType: 'RIDE',
+        referenceId: ride2,
+        createdAt: day2,
+      },
+    });
+
+    const listed = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/riders',
+      headers: admin.authHeader,
+    });
+    assert.equal(listed.statusCode, 200, listed.payload);
+    const listedMatch = listed.json().data.find((r: { id: string }) => r.id === rider.userId);
+    assert.deepEqual(listedMatch.ltv, {
+      totalGmv: 800,
+      commission: 80,
+      gst: 40,
+      completedRides: 2,
+      currency: 'INR',
+      reportingTimeZone: 'Asia/Kolkata',
+    });
+
+    const filtered = await app.inject({
+      method: 'GET',
+      url: `/api/v1/admin/riders/${rider.userId}?startDate=2026-10-15&endDate=2026-10-25`,
+      headers: admin.authHeader,
+    });
+    assert.equal(filtered.statusCode, 200, filtered.payload);
+    assert.deepEqual(filtered.json().data.ltv, {
+      totalGmv: 300,
+      commission: 30,
+      gst: 15,
+      completedRides: 1,
+      currency: 'INR',
+      reportingTimeZone: 'Asia/Kolkata',
+      startDate: '2026-10-15',
+      endDate: '2026-10-25',
+    });
+
+    const badRange = await app.inject({
+      method: 'GET',
+      url: `/api/v1/admin/riders/${rider.userId}?startDate=2026-10-25&endDate=2026-10-15`,
+      headers: admin.authHeader,
+    });
+    assert.equal(badRange.statusCode, 400);
+  });
+
+  it('serves overview aggregates and deletion requests including ERASED rows with RBAC', async () => {
+    const admin = await loginStaff(ADMIN_PHONE, 'system_admin');
+    const riderPending = await seedRider();
+    const riderErased = await loginAs(app, '+919876542077');
+
+    await db().client.userProfile.upsert({
+      where: { userId: riderErased.userId },
+      create: { userId: riderErased.userId, firstName: 'Erased', lastName: 'User' },
+      update: { firstName: 'Erased', lastName: 'User' },
+    });
+
+    const now = new Date();
+    const future = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+    await db().client.accountDeletionRequest.create({
+      data: {
+        userId: riderPending.userId,
+        status: 'PENDING',
+        requestedAt: now,
+        scheduledFor: future,
+      },
+    });
+    await db().client.accountDeletionRequest.create({
+      data: {
+        userId: riderErased.userId,
+        status: 'ERASED',
+        requestedAt: new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000),
+        scheduledFor: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+        erasedAt: now,
+      },
+    });
+    await db().client.user.update({
+      where: { id: riderErased.userId },
+      data: { deletedAt: now },
+    });
+
+    const overview = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/riders/overview',
+      headers: admin.authHeader,
+    });
+    assert.equal(overview.statusCode, 200, overview.payload);
+    const overviewBody = overview.json().data;
+    assert.equal(overviewBody.counts.pendingDeletionRequests, 1);
+    assert.ok(overviewBody.counts.totalCustomers >= 1);
+    assert.ok(Array.isArray(overviewBody.recentCustomers));
+    assert.ok(
+      overviewBody.upcomingDeletions.some(
+        (d: { userId: string; status: string }) =>
+          d.userId === riderPending.userId && d.status === 'PENDING',
+      ),
+    );
+
+    const allDeletions = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/riders/deletion-requests',
+      headers: admin.authHeader,
+    });
+    assert.equal(allDeletions.statusCode, 200, allDeletions.payload);
+    const delBody = allDeletions.json();
+    assert.equal(delBody.counts.pending, 1);
+    assert.equal(delBody.counts.erased, 1);
+    assert.ok(
+      delBody.data.some(
+        (d: { userId: string; status: string }) =>
+          d.userId === riderErased.userId && d.status === 'ERASED',
+      ),
+      'Expected ERASED deletion request to remain visible when users.deletedAt is set',
+    );
+
+    const pendingOnly = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/riders/deletion-requests?status=PENDING',
+      headers: admin.authHeader,
+    });
+    assert.equal(pendingOnly.statusCode, 200, pendingOnly.payload);
+    assert.equal(pendingOnly.json().data.length, 1);
+    assert.equal(pendingOnly.json().data[0].userId, riderPending.userId);
+
+    const customer = await loginAs(app, '+919876542066');
+    const forbiddenOverview = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/riders/overview',
+      headers: customer.authHeader,
+    });
+    assert.equal(forbiddenOverview.statusCode, 403);
+    const forbiddenDeletions = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/riders/deletion-requests',
+      headers: customer.authHeader,
+    });
+    assert.equal(forbiddenDeletions.statusCode, 403);
   });
 });

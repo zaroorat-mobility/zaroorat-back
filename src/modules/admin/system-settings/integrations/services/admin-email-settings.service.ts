@@ -1,4 +1,10 @@
 import type { TransactionManager } from '@core/database';
+import { config } from '@config';
+import { isDeployed } from '@config/env/environment.js';
+import type {
+  EmailMessage,
+  EmailSendResult,
+} from '@modules/notifications/providers/email.provider.js';
 import { SmtpEmailProvider } from '@modules/notifications/providers/smtp.provider.js';
 import { maskSecret } from '@shared/crypto/encryption.util.js';
 import { SystemSettingService } from '../../services/system-setting.service.js';
@@ -32,21 +38,35 @@ export class AdminEmailSettingsService {
   async getEmailSettings(): Promise<EmailSettingsView> {
     const settings = await this.systemSettingService.getCategorySettings(EMAIL_SETTINGS_CATEGORY);
 
-    const provider = (settings.get(EMAIL_SETTING_KEYS.PROVIDER)?.value ??
-      process.env.EMAIL_PROVIDER ??
-      'smtp') as EmailProviderName;
+    const rawProvider =
+      settings.get(EMAIL_SETTING_KEYS.PROVIDER)?.value ?? process.env.EMAIL_PROVIDER ?? 'smtp';
+    const provider: EmailProviderName = rawProvider === 'mock' ? 'mock' : 'smtp';
 
-    const host = settings.get(EMAIL_SETTING_KEYS.SMTP_HOST)?.value ?? process.env.SMTP_HOST ?? '';
+    const host = (
+      settings.get(EMAIL_SETTING_KEYS.SMTP_HOST)?.value ??
+      process.env.SMTP_HOST ??
+      ''
+    ).trim();
     const port = Number(
       settings.get(EMAIL_SETTING_KEYS.SMTP_PORT)?.value ?? process.env.SMTP_PORT ?? 587,
     );
-    const user = settings.get(EMAIL_SETTING_KEYS.SMTP_USER)?.value ?? process.env.SMTP_USER ?? '';
+    const user = (
+      settings.get(EMAIL_SETTING_KEYS.SMTP_USER)?.value ??
+      process.env.SMTP_USER ??
+      ''
+    ).trim();
     const password =
       settings.get(EMAIL_SETTING_KEYS.SMTP_PASSWORD)?.value ?? process.env.SMTP_PASSWORD ?? '';
-    const fromAddress =
-      settings.get(EMAIL_SETTING_KEYS.FROM_ADDRESS)?.value ?? process.env.EMAIL_FROM ?? '';
+    const fromAddress = (
+      settings.get(EMAIL_SETTING_KEYS.FROM_ADDRESS)?.value ??
+      process.env.EMAIL_FROM ??
+      ''
+    ).trim();
 
-    const smtpConfigured = Boolean(host && fromAddress);
+    const hasPlaceholder = password.includes('_PLACEHOLDER') || host.includes('_PLACEHOLDER');
+    const smtpConfigured = Boolean(
+      provider === 'smtp' && host && fromAddress && port > 0 && !hasPlaceholder,
+    );
 
     return {
       provider,
@@ -67,6 +87,9 @@ export class AdminEmailSettingsService {
     input: UpdateEmailSettingsBody,
     actorId?: string,
   ): Promise<EmailSettingsView> {
+    if (input.provider === 'mock' && isDeployed(config.app.environment)) {
+      throw new Error('Mock email provider cannot be enabled in deployed environments');
+    }
     const before = await this.getEmailSettings();
     const entries = [];
 
@@ -111,39 +134,91 @@ export class AdminEmailSettingsService {
     return this.getEmailSettings();
   }
 
+  private async buildSmtpProvider(): Promise<{
+    providerName: EmailProviderName;
+    configured: boolean;
+    smtp: SmtpEmailProvider;
+  }> {
+    const settings = await this.systemSettingService.getCategorySettings(EMAIL_SETTINGS_CATEGORY);
+    const rawProvider =
+      settings.get(EMAIL_SETTING_KEYS.PROVIDER)?.value ?? process.env.EMAIL_PROVIDER ?? 'smtp';
+    const providerName: EmailProviderName = rawProvider === 'mock' ? 'mock' : 'smtp';
+
+    const host = (
+      settings.get(EMAIL_SETTING_KEYS.SMTP_HOST)?.value ??
+      process.env.SMTP_HOST ??
+      ''
+    ).trim();
+    const port = Number(
+      settings.get(EMAIL_SETTING_KEYS.SMTP_PORT)?.value ?? process.env.SMTP_PORT ?? 587,
+    );
+    const user = (
+      settings.get(EMAIL_SETTING_KEYS.SMTP_USER)?.value ??
+      process.env.SMTP_USER ??
+      ''
+    ).trim();
+    const password =
+      settings.get(EMAIL_SETTING_KEYS.SMTP_PASSWORD)?.value ?? process.env.SMTP_PASSWORD ?? '';
+    const fromAddress = (
+      settings.get(EMAIL_SETTING_KEYS.FROM_ADDRESS)?.value ??
+      process.env.EMAIL_FROM ??
+      ''
+    ).trim();
+
+    const hasPlaceholder = password.includes('_PLACEHOLDER') || host.includes('_PLACEHOLDER');
+    const configured = Boolean(
+      providerName === 'smtp' && host && fromAddress && port > 0 && !hasPlaceholder,
+    );
+
+    return {
+      providerName,
+      configured,
+      smtp: new SmtpEmailProvider({
+        host,
+        port,
+        fromAddress,
+        ...(user ? { user } : {}),
+        ...(password ? { password } : {}),
+      }),
+    };
+  }
+
+  async sendEmail(message: EmailMessage): Promise<EmailSendResult> {
+    const { providerName, smtp } = await this.buildSmtpProvider();
+    if (providerName === 'mock') {
+      return {
+        accepted: false,
+        provider: 'mock',
+        retryable: false,
+        error:
+          'Email provider is set to mock. Configure SMTP in Platform -> Integrations -> Email Settings.',
+      };
+    }
+    return smtp.sendEmail(message);
+  }
+
   async testEmail(input?: IntegrationTestInput): Promise<IntegrationTestResult> {
     const startTime = Date.now();
     const settings = await this.getEmailSettings();
+    const { providerName, smtp: provider } = await this.buildSmtpProvider();
 
-    const host =
-      (await this.systemSettingService.getSettingValue(EMAIL_SETTING_KEYS.SMTP_HOST)) ??
-      process.env.SMTP_HOST ??
-      '';
-    const port = Number(
-      (await this.systemSettingService.getSettingValue(EMAIL_SETTING_KEYS.SMTP_PORT)) ??
-        process.env.SMTP_PORT ??
-        587,
-    );
-    const user =
-      (await this.systemSettingService.getSettingValue(EMAIL_SETTING_KEYS.SMTP_USER)) ??
-      process.env.SMTP_USER ??
-      '';
-    const password =
-      (await this.systemSettingService.getSettingValue(EMAIL_SETTING_KEYS.SMTP_PASSWORD)) ??
-      process.env.SMTP_PASSWORD ??
-      '';
-    const fromAddress =
-      (await this.systemSettingService.getSettingValue(EMAIL_SETTING_KEYS.FROM_ADDRESS)) ??
-      process.env.EMAIL_FROM ??
-      '';
-
-    const provider = new SmtpEmailProvider({
-      host,
-      port,
-      fromAddress,
-      ...(user ? { user } : {}),
-      ...(password ? { password } : {}),
-    });
+    if (providerName === 'mock') {
+      const result: IntegrationTestResult = {
+        ok: false,
+        integration: 'email',
+        provider: settings.provider,
+        message:
+          'Email provider is set to mock. Configure SMTP in Platform -> Integrations -> Email Settings.',
+        responseTimeMs: Date.now() - startTime,
+      };
+      await this.integrationHealthService.recordProbe('email', settings.provider, {
+        ok: false,
+        responseTimeMs: result.responseTimeMs,
+        message: result.message,
+        configured: settings.configured,
+      });
+      return result;
+    }
 
     const connection = await provider.testConnection();
     let ok = connection.ok;

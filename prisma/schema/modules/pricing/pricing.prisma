@@ -513,3 +513,109 @@ model FiscalDocument {
   @@index([rideId])
   @@map("fiscal_documents")
 }
+
+/// Phase 2 (Rentals): Hourly + distance package definitions (e.g. "2 Hrs • 20 Km").
+model RentalPackage {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  code            String   @unique
+  name            String
+  description     String?
+  cityCode        String   @default("GLOBAL") @map("city_code")
+  durationMinutes Int      @map("duration_minutes")
+  includedKm      Decimal  @map("included_km") @db.Decimal(8, 2)
+  displayOrder    Int      @default(0) @map("display_order") @db.SmallInt
+  isActive        Boolean  @default(true) @map("is_active")
+  createdBy       String?  @map("created_by") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at")
+
+  fares        RentalPackageFare[]
+  rideQuotes   RideQuote[]
+  rideRequests RideRequest[]
+  rides        Ride[]
+
+  @@index([isActive, displayOrder])
+  @@index([cityCode, isActive])
+  @@map("rental_packages")
+}
+
+/// Phase 2 (Rentals): Per-vehicle / city / optional-zone fare card for a rental package.
+model RentalPackageFare {
+  id                String   @id @default(uuid(7)) @db.Uuid
+  packageId         String   @map("package_id") @db.Uuid
+  vehicleTypeId     String   @map("vehicle_type_id") @db.Uuid
+  cityCode          String   @default("GLOBAL") @map("city_code")
+  serviceZoneId     String?  @map("service_zone_id") @db.Uuid
+  currency          String   @default("INR") @db.Char(3)
+  packageBaseFare   Decimal  @map("package_base_fare") @db.Decimal(10, 2)
+  extraKmRate       Decimal  @map("extra_km_rate") @db.Decimal(10, 2)
+  extraMinuteRate   Decimal  @map("extra_minute_rate") @db.Decimal(10, 2)
+  freeWaitingMin    Int      @default(5) @map("free_waiting_min") @db.SmallInt
+  waitingPerMin     Decimal  @default(0) @map("waiting_per_min") @db.Decimal(10, 2)
+  bookingFee        Decimal  @default(0) @map("booking_fee") @db.Decimal(10, 2)
+  platformFeePct    Decimal  @default(0) @map("platform_fee_pct") @db.Decimal(5, 2)
+  platformFeeFlat   Decimal? @map("platform_fee_flat") @db.Decimal(10, 2)
+  taxRatePct        Decimal? @map("tax_rate_pct") @db.Decimal(5, 2)
+  commissionRatePct Decimal? @map("commission_rate_pct") @db.Decimal(5, 2)
+  isActive          Boolean  @default(true) @map("is_active")
+  createdBy         String?  @map("created_by") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at")
+
+  package     RentalPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  vehicleType VehicleType   @relation(fields: [vehicleTypeId], references: [id])
+  serviceZone ServiceZone?  @relation(fields: [serviceZoneId], references: [id])
+
+  @@index([packageId, vehicleTypeId, cityCode, serviceZoneId])
+  @@index([vehicleTypeId, isActive])
+  @@map("rental_package_fares")
+}
+
+/// Phase 3 (Outstation): Intercity fare plans per origin city + vehicle type.
+model OutstationRatePlan {
+  id                    String   @id @default(uuid(7)) @db.Uuid
+  code                  String   @unique
+  name                  String
+  description           String?
+  originCityCode        String   @default("GLOBAL") @map("origin_city_code")
+  serviceZoneId         String?  @map("service_zone_id") @db.Uuid
+  destinationCityName   String?  @map("destination_city_name")
+  vehicleTypeId         String   @map("vehicle_type_id") @db.Uuid
+  currency              String   @default("INR") @db.Char(3)
+  displayOrder          Int      @default(0) @map("display_order") @db.SmallInt
+  oneWayEnabled         Boolean  @default(true) @map("one_way_enabled")
+  roundTripEnabled      Boolean  @default(true) @map("round_trip_enabled")
+  minTripDistanceKm     Decimal  @default(30) @map("min_trip_distance_km") @db.Decimal(8, 2)
+  minOneWayKm           Decimal  @default(100) @map("min_one_way_km") @db.Decimal(8, 2)
+  oneWayBaseFare        Decimal  @default(0) @map("one_way_base_fare") @db.Decimal(10, 2)
+  oneWayPerKmRate       Decimal  @map("one_way_per_km_rate") @db.Decimal(10, 2)
+  oneWayReturnFactor    Decimal  @default(1.0) @map("one_way_return_factor") @db.Decimal(4, 2)
+  oneWayDriverAllowance Decimal  @default(0) @map("one_way_driver_allowance") @db.Decimal(10, 2)
+  minDailyKm            Decimal  @default(250) @map("min_daily_km") @db.Decimal(8, 2)
+  roundTripPerKmRate    Decimal  @map("round_trip_per_km_rate") @db.Decimal(10, 2)
+  driverAllowancePerDay Decimal  @default(300) @map("driver_allowance_per_day") @db.Decimal(10, 2)
+  nightHaltAllowance    Decimal  @default(250) @map("night_halt_allowance") @db.Decimal(10, 2)
+  freeWaitingMin        Int      @default(15) @map("free_waiting_min") @db.SmallInt
+  waitingPerMin         Decimal  @default(2) @map("waiting_per_min") @db.Decimal(10, 2)
+  bookingFee            Decimal  @default(0) @map("booking_fee") @db.Decimal(10, 2)
+  platformFeePct        Decimal  @default(0) @map("platform_fee_pct") @db.Decimal(5, 2)
+  platformFeeFlat       Decimal? @map("platform_fee_flat") @db.Decimal(10, 2)
+  taxRatePct            Decimal? @map("tax_rate_pct") @db.Decimal(5, 2)
+  commissionRatePct     Decimal? @map("commission_rate_pct") @db.Decimal(5, 2)
+  tollIncluded          Boolean  @default(false) @map("toll_included")
+  statePermitNote       String?  @map("state_permit_note")
+  isActive              Boolean  @default(true) @map("is_active")
+  createdBy             String?  @map("created_by") @db.Uuid
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @default(now()) @updatedAt @map("updated_at")
+
+  vehicleType      VehicleType       @relation(fields: [vehicleTypeId], references: [id])
+  serviceZone      ServiceZone?      @relation(fields: [serviceZoneId], references: [id])
+  rideQuoteOptions RideQuoteOption[]
+  rideRequests     RideRequest[]
+  rides            Ride[]
+
+  @@index([originCityCode, isActive, displayOrder])
+  @@index([vehicleTypeId, originCityCode, serviceZoneId, isActive])
+  @@map("outstation_rate_plans")
+}

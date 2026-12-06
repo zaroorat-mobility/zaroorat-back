@@ -6,6 +6,7 @@ import {
   CampaignConflictError,
   CampaignNotFoundError,
   PromotionNotFoundError,
+  PromotionsAdminError,
   SegmentNotFoundError,
 } from '../promotions.errors.js';
 import type {
@@ -198,6 +199,29 @@ export class AdminCampaignService {
         if (clash) throw new CampaignConflictError(`Campaign code "${code}" already exists`);
       }
 
+      const mergedStartsAt = body.startsAt !== undefined ? body.startsAt : existing.startsAt;
+      const mergedEndsAt = body.endsAt !== undefined ? body.endsAt : existing.endsAt;
+      if (mergedStartsAt && mergedEndsAt && mergedEndsAt <= mergedStartsAt) {
+        throw new PromotionsAdminError('endsAt must be after startsAt', 'VALIDATION', 400);
+      }
+      if (
+        (existing.status === 'COMPLETED' || existing.status === 'CANCELLED') &&
+        body.status !== undefined &&
+        body.status !== existing.status
+      ) {
+        throw new CampaignConflictError(
+          `Cannot transition a ${existing.status.toLowerCase()} campaign to ${body.status}`,
+        );
+      }
+
+      const mergedBudget = body.budget !== undefined ? body.budget : toNum(existing.budget);
+      const currentSpent = toNum(existing.spent) ?? 0;
+      if (mergedBudget != null && mergedBudget < currentSpent) {
+        throw new CampaignConflictError(
+          `Campaign budget (${mergedBudget}) cannot be lower than already spent amount (${currentSpent})`,
+        );
+      }
+
       const row = await tx.promoCampaign.update({
         where: { id },
         data: {
@@ -230,24 +254,32 @@ export class AdminCampaignService {
     body: SetCampaignTargetsBody,
     actor: AuditActor,
   ): Promise<CampaignDto> {
-    const campaign = await this.databaseService.client.promoCampaign.findUnique({ where: { id } });
-    if (!campaign) throw new CampaignNotFoundError();
-
+    const seenSegments = new Set<string>();
     for (const t of body.targets) {
-      const segment = await this.databaseService.client.audienceSegment.findUnique({
-        where: { id: t.segmentId },
-      });
-      if (!segment) throw new SegmentNotFoundError(`Segment ${t.segmentId} was not found`);
-      if (t.promotionId) {
-        const promo = await this.databaseService.client.promotion.findUnique({
-          where: { id: t.promotionId },
-        });
-        if (!promo) throw new PromotionNotFoundError(`Promotion ${t.promotionId} was not found`);
+      if (seenSegments.has(t.segmentId)) {
+        throw new CampaignConflictError('Duplicate segmentId in campaign targets');
       }
+      seenSegments.add(t.segmentId);
     }
 
-    await this.databaseService.transactionManager.execute(async (tx) => {
+    return this.databaseService.transactionManager.execute(async (tx) => {
       await lockForAudit(tx, 'promo_campaigns', id);
+      const campaign = await tx.promoCampaign.findUnique({ where: { id } });
+      if (!campaign) throw new CampaignNotFoundError();
+
+      for (const t of body.targets) {
+        const segment = await tx.audienceSegment.findUnique({
+          where: { id: t.segmentId },
+        });
+        if (!segment) throw new SegmentNotFoundError(`Segment ${t.segmentId} was not found`);
+        if (t.promotionId) {
+          const promo = await tx.promotion.findUnique({
+            where: { id: t.promotionId },
+          });
+          if (!promo) throw new PromotionNotFoundError(`Promotion ${t.promotionId} was not found`);
+        }
+      }
+
       const before = await tx.campaignTarget.findMany({
         where: { campaignId: id },
         select: { segmentId: true, promotionId: true },
@@ -277,8 +309,11 @@ export class AdminCampaignService {
         },
         result: 'SUCCESS',
       });
+      const updated = await tx.promoCampaign.findUniqueOrThrow({
+        where: { id },
+        include: this.includeTargets,
+      });
+      return this.toDto(updated);
     });
-
-    return this.getById(id);
   }
 }

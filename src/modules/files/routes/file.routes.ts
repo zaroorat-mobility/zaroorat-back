@@ -3,6 +3,8 @@ import { container } from '@core/di';
 import { rateLimits } from '@config';
 import { FileService } from '../services/file.service.js';
 import { FileController } from '../controllers/file.controller.js';
+import { LocalStorageProvider } from '../utils/storage/local.provider.js';
+import { registerLocalObjectRoutes } from './local-object.routes.js';
 import {
   createUploadBodySchema,
   createUploadResponse,
@@ -18,6 +20,14 @@ const commonErrors = { 400: err, 401: err, 403: err, 500: err, 503: err } as con
 const itemErrors = { ...commonErrors, 404: err } as const;
 export async function registerFileRoutes(app: FastifyInstance): Promise<void> {
   const controller = new FileController(container.resolve<FileService>('fileService'));
+  const storageProvider = container.hasRegistration('storageProvider')
+    ? container.resolve<unknown>('storageProvider')
+    : null;
+  if (storageProvider instanceof LocalStorageProvider) {
+    await app.register(async (scope) => registerLocalObjectRoutes(scope, storageProvider), {
+      prefix: '/_local',
+    });
+  }
   app.post(
     '/',
     {

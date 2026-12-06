@@ -129,14 +129,20 @@ describe('payment webhook signature (integration, real HTTP — Razorpay route)'
     assert.equal(response.statusCode, 401, response.payload);
   });
 
-  it('rejects a replayed event outside the timestamp window', async () => {
-    const staleCreatedAt = nowSeconds() - (paymentConfig.webhookToleranceSeconds + 120);
+  it('marks events older than the 72h Razorpay age limit as TOO_OLD with 200 without applying', async () => {
+    const staleCreatedAt = nowSeconds() - (paymentConfig.razorpayWebhookMaxAgeSec + 120);
     const body = payload({ createdAt: staleCreatedAt });
-    const response = await deliver(body, sign(body), randomUUID());
+    const eventId = randomUUID();
+    const response = await deliver(body, sign(body), eventId);
 
-    assert.equal(response.statusCode, 400, response.payload);
-    assert.equal(response.json().error.code, 'WEBHOOK_REPLAY_REJECTED');
-    assert.equal(await db().client.gatewayEvent.count(), 0);
+    assert.equal(response.statusCode, 200, response.payload);
+    assert.equal(response.json().outcome, 'TOO_OLD');
+    const persisted = await db().client.gatewayEvent.findFirst({
+      where: { gateway: 'razorpay', gatewayEventId: eventId },
+    });
+    assert.ok(persisted);
+    assert.equal(persisted.processed, true);
+    assert.equal(persisted.outcome, 'TOO_OLD');
   });
 
   it('rejects a payload carrying no gateway event id', async () => {

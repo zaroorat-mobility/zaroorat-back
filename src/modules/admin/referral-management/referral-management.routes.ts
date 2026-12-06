@@ -29,6 +29,7 @@ export async function referralManagementRoutes(fastify: FastifyInstance): Promis
   const controller = container.resolve<AdminReferralController>('adminReferralController');
   const canRead = { preHandler: fastify.authorize({ permissions: ['referrals:read'] }) };
   const canWrite = { preHandler: fastify.authorize({ permissions: ['referrals:write'] }) };
+  const canSuperAdmin = { preHandler: fastify.authorize({ roles: ['system_admin'] }) };
 
   // Programs (configuration)
   fastify.get('/referral-programs', canRead, (req, reply) => controller.listPrograms(req, reply));
@@ -62,6 +63,15 @@ export async function referralManagementRoutes(fastify: FastifyInstance): Promis
 
   // Codes
   fastify.get('/referral-codes', canRead, (req, reply) => controller.listCodes(req, reply));
+  fastify.get('/referral-codes/owners', canRead, (req, reply) =>
+    controller.listCodeOwners(req, reply),
+  );
+  fastify.get('/referral-codes/:id', canRead, (req, reply) => controller.getCode(req, reply));
+  fastify.post('/referral-codes', canWrite, (req, reply) => controller.createCode(req, reply));
+  // REF-01: Editing existing referral codes requires SuperAdmin ('system_admin').
+  fastify.patch('/referral-codes/:id', canSuperAdmin, (req, reply) =>
+    controller.updateCode(req, reply),
+  );
   fastify.post('/referral-codes/:id/activate', canWrite, (req, reply) =>
     controller.activateCode(req, reply),
   );

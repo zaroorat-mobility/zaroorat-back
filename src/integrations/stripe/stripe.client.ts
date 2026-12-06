@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { MOCK_WEBHOOK_SECRET } from '@config/payment/payment.config.js';
 import {
   selectOrderPayments,
   type PaymentGatewayProvider,
@@ -364,7 +365,7 @@ export function verifyStripeWebhookSignature(
   webhookSecret: string,
   toleranceSeconds = 300,
 ): boolean {
-  if (!signatureHeader || !webhookSecret) return false;
+  if (!signatureHeader || !webhookSecret || webhookSecret === MOCK_WEBHOOK_SECRET) return false;
   const parts = signatureHeader.split(',').map((p) => p.trim());
   let timestamp: string | null = null;
   const v1Signatures: string[] = [];

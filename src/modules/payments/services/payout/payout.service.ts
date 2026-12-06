@@ -2,7 +2,10 @@ import { Decimal } from '../../types/index.js';
 import { TransactionManager } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
 import { EventPublisher } from '@core/events';
-import { PayoutRepository } from '../../repositories/payout.repository.js';
+import {
+  PayoutRepository,
+  type DetailedDriverPayout,
+} from '../../repositories/payout.repository.js';
 import { SettlementRepository } from '../../repositories/settlement.repository.js';
 import { SettlementWalletRepository } from '../../repositories/settlement-wallet.repository.js';
 import { LedgerService } from '../ledger/ledger.service.js';
@@ -23,6 +26,7 @@ import {
   SettlementNotPayableError,
 } from '../../errors/payment.errors.js';
 import type { DriverPayout, DriverSettlement } from '../../types';
+type PayoutStatus = DriverPayout['status'];
 import { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import { BANK_ENCRYPTION_VERIFIED_SETTING } from '@shared/crypto/bank-account-crypto.js';
 import { recordAdminAction, type AuditActor } from '@modules/admin/audit/index.js';
@@ -80,6 +84,47 @@ export class PayoutService {
     private readonly paymentMetrics: PaymentMetrics,
     private readonly systemSettingService: SystemSettingService,
   ) {}
+
+  async listPayouts(query: {
+    status?: PayoutStatus | undefined;
+    driverId?: string | undefined;
+    settlementId?: string | undefined;
+    gateway?: string | undefined;
+    search?: string | undefined;
+    page: number;
+    limit: number;
+  }): Promise<{ rows: DetailedDriverPayout[]; totalCount: number }> {
+    return this.payoutRepo.listPayouts(query);
+  }
+
+  async getPayoutById(id: string): Promise<DetailedDriverPayout> {
+    const payout = await this.payoutRepo.findByIdDetailed(id);
+    if (!payout) throw new PayoutNotFoundError();
+    return payout;
+  }
+
+  async batchConfirmPayouts(
+    items: Array<{ payoutId: string; externalReference: string }>,
+    actor: AuditActor,
+  ): Promise<{
+    confirmed: DriverPayout[];
+    failed: Array<{ payoutId: string; error: string }>;
+  }> {
+    const confirmed: DriverPayout[] = [];
+    const failed: Array<{ payoutId: string; error: string }> = [];
+    for (const item of items) {
+      try {
+        const updated = await this.confirmPayout(item, actor);
+        confirmed.push(updated);
+      } catch (err) {
+        failed.push({
+          payoutId: item.payoutId,
+          error: err instanceof Error ? err.message : 'Unable to confirm payout',
+        });
+      }
+    }
+    return { confirmed, failed };
+  }
 
   /// Phase 1. Validates every precondition, reserves the amount, and records
   /// the intent to pay. Moves nothing.

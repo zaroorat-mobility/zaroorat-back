@@ -54,35 +54,54 @@ export interface DashboardOverviewDto {
 // ─── 2. Financials DTO ───────────────────────────────────────────────────────
 
 export interface DashboardFinancialsDto {
-  /** Platform revenue today (ledger posting date): Subscriptions + Commission + Platform Fees */
+  /** Total Platform Revenue in window (Ride Commission + GST) */
   platformRevenueToday: number;
-  /** Platform revenue yesterday up to the same IST time of day */
+  /** Total Platform Revenue in previous comparison window */
   platformRevenueYesterday: number;
-  /** % change vs yesterday at the same time; null when yesterday is 0 */
+  /** % change vs previous comparison window; null when previous is 0 */
   platformRevenueChangePct: number | null;
 
-  /** Gross ride value today: fares of rides completed today so far */
+  /** Ride Commission earned in window (PLATFORM_COMMISSION CREDIT − DEBIT) */
+  rideCommissionToday: number;
+  /** Ride Commission in previous comparison window */
+  rideCommissionYesterday: number;
+  /** % change vs previous comparison window; null when previous is 0 */
+  rideCommissionChangePct: number | null;
+
+  /** Recognized GST in window (TAX_PAYABLE ledger / RideFare.taxAmount fallback) */
+  gstAmountToday: number;
+  /** Recognized GST in previous comparison window */
+  gstAmountYesterday: number;
+  /** % change vs previous comparison window; null when previous is 0 */
+  gstAmountChangePct: number | null;
+  /** Active configured GST % from tax_configurations; null when no active enabled config exists */
+  gstRatePct: number | null;
+
+  /** Gross ride value in window: fares of completed rides */
   grossRideValueToday: number;
-  /** Gross ride value yesterday up to the same IST time of day */
+  /** Gross ride value in previous comparison window */
   grossRideValueYesterday: number;
-  /** % change vs yesterday at the same time; null when yesterday is 0 */
+  /** % change vs previous comparison window; null when previous is 0 */
   grossRideValueChangePct: number | null;
 
   /**
-   * Driver ride collections today: Gross Ride Value minus the commission and
-   * platform-fee ledger legs of those same rides (attributed by ride completion
-   * date). Subscriptions are strictly NOT deducted. May be negative.
+   * Driver ride collections in window: Gross Ride Value minus ride commission legs
+   * of those same rides (attributed by ride completion date). May be negative.
    */
   driverRideCollectionsToday: number;
-  /** Driver ride collections yesterday up to the same IST time of day */
+  /** Driver ride collections in previous comparison window */
   driverRideCollectionsYesterday: number;
-  /** % change vs yesterday at the same time; null when yesterday is 0 */
+  /** % change vs previous comparison window; null when previous is 0 */
   driverRideCollectionsChangePct: number | null;
 
   /** Currency symbol / ISO code */
   currency: string;
   /** Timezone used for daily cutoff */
   reportingTimeZone: string;
+  /** Start of current comparison window */
+  periodStart?: string;
+  /** End of current comparison window */
+  periodEnd?: string;
   /** Timestamp of calculation */
   calculatedAt: string;
 }
@@ -95,11 +114,10 @@ export interface PlatformRevenueTrendPoint {
   date: string; // e.g. "Sep 23, 2026"
   dayOfWeek: string; // e.g. "Wed"
   dateKey: string; // e.g. "2026-09-23"
-  /** Net of CREDIT − DEBIT; may be negative */
+  /** Net Commission + GST; may be negative */
   platformRevenue: number;
   rideCommission: number;
-  subscriptionRevenue: number;
-  platformFees: number;
+  gstAmount: number;
 }
 
 export interface GrossRideValueTrendPoint {
@@ -179,6 +197,7 @@ export interface DashboardLiveDriverItemDto {
     model: string | null;
     typeCode: string;
     typeName: string;
+    iconUrl?: string | null;
   } | null;
   location: {
     lat: number;
@@ -221,15 +240,37 @@ export interface DashboardLiveDriversResponseDto {
 export type DashboardActivityType =
   | 'DRIVER_REGISTERED'
   | 'KYC_APPROVED'
-  | 'DRIVER_VERIFIED'
   | 'DRIVER_REJECTED'
   | 'RIDE_COMPLETED'
   | 'RIDE_CANCELLED'
   | 'PAYMENT_SETTLED'
   | 'VEHICLE_ADDED'
-  | 'HIGH_CANCELLATION_RATE'
-  | 'SYSTEM_ALERT'
   | 'ADMIN_ACTION';
+
+export interface DashboardHeatmapPointDto {
+  lat: number;
+  lng: number;
+  weight: number;
+}
+
+export interface DashboardMapZoneOverlayDto {
+  id: string;
+  kind: 'SERVICE' | 'AIRPORT' | 'RESTRICTED' | 'SURGE';
+  code: string;
+  name: string;
+  cityCode: string;
+  cityName: string;
+  allowsPickup: boolean;
+  allowsDropoff: boolean;
+  surgeMultiplier: number | null;
+  paths: Array<Array<{ lat: number; lng: number }>>;
+}
+
+export interface DashboardMapOverlaysDto {
+  heatmapPoints: DashboardHeatmapPointDto[];
+  zones: DashboardMapZoneOverlayDto[];
+  calculatedAt: string;
+}
 
 export interface DashboardActivityItemDto {
   /** Globally unique and sortable: "<source>:<uuid>" */

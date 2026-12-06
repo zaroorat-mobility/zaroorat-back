@@ -27,6 +27,8 @@ model VehicleType {
   promotions           Promotion[]
   serviceZoneLinks     ServiceZoneVehicleType[]
   rideQuoteOptions     RideQuoteOption[]
+  rentalPackageFares   RentalPackageFare[]
+  outstationRatePlans  OutstationRatePlan[]
 
   @@index([isActive, displayOrder])
   @@map("vehicle_types")

@@ -6,9 +6,17 @@ import {
 } from '../../../../generated/prisma/index.js';
 import { recordAdminAction, type AuditActor } from '../../audit/index.js';
 import { LifecycleService } from '../../../rides/services/lifecycle/lifecycle.service.js';
-import { RideNotFoundError } from '../operations.errors.js';
+import { RideNotFoundError, OperationsValidationError } from '../operations.errors.js';
 import type { MapProviderService } from '@modules/location/business-services/map-provider.service.js';
-import { coordinatesToLatLngPath, decodeEncodedPolyline } from '@shared/geo/polyline.util.js';
+import {
+  coordinatesToLatLngPath,
+  decodeEncodedPolyline,
+  isCollinearStraightLinePath,
+} from '@shared/geo/polyline.util.js';
+import {
+  resolveFallbackRoadRoute,
+  resolveServerGoogleMapsKey,
+} from '@shared/geo/road-route.util.js';
 import type { PrismaTx } from '../operations.types.js';
 import type {
   AddRideNoteBody,
@@ -820,53 +828,108 @@ export class AdminRideService {
         provider: null,
         distanceMeters: null,
         durationSeconds: null,
+        isStraightLineFallback: false,
       };
     }
 
     const storedPolyline = ride.routePlan?.encodedPolyline;
-    if (storedPolyline) {
+    const storedPath = storedPolyline
+      ? coordinatesToLatLngPath(decodeEncodedPolyline(storedPolyline))
+      : null;
+
+    if (storedPolyline && storedPath && !isCollinearStraightLinePath(storedPath)) {
       return {
-        path: coordinatesToLatLngPath(decodeEncodedPolyline(storedPolyline)),
+        path: storedPath,
         provider: 'stored',
         distanceMeters: null,
         durationSeconds: null,
         encodedPolyline: storedPolyline,
+        isStraightLineFallback: false,
       };
     }
+
+    const origin = { latitude: pickupLat, longitude: pickupLng };
+    const destination = { latitude: dropLat, longitude: dropLng };
+
+    const persistRecoveredPolyline = async (encodedPolyline?: string | null) => {
+      if (!encodedPolyline?.trim()) return;
+      try {
+        const routePlanDelegate = (
+          this.client as unknown as {
+            rideRoutePlan?: { upsert?: (args: Record<string, unknown>) => Promise<unknown> };
+          }
+        ).rideRoutePlan;
+        if (typeof routePlanDelegate?.upsert === 'function') {
+          await routePlanDelegate.upsert({
+            where: { rideId: ride.id },
+            update: { encodedPolyline: encodedPolyline.trim() },
+            create: { rideId: ride.id, encodedPolyline: encodedPolyline.trim() },
+          });
+        }
+      } catch {
+        // Non-blocking best-effort cache repair for legacy/collinear stored routes
+      }
+    };
+
+    let primaryRoutingError: string | undefined;
+    let primaryRoadPath: Array<{ lat: number; lng: number }> = [];
+    let primaryEncodedPolyline: string | undefined;
 
     if (!this.mapProviderService) {
+      primaryRoutingError = 'Map routing is not configured on this server';
+    } else {
+      try {
+        const routing = await this.mapProviderService.getDirections(origin, destination);
+        const roadPath = routing.path ? coordinatesToLatLngPath(routing.path) : [];
+        const isFallback = roadPath.length < 2 || isCollinearStraightLinePath(roadPath);
+        if (!isFallback) {
+          await persistRecoveredPolyline(routing.encodedPolyline);
+          return {
+            path: roadPath,
+            provider: routing.providerName,
+            distanceMeters: routing.distanceMeters,
+            durationSeconds: routing.durationSeconds,
+            ...(routing.encodedPolyline ? { encodedPolyline: routing.encodedPolyline } : {}),
+            isStraightLineFallback: false,
+          };
+        }
+        primaryRoadPath = roadPath;
+        primaryEncodedPolyline = routing.encodedPolyline;
+        primaryRoutingError = 'Road geometry unavailable; showing direct straight-line estimate.';
+      } catch (err) {
+        primaryRoutingError = err instanceof Error ? err.message : 'Routing provider unavailable';
+      }
+    }
+
+    const serverApiKey = await resolveServerGoogleMapsKey(this.mapProviderService);
+    const fallbackRoad = await resolveFallbackRoadRoute({
+      origin,
+      destination,
+      ...(serverApiKey ? { serverApiKey } : {}),
+    });
+    if (fallbackRoad) {
+      await persistRecoveredPolyline(fallbackRoad.encodedPolyline);
       return {
-        path: [] as Array<{ lat: number; lng: number }>,
-        provider: null,
-        distanceMeters: null,
-        durationSeconds: null,
-        routingError: 'Map routing is not configured on this server',
+        path: fallbackRoad.path,
+        provider: fallbackRoad.provider,
+        distanceMeters: fallbackRoad.distanceMeters,
+        durationSeconds: fallbackRoad.durationSeconds,
+        encodedPolyline: fallbackRoad.encodedPolyline,
+        isStraightLineFallback: false,
       };
     }
 
-    try {
-      const routing = await this.mapProviderService.getDirections(
-        { latitude: pickupLat, longitude: pickupLng },
-        { latitude: dropLat, longitude: dropLng },
-      );
-
-      return {
-        path: routing.path ? coordinatesToLatLngPath(routing.path) : [],
-        provider: routing.providerName,
-        distanceMeters: routing.distanceMeters,
-        durationSeconds: routing.durationSeconds,
-        ...(routing.encodedPolyline ? { encodedPolyline: routing.encodedPolyline } : {}),
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Routing provider unavailable';
-      return {
-        path: [] as Array<{ lat: number; lng: number }>,
-        provider: null,
-        distanceMeters: null,
-        durationSeconds: null,
-        routingError: message,
-      };
-    }
+    const fallbackPath = primaryRoadPath.length >= 2 ? primaryRoadPath : (storedPath ?? []);
+    const fallbackEncoded = primaryEncodedPolyline ?? storedPolyline ?? undefined;
+    return {
+      path: fallbackPath,
+      provider: fallbackPath.length > 0 && !primaryEncodedPolyline ? 'stored' : null,
+      distanceMeters: null,
+      durationSeconds: null,
+      ...(fallbackEncoded ? { encodedPolyline: fallbackEncoded } : {}),
+      isStraightLineFallback: true,
+      routingError: primaryRoutingError ?? 'Routing provider unavailable',
+    };
   }
 
   async exportCsv(query: ExportAdminRidesQuery): Promise<string> {
@@ -968,14 +1031,18 @@ export class AdminRideService {
   }
 
   async addNote(idOrCode: string, body: AddRideNoteBody, actorId?: string) {
+    if (!actorId) {
+      throw new OperationsValidationError(
+        'Authenticated operator identity is required to add operational notes',
+      );
+    }
     const ride = await this.resolveRide(idOrCode);
-    const effectiveActorId = actorId || ride.customerId;
 
     const created = await this.client.$transaction(async (tx: PrismaTx) => {
       const noteRow = await tx.rideOpsNote.create({
         data: {
           rideId: ride.id,
-          authorId: effectiveActorId,
+          authorId: actorId,
           note: body.note,
         },
         include: {

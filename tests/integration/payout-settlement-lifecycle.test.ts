@@ -789,5 +789,48 @@ describe('payout + settlement lifecycle (integration, real HTTP)', () => {
       assert.equal(await driverWalletBalance(driverId), 0);
       assert.equal((await auditRows('driver_payout', payoutId)).length, 2);
     });
+
+    it('lists payouts with masked bank account details and supports batch UTR confirmation', async () => {
+      const { finance, driverId, settlementId, bankAccountId } = await seed(500);
+      const created = await initiate(finance, {
+        driverId,
+        settlementId,
+        bankAccountId,
+        amount: 500,
+      });
+      assert.equal(created.statusCode, 200, created.payload);
+      const payoutId = created.json().data.id as string;
+
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/payments/payouts?status=INITIATED',
+        headers: finance.authHeader,
+      });
+      assert.equal(listRes.statusCode, 200, listRes.payload);
+      assert.equal(listRes.json().data.length, 1);
+      assert.ok(listRes.json().data[0].bankAccount.last4);
+      assert.equal(listRes.json().data[0].bankAccount.accountNumberCiphertext, undefined);
+
+      const detailRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/admin/payments/payouts/${payoutId}`,
+        headers: finance.authHeader,
+      });
+      assert.equal(detailRes.statusCode, 200, detailRes.payload);
+      assert.equal(detailRes.json().data.id, payoutId);
+
+      const batchConfirm = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/payments/payouts/batch-confirm',
+        headers: { ...finance.authHeader, 'idempotency-key': randomUUID() },
+        payload: {
+          items: [{ payoutId, externalReference: 'UTR-BATCH-99' }],
+        },
+      });
+      assert.equal(batchConfirm.statusCode, 200, batchConfirm.payload);
+      assert.equal(batchConfirm.json().data.confirmed.length, 1);
+      assert.equal(batchConfirm.json().data.failed.length, 0);
+      assert.equal(await settlementStatus(settlementId), 'PAID');
+    });
   });
 });

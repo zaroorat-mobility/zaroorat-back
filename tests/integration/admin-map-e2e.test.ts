@@ -58,7 +58,7 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
 
   // ─── 1. COMPLETE CONTRACT & HEALTH CHECK E2E FLOW ─────────────────────────
 
-  it('1.1 verifies full Admin UI contract flow: Health Test -> Save -> DB Encryption -> Redis Invalidation', async () => {
+  it('1.1 verifies full Admin UI contract flow: Health Test -> Save -> DB Encryption -> Masked Resubmission', async () => {
     const adminHeaders = await loginAdmin();
 
     // Step 1: Health test payload matching Frontend client contract
@@ -81,7 +81,6 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: {
           google: { apiKey: 'test_google_key_live_999' },
         },
@@ -108,7 +107,6 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: {
           google: { apiKey: '********' }, // Masked string sent back by UI!
         },
@@ -123,38 +121,21 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
     assert.equal(decryptSecret(dbKeyAfterMasked!.value!), 'test_google_key_live_999');
   });
 
-  // ─── 2. NO-RESTART PROVIDER SWITCH & CUSTOMER RIDE ESTIMATE E2E ─────────
+  // ─── 2. GOOGLE MAPS ESTIMATE E2E ───────────────────────────────────────────
 
-  it('2.1 verifies Admin provider switch immediately changes active provider for customer ride estimates without backend restart', async () => {
+  it('2.1 verifies Google Maps key update takes effect for ride estimates without backend restart', async () => {
     const adminHeaders = await loginAdmin();
     const pricingService = container.resolve<PricingService>('pricingService');
 
     const pickup = { pickupLat: 28.6139, pickupLng: 77.209 };
     const drop = { dropLat: 28.5355, dropLng: 77.391 };
 
-    // 1. Admin configures Mappls as Active Provider
-    await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'mappls',
-
-        providers: { mappls: { clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' } },
-      },
-    });
-
-    const estInitial = await pricingService.estimateTrip({ ...pickup, ...drop });
-    assert.equal(estInitial.source, 'mappls');
-
-    // 2. Admin switches Active Provider to Google (Zero Backend Restart)
     const switchRes = await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: { google: { apiKey: 'test_google_key_222' } },
       },
     });
@@ -162,21 +143,5 @@ describe('PHASE MAP-04 — admin frontend to backend end-to-end verification (in
 
     const estGoogle = await pricingService.estimateTrip({ ...pickup, ...drop });
     assert.equal(estGoogle.source, 'google');
-
-    // 3. Admin switches Active Provider to Mappls (Zero Backend Restart)
-    const switchMappls = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'mappls',
-
-        providers: { mappls: { clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' } },
-      },
-    });
-    assert.equal(switchMappls.statusCode, 200, switchMappls.payload);
-
-    const estMappls = await pricingService.estimateTrip({ ...pickup, ...drop });
-    assert.equal(estMappls.source, 'mappls');
   });
 });

@@ -286,6 +286,10 @@ export class AdminFareService {
     if (query.status === 'active') where.isActive = true;
     if (query.status === 'inactive') where.isActive = false;
     if (query.cityCode) where.cityCode = query.cityCode;
+    if (query.serviceType) {
+      const parsedServiceType = parseServiceType(query.serviceType);
+      if (parsedServiceType) where.serviceType = parsedServiceType;
+    }
     if (query.search) {
       // The searchable text lives across three tables, so the filter belongs in
       // the query. `ruleName` is not searched because it is not stored: `toDto`

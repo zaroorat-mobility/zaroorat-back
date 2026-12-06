@@ -1,8 +1,8 @@
 name: Deploy production
 
-# Production ships from a published GitHub Release only — never straight from a
-# branch push. Pair this with a protected `production` environment requiring
-# manual approval (Settings > Environments).
+# Production ships from a published GitHub Release (or manual existing tag dispatch) only —
+# never from a bare branch push. Pair with a protected `production` GitHub Environment
+# requiring manual reviewer approval (Settings -> Environments -> production).
 on:
   release:
     types: [published]
@@ -19,63 +19,74 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   HUSKY: '0'
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  # Fixed, not github.repository: compose.prod.yml and deploy/bin/deploy.sh pull
+  # ghcr.io/zaroorat-mobility/zaroorat-backend.
+  IMAGE_NAME: zaroorat-mobility/zaroorat-backend
 
 jobs:
   verify:
     name: Re-verify release commit
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name }}
+          fetch-depth: 0
 
-      - uses: actions/setup-node@v5
+      - name: Resolve release commit SHA
+        id: ref
+        run: |
+          SHA=$(git rev-parse HEAD)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version-file: .nvmrc
           cache: npm
 
       - run: npm ci
-
-      # CI already ran on main, but a tag can point anywhere. Prove the exact
-      # commit being shipped is green rather than trusting a branch result.
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run build
 
   build:
-    name: Build & push image
+    name: Build & Push Release Images
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     needs: [verify]
+    permissions:
+      contents: read
+      packages: write
     outputs:
-      digest: ${{ steps.push.outputs.digest }}
-    # For the OTP release check below: an isolated Redis, never production's.
+      app_digest: ${{ steps.app.outputs.digest }}
+      ops_digest: ${{ steps.ops.outputs.digest }}
+    # For the OTP release check below: an isolated Valkey/Redis, never production's.
     services:
       redis:
-        image: redis:8
+        image: valkey/valkey:8.1-alpine
         ports: ['6379:6379']
         options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "valkey-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          ref: ${{ needs.verify.outputs.sha }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -90,19 +101,19 @@ jobs:
             type=semver,pattern={{version}},value=${{ inputs.tag || github.event.release.tag_name }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag || github.event.release.tag_name }}
             type=raw,value=production
-            type=sha,format=long
+            type=raw,value=sha-${{ needs.verify.outputs.sha }}
 
-      # Verify the image before it can be pushed: built from this commit's source (the
-      # Dockerfile compiles dist/ itself; .dockerignore keeps any host build out), then the
-      # compiled job browser is driven with real auth-otp jobs and must not expose a code
-      # or phone. The push below reuses this build's layers.
-      - name: Build for release check
-        uses: docker/build-push-action@v6
+      - name: Build runtime image for release check
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
+          target: prod
           push: false
           load: true
           tags: zaroorat-backend:release-check
+          labels: |
+            org.opencontainers.image.revision=${{ needs.verify.outputs.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
 
       - name: Release check — job browser never exposes auth-otp payloads
@@ -112,92 +123,73 @@ jobs:
             -e RELEASE_CHECK_REDIS_URL=redis://127.0.0.1:6379/9 \
             zaroorat-backend:release-check node /release/verify-otp-job-browser.js
 
-      - name: Build & push
-        id: push
-        uses: docker/build-push-action@v6
+      - name: Build & push runtime image
+        id: app
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
+          target: prod
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.verify.outputs.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push ops image (migrate, seed, admin)
+        id: ops
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: ops
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ needs.verify.outputs.sha }}-ops
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:production-ops
+          labels: |
+            org.opencontainers.image.revision=${{ needs.verify.outputs.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
 
   deploy:
-    name: Migrate & deploy
+    name: Deploy to DigitalOcean PRODUCTION
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    needs: [build]
+    timeout-minutes: 15
+    needs: [verify, build]
     environment:
       name: production
-      url: ${{ vars.PRODUCTION_URL }}
+      url: https://api.zaroorat.com
     steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
-
-      - name: Check Helm chart is populated
-        run: |
-          if [ ! -s infrastructure/helm/Chart.yaml ]; then
-            echo "::error::infrastructure/helm/Chart.yaml is empty."
-            echo "The image was built and pushed, but there is no chart to deploy."
-            echo "Populate infrastructure/helm/ and set the KUBE_CONFIG secret"
-            echo "for the production environment before enabling this workflow."
-            exit 1
-          fi
-
-      - name: Configure kubectl
-        run: |
-          mkdir -p "$HOME/.kube"
-          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > "$HOME/.kube/config"
-          chmod 600 "$HOME/.kube/config"
-
-      # The schema owner, for migrations only — never the app's DATABASE_URL, which the Helm
-      # secret fills with the restricted runtime login. Two names, so one value cannot serve
-      # both (docs/15_Security/database-roles.md).
-      - name: Run database migrations
+      - name: Deploy over SSH (pinned host key, restricted key)
         env:
-          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST || secrets.DEPLOY_HOST }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DEPLOY_SHA: ${{ needs.verify.outputs.sha }}
+          APP_DIGEST: ${{ needs.build.outputs.app_digest }}
+          OPS_DIGEST: ${{ needs.build.outputs.ops_digest }}
         run: |
-          if [ -z "$MIGRATION_DATABASE_URL" ]; then
-            echo "::error::secrets.MIGRATION_DATABASE_URL (schema owner) is not set."
+          for v in DEPLOY_HOST SSH_KEY KNOWN_HOSTS DEPLOY_SHA APP_DIGEST OPS_DIGEST; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v is empty (GitHub -> Settings -> Environments -> production)"
+              exit 1
+            fi
+          done
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o ServerAliveInterval=30 \
+            "deploy@$DEPLOY_HOST" "deploy $DEPLOY_SHA $APP_DIGEST $OPS_DIGEST"
+
+      - name: Verify public HTTPS endpoint
+        env:
+          API_URL: ${{ vars.API_URL || secrets.API_URL || 'https://api.zaroorat.com' }}
+        run: |
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "$API_URL/ready"
+          if ! curl -fsS "$API_URL/health" | grep -qE '"environment":"(prod|production)"'; then
+            echo "::error::$API_URL is not answering as the production environment"
             exit 1
           fi
-          kubectl run prisma-migrate-${{ github.run_id }} \
-            --namespace production \
-            --image="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}" \
-            --restart=Never \
-            --rm -i \
-            --env="MIGRATION_DATABASE_URL=$MIGRATION_DATABASE_URL" \
-            --command -- npx prisma migrate deploy
-
-      # Rolling update; readiness gates each pod (docs/04_Architecture/05_deployment-architecture.md "Zero-downtime deploys").
-      - name: Deploy
-        run: |
-          helm upgrade --install zaroorat-backend infrastructure/helm \
-            --namespace production \
-            --create-namespace \
-            --values infrastructure/helm/values.yaml \
-            --values infrastructure/helm/values-production.yaml \
-            --set image.repository="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" \
-            --set image.digest="${{ needs.build.outputs.digest }}" \
-            --atomic \
-            --wait \
-            --timeout 15m
-
-      # --atomic already reverts a failed release; this covers a deploy that
-      # succeeded but failed the post-deploy smoke check below.
-      - name: Smoke-check the core loop
-        run: |
-          for _ in $(seq 1 10); do
-            if curl -fsS "${{ vars.PRODUCTION_URL }}/health" > /dev/null; then
-              echo "Health check passed."
-              exit 0
-            fi
-            sleep 6
-          done
-          echo "::error::Health check never passed after deploy."
-          exit 1
-
-      - name: Roll back on failure
-        if: failure()
-        run: helm rollback zaroorat-backend --namespace production || true

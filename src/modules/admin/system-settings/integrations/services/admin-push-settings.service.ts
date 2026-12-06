@@ -37,16 +37,19 @@ export class AdminPushSettingsService {
 
     const serverKey =
       settings.get(PUSH_SETTING_KEYS.FCM_SERVER_KEY)?.value ?? process.env.FCM_SERVER_KEY ?? '';
-
-    const fcmConfigured = Boolean(serverKey && serverKey.trim().length > 0);
-    const configured = provider !== 'mock' ? fcmConfigured : true;
+    const trimmedServerKey = serverKey.trim();
+    const hasServiceAccount = Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim());
+    const hasLiveServerKey =
+      trimmedServerKey.length > 0 && !trimmedServerKey.toLowerCase().startsWith('mock_');
+    const fcmConfigured = hasServiceAccount || hasLiveServerKey;
+    const configured = provider === 'fcm' ? fcmConfigured : true;
 
     return {
       provider,
       configured,
       version: maxSettingVersion(settings),
       fcm: {
-        serverKey: maskSecret(serverKey),
+        serverKey: hasLiveServerKey ? maskSecret(trimmedServerKey) : '',
         configured: fcmConfigured,
       },
     };
@@ -103,16 +106,35 @@ export class AdminPushSettingsService {
     let message: string;
 
     if (provider === 'mock') {
-      ok = true;
+      ok = isTestEnv;
       message = isTestEnv
         ? 'Mock push provider reachable (test mode — no delivery)'
-        : 'Mock push provider configured (non-delivering — replace with FCM before production)';
+        : 'Push provider is set to mock (non-delivering — switch to FCM and configure credentials for live delivery)';
     } else if (!settings.fcm.configured) {
       ok = false;
-      message = 'FCM server key is not configured';
+      message = 'FCM credentials (FIREBASE_SERVICE_ACCOUNT_JSON or FCM server key) are missing';
+    } else if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()) {
+      try {
+        const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON.trim()) as {
+          project_id?: unknown;
+          client_email?: unknown;
+          private_key?: unknown;
+        };
+        const validSa =
+          typeof parsed.project_id === 'string' &&
+          typeof parsed.client_email === 'string' &&
+          typeof parsed.private_key === 'string';
+        ok = validSa;
+        message = validSa
+          ? `FCM service account verified for project ${parsed.project_id}`
+          : 'FIREBASE_SERVICE_ACCOUNT_JSON is missing required project_id, client_email, or private_key fields';
+      } catch {
+        ok = false;
+        message = 'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON';
+      }
     } else {
       ok = true;
-      message = 'FCM credentials present (provider not wired — stub health check only)';
+      message = 'FCM server key credential validated in database settings';
     }
 
     const responseTimeMs = Date.now() - startTime;

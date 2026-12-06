@@ -7,7 +7,8 @@ import { DriverService } from '@modules/drivers/services/driver.service.js';
 import { DRIVER_DOCUMENT_TYPE } from '@modules/drivers/constants/driver.constants.js';
 import { DocumentValidationError } from '@modules/drivers/errors/driver.errors.js';
 import type { VerificationStatus } from '@modules/drivers/types/index.js';
-import { generateDriverCode } from '@modules/drivers/utils/driver-code.util.js';
+import { allocateUniqueDriverCode } from '@modules/drivers/utils/driver-code.util.js';
+import { allocateUniqueCustomerCode } from '@modules/auth/utils/customer-code.util.js';
 import { VEHICLE_DOCUMENT_TYPE } from '@config/vehicle/vehicle.config.js';
 import { ReferralApplyService, ReferralError } from '@modules/referrals/index.js';
 import { lockForAudit, recordAdminAction, type AuditActor } from '../../audit/index.js';
@@ -22,7 +23,12 @@ import {
   type DriverDetailsDto,
   type DriverListItemDto,
 } from '../drivers/driver.service.js';
-import type { CreateManualApplicationBody, ListApplicationsQuery } from './application.schemas.js';
+import { resolveIstDateBounds } from '../utils/date-range.util.js';
+import type {
+  ApplicationStatsQuery,
+  CreateManualApplicationBody,
+  ListApplicationsQuery,
+} from './application.schemas.js';
 
 export type ApplicationStatusDto =
   'pending_review' | 'under_review' | 'approved' | 'rejected' | 'resubmission_required';
@@ -228,6 +234,109 @@ function isFileId(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
 
+export interface UploadedFileMeta {
+  id: string;
+  contentType: string | null;
+  fileName: string | null;
+}
+
+function isPdfRef(ref: string | undefined, fileById: Map<string, UploadedFileMeta>): boolean {
+  if (!ref) return false;
+  const trimmed = ref.trim();
+  if (!trimmed) return false;
+  const cleanUrl = trimmed.toLowerCase().split(/[?#]/)[0] ?? '';
+  if (cleanUrl.endsWith('.pdf')) return true;
+  if (isFileId(trimmed)) {
+    const file = fileById.get(trimmed);
+    if (!file) return false;
+    if (file.contentType?.toLowerCase().includes('pdf')) return true;
+    if (file.fileName?.toLowerCase().endsWith('.pdf')) return true;
+  }
+  return false;
+}
+
+/**
+ * Enforces image-only format on portrait/vehicle photos and Driver App parity on
+ * two-sided documents (front+back images OR a single multi-page PDF).
+ */
+export function validateManualDocumentFiles(
+  input: CreateManualApplicationBody,
+  fileById: Map<string, UploadedFileMeta>,
+): { aadhaarIsPdf: boolean; licenseIsPdf: boolean; rcIsPdf: boolean } {
+  const imageOnlyFields: Array<[string, string | undefined]> = [
+    ['Profile photo', input.profilePhotoUrl],
+    ['Driver selfie', input.driverSelfieUrl],
+    ['Vehicle front photo', input.vehicleFrontPhotoUrl],
+    ['Vehicle back photo', input.vehicleBackPhotoUrl],
+  ];
+  for (const [label, ref] of imageOnlyFields) {
+    if (isPdfRef(ref, fileById)) {
+      throw new DocumentValidationError(
+        `${label} must be an image file (JPG, PNG, or WEBP). PDF files are not allowed.`,
+      );
+    }
+  }
+
+  const checkTwoSided = (
+    label: string,
+    frontRef: string | undefined,
+    backRef: string | undefined,
+  ) => {
+    const front = frontRef?.trim() || undefined;
+    const back = backRef?.trim() || undefined;
+    if (!front && back) {
+      throw new DocumentValidationError(
+        `${label} front side is required when back side is provided`,
+      );
+    }
+    if (!front) return false;
+    if (isPdfRef(front, fileById)) {
+      return true;
+    }
+    if (back && isPdfRef(back, fileById)) {
+      throw new DocumentValidationError(
+        `${label} back side must be an image. Upload a single multi-page PDF in the front field instead.`,
+      );
+    }
+    if (isFileId(front) && fileById.has(front) && !back) {
+      throw new DocumentValidationError(
+        `${label} requires both front and back images, or a single PDF containing both sides`,
+      );
+    }
+    return false;
+  };
+
+  return {
+    aadhaarIsPdf: checkTwoSided('Aadhaar', input.aadhaarFrontUrl, input.aadhaarBackUrl),
+    licenseIsPdf: checkTwoSided('Driving license', input.licenseFrontUrl, input.licenseBackUrl),
+    rcIsPdf: checkTwoSided('RC', input.rcUrl, input.rcBackUrl),
+  };
+}
+
+function collectManualFileIds(input: CreateManualApplicationBody): string[] {
+  const refs = [
+    input.profilePhotoUrl,
+    input.driverSelfieUrl,
+    input.aadhaarFrontUrl,
+    input.aadhaarBackUrl,
+    input.panUrl,
+    input.licenseFrontUrl,
+    input.licenseBackUrl,
+    input.rcUrl,
+    input.rcBackUrl,
+    input.insuranceUrl,
+    input.permitUrl,
+    input.pollutionUrl,
+    input.fitnessUrl,
+    input.vehicleFrontPhotoUrl,
+    input.vehicleBackPhotoUrl,
+    input.policeVerificationUrl,
+  ];
+  return Array.from(
+    new Set(refs.map((r) => r?.trim()).filter((r): r is string => Boolean(r && isFileId(r)))),
+  );
+}
+
 function pickFileRef(...refs: Array<string | undefined>): { fileUrl?: string; fileId?: string } {
   const ref = pickUrl(...refs);
   if (!ref) return {};
@@ -262,7 +371,7 @@ export class AdminApplicationService {
     return only;
   }
 
-  async getVerificationStats(): Promise<{
+  async getVerificationStats(query?: ApplicationStatsQuery): Promise<{
     total: number;
     approved: number;
     rejected: number;
@@ -281,23 +390,30 @@ export class AdminApplicationService {
       timestamp: string | null;
     }>;
   }> {
+    const createdAt = resolveIstDateBounds(query?.startDate, query?.endDate);
+    const baseWhere: Prisma.DriverWhereInput = {
+      deletedAt: null,
+      ...(createdAt ? { createdAt } : {}),
+    };
+
     const [counts, sentBack, suspendedCount, blockedCount, rejectedDrivers] = await Promise.all([
       this.databaseService.client.driver.groupBy({
         by: ['verificationStatus'],
+        where: baseWhere,
         _count: { _all: true },
       }),
       // Sent back for corrections: PENDING with the operator's instructions.
       this.databaseService.client.driver.count({
-        where: APPLICATION_STATUS_FILTER.resubmission_required,
+        where: { ...baseWhere, ...APPLICATION_STATUS_FILTER.resubmission_required },
       }),
       this.databaseService.client.driver.count({
-        where: { isSuspended: true, user: { status: { not: 'DEACTIVATED' } } },
+        where: { ...baseWhere, isSuspended: true, user: { status: { not: 'DEACTIVATED' } } },
       }),
       this.databaseService.client.driver.count({
-        where: { user: { status: 'DEACTIVATED' } },
+        where: { ...baseWhere, user: { status: 'DEACTIVATED' } },
       }),
       this.databaseService.client.driver.findMany({
-        where: { verificationStatus: 'REJECTED' },
+        where: { ...baseWhere, verificationStatus: 'REJECTED' },
         select: {
           id: true,
           driverCode: true,
@@ -390,6 +506,8 @@ export class AdminApplicationService {
         page: query.page,
         limit: query.limit,
         ...(query.search ? { search: query.search } : {}),
+        ...(query.startDate ? { startDate: query.startDate } : {}),
+        ...(query.endDate ? { endDate: query.endDate } : {}),
         status: 'all',
       },
       APPLICATION_STATUS_FILTER[query.status],
@@ -443,11 +561,23 @@ export class AdminApplicationService {
       ? await this.vehicleTypeService.resolveForConfig({ id: input.vehicleTypeId })
       : await this.onlyActiveTypeIn(VEHICLE_GROUP_CATEGORY[input.vehicleType]);
 
+    const referencedFileIds = collectManualFileIds(input);
+    const referencedFiles =
+      referencedFileIds.length > 0
+        ? await this.databaseService.client.file.findMany({
+            where: { id: { in: referencedFileIds } },
+            select: { id: true, contentType: true, fileName: true },
+          })
+        : [];
+    const fileById = new Map(referencedFiles.map((f) => [f.id, f]));
+    const { aadhaarIsPdf, licenseIsPdf, rcIsPdf } = validateManualDocumentFiles(input, fileById);
+
     const driverId = await this.databaseService.client.$transaction(async (tx) => {
       const user =
         existingUser ??
         (await tx.user.create({
           data: {
+            customerCode: await allocateUniqueCustomerCode(tx),
             phoneNumber: phone,
             status: 'ACTIVE',
             isPhoneVerified: true,
@@ -475,10 +605,12 @@ export class AdminApplicationService {
         });
       }
 
+      const driverCode = await allocateUniqueDriverCode(tx);
+
       const driver = await tx.driver.create({
         data: {
           userId: user.id,
-          driverCode: generateDriverCode(),
+          driverCode,
           verificationStatus: approveImmediately ? 'VERIFIED' : 'PENDING',
           ...(approveImmediately ? { approvedAt: new Date(), approvedBy: actorId } : {}),
           profile: {
@@ -493,9 +625,16 @@ export class AdminApplicationService {
               postalCode: input.postcode,
               preferredLanguage: input.preferredLanguage || 'English',
               profilePhoto: pickUrl(input.profilePhotoUrl, input.driverSelfieUrl) ?? null,
-              alternatePhone: input.emergencyContactNumber
-                ? normalizePhone(input.emergencyContactNumber)
-                : null,
+              bloodGroup: input.bloodGroup || null,
+              drivingExperienceYears:
+                typeof input.drivingExperienceYears === 'number' &&
+                !Number.isNaN(input.drivingExperienceYears)
+                  ? input.drivingExperienceYears
+                  : null,
+              alternatePhone:
+                input.alternatePhone && input.alternatePhone.trim().length > 0
+                  ? normalizePhone(input.alternatePhone)
+                  : null,
             },
           },
           wallet: {
@@ -503,6 +642,28 @@ export class AdminApplicationService {
           },
         },
       });
+
+      if (input.emergencyContactName && input.emergencyContactNumber) {
+        const existingPrimaryContact = await tx.emergencyContact.findFirst({
+          where: { userId: user.id, priority: 1 },
+          select: { id: true },
+        });
+        const contactPayload = {
+          contactName: input.emergencyContactName,
+          phoneNumber: normalizePhone(input.emergencyContactNumber),
+          relationship: input.emergencyContactRelationship || 'Emergency Contact',
+        };
+        if (existingPrimaryContact) {
+          await tx.emergencyContact.update({
+            where: { id: existingPrimaryContact.id },
+            data: contactPayload,
+          });
+        } else {
+          await tx.emergencyContact.create({
+            data: { userId: user.id, priority: 1, ...contactPayload },
+          });
+        }
+      }
 
       type DriverDocInput = {
         documentType: (typeof DRIVER_DOCUMENT_TYPE)[keyof typeof DRIVER_DOCUMENT_TYPE];
@@ -521,20 +682,22 @@ export class AdminApplicationService {
 
       const licenseFrontRef = pickFileRef(input.licenseFrontUrl);
       const licenseBackRef =
-        input.licenseBackUrl && isFileId(input.licenseBackUrl)
+        !licenseIsPdf && input.licenseBackUrl && isFileId(input.licenseBackUrl)
           ? { backFileId: input.licenseBackUrl }
           : {};
       pushDriverDoc({
         documentType: DRIVER_DOCUMENT_TYPE.DRIVING_LICENSE,
         documentNumber: input.licenseNo,
-        issuedAt: new Date(input.licenseIssueDate),
+        ...(input.licenseIssueDate && input.licenseIssueDate.trim().length > 0
+          ? { issuedAt: new Date(input.licenseIssueDate) }
+          : {}),
         expiresAt: new Date(input.licenseExpiry),
         ...licenseFrontRef,
         ...licenseBackRef,
       });
       const aadhaarFrontRef = pickFileRef(input.aadhaarFrontUrl);
       const aadhaarBackRef =
-        input.aadhaarBackUrl && isFileId(input.aadhaarBackUrl)
+        !aadhaarIsPdf && input.aadhaarBackUrl && isFileId(input.aadhaarBackUrl)
           ? { backFileId: input.aadhaarBackUrl }
           : {};
       pushDriverDoc({
@@ -549,16 +712,24 @@ export class AdminApplicationService {
         documentNumber: input.panNumber,
         ...panRef,
       });
-      const photoRef = pickFileRef(input.driverSelfieUrl, input.profilePhotoUrl);
+      const photoRef = pickFileRef(input.profilePhotoUrl, input.driverSelfieUrl);
       pushDriverDoc({
         documentType: DRIVER_DOCUMENT_TYPE.PROFILE_PHOTO,
         ...photoRef,
       });
       const rcRef = pickFileRef(input.rcUrl);
+      const rcBackRef =
+        !rcIsPdf && input.rcBackUrl && isFileId(input.rcBackUrl)
+          ? { backFileId: input.rcBackUrl }
+          : {};
+      const rcExpiryDate =
+        input.rcExpiry && input.rcExpiry.trim().length > 0 ? new Date(input.rcExpiry) : undefined;
       pushDriverDoc({
         documentType: DRIVER_DOCUMENT_TYPE.RC,
         documentNumber: input.rcNumber,
+        ...(rcExpiryDate ? { expiresAt: rcExpiryDate } : {}),
         ...rcRef,
+        ...rcBackRef,
       });
       const insuranceRef = pickFileRef(input.insuranceUrl);
       pushDriverDoc({
@@ -567,6 +738,17 @@ export class AdminApplicationService {
         expiresAt: new Date(input.insuranceExpiry),
         ...insuranceRef,
       });
+      if (input.policeVerificationUrl || input.policeVerificationNo) {
+        const pvRef = pickFileRef(input.policeVerificationUrl);
+        pushDriverDoc({
+          documentType: DRIVER_DOCUMENT_TYPE.POLICE_VERIFICATION,
+          ...(input.policeVerificationNo ? { documentNumber: input.policeVerificationNo } : {}),
+          ...pvRef,
+          ...(input.policeVerificationExpiry && input.policeVerificationExpiry.trim().length > 0
+            ? { expiresAt: new Date(input.policeVerificationExpiry) }
+            : {}),
+        });
+      }
 
       for (const doc of driverDocs) {
         await tx.driverDocument.create({
@@ -592,6 +774,7 @@ export class AdminApplicationService {
           make: input.brand,
           model: input.model,
           color: input.color,
+          ...(input.fuelType ? { fuelType: input.fuelType } : {}),
           seatingCapacity: input.seatCapacity,
           manufacturingYear: input.manufacturingYear,
           currentDriverId: driver.id,
@@ -617,7 +800,9 @@ export class AdminApplicationService {
       pushVehicleDoc({
         documentType: VEHICLE_DOCUMENT_TYPE.RC,
         documentNumber: input.rcNumber,
+        ...(rcExpiryDate ? { expiresAt: rcExpiryDate } : {}),
         ...rcRef,
+        ...rcBackRef,
       });
       pushVehicleDoc({
         documentType: VEHICLE_DOCUMENT_TYPE.INSURANCE,
@@ -648,6 +833,38 @@ export class AdminApplicationService {
           ...fitnessRef,
           ...(input.fitnessExpiry ? { expiresAt: new Date(input.fitnessExpiry) } : {}),
         });
+      }
+
+      if (input.vehicleFrontPhotoUrl || input.vehicleBackPhotoUrl) {
+        const vehiclePhotoFrontRef = pickFileRef(
+          input.vehicleFrontPhotoUrl,
+          input.vehicleBackPhotoUrl,
+        );
+        const vehiclePhotoBackRef =
+          input.vehicleBackPhotoUrl && isFileId(input.vehicleBackPhotoUrl)
+            ? { backFileId: input.vehicleBackPhotoUrl }
+            : {};
+        pushVehicleDoc({
+          documentType: VEHICLE_DOCUMENT_TYPE.VEHICLE_PHOTOS,
+          ...vehiclePhotoFrontRef,
+          ...vehiclePhotoBackRef,
+        });
+
+        const frontPhotoVal = pickUrl(input.vehicleFrontPhotoUrl);
+        if (frontPhotoVal) {
+          await tx.vehicleImage.create({
+            data: { vehicleId: vehicle.id, imageType: 'FRONT', imageUrl: frontPhotoVal },
+          });
+          await tx.vehicleImage.create({
+            data: { vehicleId: vehicle.id, imageType: 'EXTERIOR', imageUrl: frontPhotoVal },
+          });
+        }
+        const backPhotoVal = pickUrl(input.vehicleBackPhotoUrl);
+        if (backPhotoVal) {
+          await tx.vehicleImage.create({
+            data: { vehicleId: vehicle.id, imageType: 'BACK', imageUrl: backPhotoVal },
+          });
+        }
       }
 
       for (const doc of vehicleDocs) {

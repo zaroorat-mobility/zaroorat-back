@@ -1,8 +1,10 @@
 import { BaseRepository, DatabaseService } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
 import type { User, UserStatus } from '@core/database/types';
+import { allocateUniqueCustomerCode } from '../utils/customer-code.util.js';
 export interface CreateUserInput {
   phoneNumber: string;
+  customerCode?: string;
   status?: UserStatus;
   isPhoneVerified?: boolean;
   isEmailVerified?: boolean;
@@ -25,16 +27,24 @@ export class UserRepository extends BaseRepository {
     });
   }
   async create(input: CreateUserInput, tx?: TransactionClient): Promise<User> {
-    return (tx ?? this.client).user.create({
-      data: {
-        phoneNumber: input.phoneNumber,
-        isPhoneVerified: input.isPhoneVerified ?? false,
-        ...(input.isEmailVerified !== undefined ? { isEmailVerified: input.isEmailVerified } : {}),
-        ...(input.status !== undefined ? { status: input.status } : {}),
-        ...(input.email != null ? { email: input.email } : {}),
-        ...(input.passwordHash != null ? { passwordHash: input.passwordHash } : {}),
-      },
-    });
+    const createInTx = async (innerTx: TransactionClient): Promise<User> => {
+      const customerCode = input.customerCode ?? (await allocateUniqueCustomerCode(innerTx));
+      return innerTx.user.create({
+        data: {
+          customerCode,
+          phoneNumber: input.phoneNumber,
+          isPhoneVerified: input.isPhoneVerified ?? false,
+          ...(input.isEmailVerified !== undefined
+            ? { isEmailVerified: input.isEmailVerified }
+            : {}),
+          ...(input.status !== undefined ? { status: input.status } : {}),
+          ...(input.email != null ? { email: input.email } : {}),
+          ...(input.passwordHash != null ? { passwordHash: input.passwordHash } : {}),
+        },
+      });
+    };
+    if (tx) return createInTx(tx);
+    return this.client.$transaction(createInTx);
   }
   async updateStatus(id: string, status: UserStatus, tx?: TransactionClient): Promise<User> {
     return (tx ?? this.client).user.update({ where: { id }, data: { status } });

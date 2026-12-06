@@ -22,6 +22,7 @@ const sendMessageSchema = z.object({
 
 const CATEGORY_ALIASES: Record<string, string> = {
   trip_booking: 'RIDE_ISSUE',
+  account_billing: 'ACCOUNT',
   account_wallet: 'PAYMENT',
   safety_security: 'SAFETY',
   app_technical: 'APP_ISSUE',

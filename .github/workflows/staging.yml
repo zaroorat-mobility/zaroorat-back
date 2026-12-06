@@ -1,131 +1,133 @@
 name: Deploy staging
 
-# Every green merge to main lands on staging automatically, once DEPLOY_STAGING=true.
-# Production is a separate, tag-gated workflow.
+# main -> CI + Security (both must pass) -> build & push runtime + ops images by digest ->
+# SSH forced command on the DigitalOcean staging droplet -> public readiness check.
+# Nothing is built on the server.
+# Kill switch: set repo/env variable DEPLOY_STAGING='true' once the staging droplet is provisioned.
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-# Never let two deploys race the same environment.
 concurrency:
   group: deploy-staging
   cancel-in-progress: false
 
 permissions:
   contents: read
-  packages: write
 
 env:
-  HUSKY: '0'
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  # Fixed, not github.repository: compose files and deploy/bin/deploy.sh pull
+  # ghcr.io/zaroorat-mobility/zaroorat-backend.
+  IMAGE_NAME: zaroorat-mobility/zaroorat-backend
 
 jobs:
+  ci:
+    name: CI
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_STAGING == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  security:
+    name: Security
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_STAGING == 'true'
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+
   build:
-    name: Build & push image
-    # Kill switch while the app is still in development: nothing deploys until
-    # the repo variable DEPLOY_STAGING is set to 'true' (Settings > Variables).
-    if: vars.DEPLOY_STAGING == 'true'
+    name: Build & Push Images
+    needs: [ci, security]
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
     outputs:
-      image: ${{ steps.meta.outputs.tags }}
-      digest: ${{ steps.push.outputs.digest }}
+      app_digest: ${{ steps.app.outputs.digest }}
+      ops_digest: ${{ steps.ops.outputs.digest }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Derive tags
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=staging
-            type=sha,format=long
-
-      - name: Build & push
-        id: push
-        uses: docker/build-push-action@v6
+      - name: Build & push runtime image
+        id: app
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
+          target: prod
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:staging-latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Build & push ops image (migrate, seed, admin)
+        id: ops
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: ops
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}-ops
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:staging-ops-latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+
   deploy:
-    name: Migrate & deploy
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: Deploy to DigitalOcean STAGING
     needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: staging
+      url: https://staging-api.zaroorat.com
     steps:
-      - uses: actions/checkout@v5
-
-      # Fail fast with an actionable message instead of a confusing helm error.
-      - name: Check Helm chart is populated
-        run: |
-          if [ ! -s infrastructure/helm/Chart.yaml ]; then
-            echo "::error::infrastructure/helm/Chart.yaml is empty."
-            echo "The image was built and pushed successfully, but there is no chart to deploy."
-            echo "Populate infrastructure/helm/ (Chart.yaml, values.yaml, values-staging.yaml)"
-            echo "and configure the KUBE_CONFIG secret for the staging environment."
-            exit 1
-          fi
-
-      - name: Configure kubectl
-        run: |
-          mkdir -p "$HOME/.kube"
-          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > "$HOME/.kube/config"
-          chmod 600 "$HOME/.kube/config"
-
-      # Gated step, run before the new pods start. Migrations are expand-only and
-      # backward-compatible so old and new instances coexist during the rollout
-      # (docs/04_Architecture/05_deployment-architecture.md "Zero-downtime deploys").
-      # The schema owner, for migrations only — never the app's DATABASE_URL, which the Helm
-      # secret fills with the restricted runtime login. Two names, so one value cannot serve
-      # both (docs/15_Security/database-roles.md).
-      - name: Run database migrations
+      - name: Deploy over SSH (pinned host key, restricted key)
         env:
-          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST || secrets.DEPLOY_HOST }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          APP_DIGEST: ${{ needs.build.outputs.app_digest }}
+          OPS_DIGEST: ${{ needs.build.outputs.ops_digest }}
         run: |
-          if [ -z "$MIGRATION_DATABASE_URL" ]; then
-            echo "::error::secrets.MIGRATION_DATABASE_URL (schema owner) is not set."
+          for v in DEPLOY_HOST SSH_KEY KNOWN_HOSTS APP_DIGEST OPS_DIGEST; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v is empty (GitHub -> Settings -> Environments -> staging)"
+              exit 1
+            fi
+          done
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o ServerAliveInterval=30 \
+            "deploy@$DEPLOY_HOST" "deploy $GITHUB_SHA $APP_DIGEST $OPS_DIGEST"
+
+      - name: Verify public HTTPS endpoint
+        env:
+          API_URL: ${{ vars.API_URL || secrets.API_URL || 'https://staging-api.zaroorat.com' }}
+        run: |
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "$API_URL/ready"
+          if ! curl -fsS "$API_URL/health" | grep -q '"environment":"staging"'; then
+            echo "::error::$API_URL is not answering as the staging environment"
             exit 1
           fi
-          kubectl run prisma-migrate-${{ github.run_id }} \
-            --namespace staging \
-            --image="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}" \
-            --restart=Never \
-            --rm -i \
-            --env="MIGRATION_DATABASE_URL=$MIGRATION_DATABASE_URL" \
-            --command -- npx prisma migrate deploy
-
-      - name: Deploy
-        run: |
-          helm upgrade --install zaroorat-backend infrastructure/helm \
-            --namespace staging \
-            --create-namespace \
-            --values infrastructure/helm/values.yaml \
-            --values infrastructure/helm/values-staging.yaml \
-            --set image.repository="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" \
-            --set image.digest="${{ needs.build.outputs.digest }}" \
-            --wait \
-            --timeout 10m
-
-      - name: Roll back on failure
-        if: failure()
-        run: helm rollback zaroorat-backend --namespace staging || true

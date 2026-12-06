@@ -166,8 +166,8 @@ export class LocationStreamService {
             longitude: Number(targetLng),
           },
           destinationType,
-          ...(activeRide.mapProvider
-            ? { pinnedProvider: activeRide.mapProvider as MapProviderName }
+          ...(activeRide.mapProvider === 'google'
+            ? { pinnedProvider: 'google' as MapProviderName }
             : {}),
         });
         if (eta) {

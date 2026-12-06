@@ -144,7 +144,7 @@ describe('admin map configuration failure, fallback & resilience (integration)',
     // A row that decrypts, and a row that cannot — the shape left behind by a
     // key rotation that only some values were re-encrypted under.
     await systemSettingService.setSetting({
-      key: 'map.mappls.rest_api_key',
+      key: 'map.google.client_sdk_key',
       value: 'readable_key_value',
       category: 'maps',
       isSecret: true,
@@ -165,7 +165,7 @@ describe('admin map configuration failure, fallback & resilience (integration)',
 
     // The bad row does not take the category down with it, and it reads as null
     // rather than as a usable empty credential.
-    assert.equal(settings.get('map.mappls.rest_api_key')?.value, 'readable_key_value');
+    assert.equal(settings.get('map.google.client_sdk_key')?.value, 'readable_key_value');
     assert.equal(settings.get('map.google.api_key')?.value, null);
   });
 
@@ -272,10 +272,9 @@ describe('admin map configuration failure, fallback & resilience (integration)',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
-        primaryProvider: 'mappls',
-
+        primaryProvider: 'google',
         expectedVersion: 1, // Stale version!
-        providers: { mappls: { clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' } },
+        providers: { google: { apiKey: 'test_google_key_2' } },
       },
     });
 
@@ -335,42 +334,23 @@ describe('admin map configuration failure, fallback & resilience (integration)',
 
   // ─── 6. DYNAMIC RUNTIME SWITCHING & REDIS CACHE INVALIDATION ───────────────
 
-  it('6.1 dynamically resolves active map provider across updates without server restart', async () => {
+  it('6.1 dynamically resolves updated Google Maps configuration without server restart', async () => {
     const adminHeaders = await loginAdmin();
     const mapProviderService = container.resolve<MapProviderService>('mapProviderService');
 
-    // 1. Initial State -> Mappls Primary
-    const initialRes = await app.inject({
-      method: 'PUT',
-      url: '/api/v1/admin/settings/maps',
-      headers: adminHeaders,
-      payload: {
-        primaryProvider: 'mappls',
-
-        providers: { mappls: { clientId: 'test_mappls_id', clientSecret: 'test_mappls_secret' } },
-      },
-    });
-    assert.equal(initialRes.statusCode, 200, initialRes.payload);
-
-    let chain = await mapProviderService.resolveProviderChain();
-    assert.ok(chain.length === 1);
-    assert.equal(chain[0]?.providerName, 'mappls');
-
-    // 2. Switch Primary to Google (Zero Restart)
     const switchRes = await app.inject({
       method: 'PUT',
       url: '/api/v1/admin/settings/maps',
       headers: adminHeaders,
       payload: {
         primaryProvider: 'google',
-
         providers: { google: { apiKey: 'test_google_key_222' } },
       },
     });
     assert.equal(switchRes.statusCode, 200, switchRes.payload);
 
-    // Verify ProviderResolver immediately resolves Google as primary
-    chain = await mapProviderService.resolveProviderChain();
+    // Verify ProviderResolver resolves Google Maps immediately
+    const chain = await mapProviderService.resolveProviderChain();
     assert.ok(chain.length === 1);
     assert.equal(chain[0]?.providerName, 'google');
   });
