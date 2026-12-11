@@ -950,7 +950,7 @@ export class RideRequestService {
       throw new WalletRidesNotAcceptedError();
     }
     const profile = await this.userProfileRepository.findByUserId(input.customerId);
-    if (!profile?.firstName || !profile.lastName) {
+    if (!profile?.firstName?.trim()) {
       throw new IncompleteProfileError();
     }
     // The other half of onboarding, and it belongs here rather than at

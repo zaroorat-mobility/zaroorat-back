@@ -295,7 +295,7 @@ export class AdminStaffService {
           id,
           {
             ...(input.firstName !== undefined ? { firstName: input.firstName } : {}),
-            ...(input.lastName !== undefined ? { lastName: input.lastName ?? null } : {}),
+            ...(input.lastName !== undefined ? { lastName: input.lastName || null } : {}),
           },
           tx,
         );
