@@ -2,12 +2,34 @@ import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { realtimeConfig, geoConfig } from '@config';
 import { updateLocationSchema } from '@modules/drivers/schemas/driver.schemas.js';
-import { LocationService } from '@modules/drivers/services/location/location.service.js';
+import {
+  LocationService,
+  type RealtimeLocationBroadcastListener,
+} from '@modules/drivers/services/location/location.service.js';
+import {
+  FixDedupeStore,
+  LIVE_TRACKING_RIDE_STATUSES,
+  buildDriverLocationPayload,
+  buildEtaUpdatedPayload,
+  evaluateSequenceOrder,
+  extractValidNavProgress,
+  resolveActiveNavigationTarget,
+  resolveRideTravelMode,
+  resolveTrackingLegForRideStatus,
+  validateRecordedAtTimestamp,
+  type ActiveDriverRideLike,
+} from '@modules/drivers/services/location/location-pipeline.util.js';
 import { RideRepository } from '@modules/rides/repositories/ride.repository.js';
 import { RideLocationHistoryService } from '@modules/location/services/ride-location-history.service.js';
 import { RideEtaService } from '@modules/location/services/ride-eta.service.js';
+import { haversineMeters } from '@modules/location/utils/coordinate.util.js';
 import type { MapProviderName } from '@modules/admin/system-settings/map/types/map-settings.types.js';
 import type { ArrivalDetectionService } from '@modules/rides/services/arrival/arrival-detection.service.js';
+import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
+import {
+  evaluateNearbyProximityState,
+  resolveArrivalAndNearbyPolicy,
+} from '@modules/drivers/services/location/location-pipeline.util.js';
 import { SOCKET_EVENT, socketEnvelope, type SocketEnvelope } from './events.js';
 import {
   InvalidSocketPayloadError,
@@ -17,11 +39,7 @@ import {
 } from './realtime.errors.js';
 import type { SocketPrincipal } from './socket-auth.service.js';
 
-export const locationFrameSchema = updateLocationSchema.omit({ rideId: true }).extend({
-  recordedAt: z.string().datetime().optional(),
-  fixId: z.string().uuid().optional(),
-  sequence: z.number().int().nonnegative().optional(),
-});
+export const locationFrameSchema = updateLocationSchema.omit({ rideId: true });
 
 export type LocationFrame = z.infer<typeof locationFrameSchema>;
 
@@ -29,6 +47,8 @@ export interface AcceptedLocation {
   envelope: SocketEnvelope;
   etaEnvelope?: SocketEnvelope;
   persisted: boolean;
+  duplicate?: boolean;
+  targetRideId?: string | null;
 }
 
 interface DriverStreamState {
@@ -36,18 +56,13 @@ interface DriverStreamState {
   lastPersistedAtMs: number;
   lastRecordedAtMs: number;
   lastHistoryAtMs: number;
+  trackingSessionId?: string | null;
+  lastSequence?: number | null;
 }
-
-const LIVE_RIDE_STATUSES = new Set([
-  'ACCEPTED',
-  'DRIVER_ARRIVING',
-  'DRIVER_ARRIVED',
-  'IN_PROGRESS',
-  'DRIVER_AT_DROPOFF',
-]);
 
 export class LocationStreamService {
   private readonly state = new Map<string, DriverStreamState>();
+  private readonly fallbackDedupe = new FixDedupeStore();
 
   constructor(
     private readonly locationService: LocationService,
@@ -55,7 +70,14 @@ export class LocationStreamService {
     private readonly rideLocationHistoryService: RideLocationHistoryService,
     private readonly rideEtaService: RideEtaService,
     private readonly arrivalDetectionService?: ArrivalDetectionService,
+    private readonly platformConfigResolver?: PlatformConfigResolver,
   ) {}
+
+  registerRestLocationListener(listener: RealtimeLocationBroadcastListener | null): void {
+    if (typeof this.locationService?.setRealtimeLocationListener === 'function') {
+      this.locationService.setRealtimeLocationListener(listener);
+    }
+  }
 
   parse(payload: unknown): LocationFrame {
     const result = locationFrameSchema.safeParse(payload);
@@ -63,6 +85,13 @@ export class LocationStreamService {
       throw new InvalidSocketPayloadError('Malformed location frame', result.error.issues);
     }
     return result.data;
+  }
+
+  private async claimFix(driverId: string, fixId: string, now: number): Promise<boolean> {
+    if (typeof this.locationService?.claimFixId === 'function') {
+      return this.locationService.claimFixId(driverId, fixId, now);
+    }
+    return this.fallbackDedupe.claim(driverId, fixId, now);
   }
 
   async accept(
@@ -83,19 +112,70 @@ export class LocationStreamService {
       );
     }
 
-    const recordedAtMs = frame.recordedAt ? Date.parse(frame.recordedAt) : now;
-    if (Number.isNaN(recordedAtMs)) {
-      throw new InvalidSocketPayloadError('recordedAt is not a valid timestamp');
-    }
-    if (recordedAtMs > now + realtimeConfig.locationMaxAgeMs) {
-      throw new StaleLocationError('This location frame is timestamped in the future');
-    }
-    if (now - recordedAtMs > realtimeConfig.locationMaxAgeMs) {
+    const tsResult = validateRecordedAtTimestamp(
+      frame.recordedAt,
+      now,
+      realtimeConfig.locationMaxAgeMs,
+    );
+    if (!tsResult.valid || tsResult.recordedAtMs == null) {
+      if (tsResult.reason === 'invalid_timestamp') {
+        throw new InvalidSocketPayloadError('recordedAt is not a valid timestamp');
+      }
+      if (tsResult.reason === 'future_timestamp') {
+        throw new StaleLocationError('This location frame is timestamped in the future');
+      }
       throw new StaleLocationError();
     }
-    if (previous && recordedAtMs < previous.lastRecordedAtMs) {
+    const recordedAtMs = tsResult.recordedAtMs;
+    const recordedAtDate = tsResult.recordedAt ?? new Date(recordedAtMs);
+
+    const seqEval = evaluateSequenceOrder(previous, {
+      recordedAtMs,
+      trackingSessionId: frame.trackingSessionId,
+      sequence: frame.sequence,
+    });
+    if (!seqEval.accepted) {
       throw new StaleLocationError();
     }
+
+    const fixId = frame.fixId ?? randomUUID();
+    if (frame.fixId) {
+      const freshFix = await this.claimFix(driverId, frame.fixId, now);
+      if (!freshFix) {
+        return {
+          persisted: false,
+          duplicate: true,
+          targetRideId: null,
+          envelope: socketEnvelope(
+            fixId,
+            SOCKET_EVENT.DRIVER_LOCATION,
+            buildDriverLocationPayload({
+              driverId,
+              fixId,
+              trackingSessionId: frame.trackingSessionId ?? null,
+              sequence: frame.sequence ?? null,
+              latitude: frame.latitude,
+              longitude: frame.longitude,
+              heading: frame.heading ?? null,
+              bearing: frame.bearing ?? null,
+              speedKmh: frame.speedKmh ?? null,
+              accuracyMeters: frame.accuracyMeters ?? null,
+              recordedAt: recordedAtDate,
+            }),
+            recordedAtDate,
+          ),
+        };
+      }
+    }
+
+    const activeRideRaw = (await this.rideRepository.findActiveByDriver(driverId)) as
+      (ActiveDriverRideLike & { mapProvider?: string | null }) | null;
+    const activeRide =
+      activeRideRaw &&
+      LIVE_TRACKING_RIDE_STATUSES.has(activeRideRaw.status) &&
+      (activeRideRaw.driverId == null || activeRideRaw.driverId === driverId)
+        ? activeRideRaw
+        : null;
 
     const fix = {
       driverId,
@@ -106,26 +186,56 @@ export class LocationStreamService {
       ...(frame.speedKmh !== undefined ? { speedKmh: frame.speedKmh } : {}),
       ...(frame.accuracyMeters !== undefined ? { accuracyMeters: frame.accuracyMeters } : {}),
       ...(frame.isMockLocation !== undefined ? { isMockLocation: frame.isMockLocation } : {}),
+      ...(activeRide ? { rideId: activeRide.id } : {}),
+      ...(frame.trackingSessionId !== undefined
+        ? { trackingSessionId: frame.trackingSessionId }
+        : {}),
+      ...(frame.sequence !== undefined ? { sequence: frame.sequence } : {}),
+      ...(frame.navRemainingMeters !== undefined
+        ? { navRemainingMeters: frame.navRemainingMeters }
+        : {}),
+      ...(frame.navRemainingSeconds !== undefined
+        ? { navRemainingSeconds: frame.navRemainingSeconds }
+        : {}),
+      ...(frame.arrivalMode !== undefined ? { arrivalMode: frame.arrivalMode } : {}),
+      fixId,
+      recordedAt: recordedAtDate,
+      source: 'socket' as const,
     };
 
-    // `state` only paces this replica's writes and throttles this driver. It says
-    // nothing about whether a position is believable: every frame is judged against
-    // the stored fix, here or inside `updateLocation`, before anything below sees it.
     let shouldPersist =
       !previous || now - previous.lastPersistedAtMs >= realtimeConfig.locationPersistIntervalMs;
-    if (!shouldPersist) {
-      shouldPersist = (await this.locationService.verifyUnstoredFix(fix)).mustStore;
-    }
-    if (shouldPersist) {
-      await this.locationService.updateLocation(fix);
+    try {
+      if (!shouldPersist) {
+        shouldPersist = (await this.locationService.verifyUnstoredFix(fix)).mustStore;
+      }
+      if (shouldPersist) {
+        await this.locationService.updateLocation(fix);
+      } else if (typeof this.locationService.cacheEphemeralPosition === 'function') {
+        await this.locationService.cacheEphemeralPosition({
+          driverId,
+          latitude: frame.latitude,
+          longitude: frame.longitude,
+          recordedAt: recordedAtDate,
+          heading: frame.heading ?? null,
+          bearing: frame.bearing ?? null,
+          speedKmh: frame.speedKmh ?? null,
+          accuracyMeters: frame.accuracyMeters ?? null,
+          fixId,
+          trackingSessionId: frame.trackingSessionId ?? null,
+          sequence: frame.sequence ?? null,
+        });
+      }
+    } catch (err) {
+      if ((err as { code?: unknown })?.code === 'STALE_LOCATION') {
+        throw new StaleLocationError(err instanceof Error ? err.message : undefined);
+      }
+      throw err;
     }
 
-    const fixId = frame.fixId ?? randomUUID();
-    const activeRide = await this.rideRepository.findActiveByDriver(driverId);
     let historyRecorded = false;
     if (
       activeRide &&
-      LIVE_RIDE_STATUSES.has(activeRide.status) &&
       (!previous || now - previous.lastHistoryAtMs >= geoConfig.rideLocationSampleIntervalMs)
     ) {
       historyRecorded = await this.rideLocationHistoryService.recordPoint({
@@ -133,59 +243,58 @@ export class LocationStreamService {
         driverId,
         latitude: frame.latitude,
         longitude: frame.longitude,
-        heading: frame.heading ?? null,
+        heading: frame.heading ?? frame.bearing ?? null,
         speedKmh: frame.speedKmh ?? null,
         accuracyMeters: frame.accuracyMeters ?? null,
         fixId,
         sequence: frame.sequence ?? null,
-        recordedAt: new Date(recordedAtMs),
+        recordedAt: recordedAtDate,
       });
     }
 
+    const legType = activeRide ? resolveTrackingLegForRideStatus(activeRide.status) : null;
+    const navTarget = activeRide ? resolveActiveNavigationTarget(activeRide) : null;
+    const destinationVersion =
+      activeRide && typeof this.rideEtaService?.resolveDestinationVersion === 'function'
+        ? await this.rideEtaService.resolveDestinationVersion(activeRide.id)
+        : activeRide
+          ? 1
+          : null;
+
     let etaEnvelope: SocketEnvelope | undefined;
-    if (activeRide && LIVE_RIDE_STATUSES.has(activeRide.status)) {
-      const isBeforeTripStart =
-        activeRide.status === 'ACCEPTED' ||
-        activeRide.status === 'DRIVER_ARRIVING' ||
-        activeRide.status === 'DRIVER_ARRIVED';
-
-      const destinationType: 'PICKUP' | 'DROP' = isBeforeTripStart ? 'PICKUP' : 'DROP';
-      const targetLat = isBeforeTripStart
-        ? activeRide.request?.pickupLat
-        : activeRide.request?.dropLat;
-      const targetLng = isBeforeTripStart
-        ? activeRide.request?.pickupLng
-        : activeRide.request?.dropLng;
-
-      if (targetLat != null && targetLng != null) {
-        const eta = await this.rideEtaService.refreshEta({
-          rideId: activeRide.id,
-          driverPosition: { latitude: frame.latitude, longitude: frame.longitude },
-          destination: {
-            latitude: Number(targetLat),
-            longitude: Number(targetLng),
-          },
-          destinationType,
-          ...(activeRide.mapProvider === 'google'
-            ? { pinnedProvider: 'google' as MapProviderName }
-            : {}),
-        });
-        if (eta) {
-          etaEnvelope = socketEnvelope(
-            randomUUID(),
-            SOCKET_EVENT.ETA_UPDATED,
-            {
-              rideId: activeRide.id,
-              destinationType,
-              remainingDistanceMeters: eta.remainingDistanceMeters,
-              remainingDurationSeconds: eta.remainingDurationSeconds,
-              providerName: eta.providerName,
-              stale: eta.stale,
-              computedAt: eta.computedAt,
-            },
-            new Date(recordedAtMs),
-          );
-        }
+    if (activeRide && navTarget && destinationVersion != null) {
+      const travelMode = resolveRideTravelMode(activeRide);
+      const navProgress = extractValidNavProgress(
+        {
+          legType: frame.legType,
+          destinationVersion: frame.destinationVersion,
+          navRemainingMeters: frame.navRemainingMeters,
+          navRemainingSeconds: frame.navRemainingSeconds,
+        },
+        navTarget.legType,
+        destinationVersion,
+      );
+      const eta = await this.rideEtaService.refreshEta({
+        rideId: activeRide.id,
+        driverId,
+        driverPosition: { latitude: frame.latitude, longitude: frame.longitude },
+        destination: navTarget.destination,
+        ...(navTarget.waypoints.length > 0 ? { waypoints: navTarget.waypoints } : {}),
+        destinationType: navTarget.legType,
+        destinationVersion,
+        travelMode,
+        ...(activeRide.mapProvider === 'google'
+          ? { pinnedProvider: 'google' as MapProviderName }
+          : {}),
+        ...(navProgress ? { navProgress } : {}),
+      });
+      if (eta && (!eta.stale || eta.source === 'driver_nav_sdk')) {
+        etaEnvelope = socketEnvelope(
+          randomUUID(),
+          SOCKET_EVENT.ETA_UPDATED,
+          buildEtaUpdatedPayload(eta),
+          recordedAtDate,
+        );
       }
     }
 
@@ -199,6 +308,7 @@ export class LocationStreamService {
             accuracyMeters: frame.accuracyMeters,
             isMockLocation: frame.isMockLocation,
             recordedAt: recordedAtMs,
+            arrivalMode: frame.arrivalMode,
           },
           now,
         );
@@ -207,36 +317,94 @@ export class LocationStreamService {
       }
     }
 
+    let nearbyState: { isNearby: boolean; driverNearbyMeters: number } | null = null;
+    if (activeRide) {
+      if (typeof this.locationService?.evaluateNearbyForActiveRide === 'function') {
+        nearbyState = await this.locationService.evaluateNearbyForActiveRide({
+          driverId,
+          latitude: frame.latitude,
+          longitude: frame.longitude,
+        });
+      } else {
+        const policy = await resolveArrivalAndNearbyPolicy(this.platformConfigResolver);
+        const req = (activeRide as { request?: { pickupLat?: unknown; pickupLng?: unknown } })
+          .request;
+        const pLat = req?.pickupLat != null ? Number(req.pickupLat) : NaN;
+        const pLng = req?.pickupLng != null ? Number(req.pickupLng) : NaN;
+        const d =
+          Number.isFinite(pLat) && Number.isFinite(pLng)
+            ? haversineMeters(frame.latitude, frame.longitude, pLat, pLng)
+            : null;
+        nearbyState = {
+          isNearby: evaluateNearbyProximityState({
+            wasNearby: false,
+            distanceMeters: d,
+            entryRadiusMeters: policy.driverNearbyMeters,
+            rideStatus: activeRide.status,
+          }).isNearby,
+          driverNearbyMeters: policy.driverNearbyMeters,
+        };
+      }
+    }
+
     this.state.set(driverId, {
       lastAcceptedAtMs: now,
       lastRecordedAtMs: recordedAtMs,
       lastPersistedAtMs: shouldPersist ? now : (previous?.lastPersistedAtMs ?? now),
       lastHistoryAtMs: historyRecorded ? now : (previous?.lastHistoryAtMs ?? 0),
+      trackingSessionId: frame.trackingSessionId ?? previous?.trackingSessionId ?? null,
+      lastSequence: frame.sequence ?? previous?.lastSequence ?? null,
     });
 
     return {
       persisted: shouldPersist,
+      duplicate: false,
+      targetRideId: activeRide?.id ?? null,
       ...(etaEnvelope ? { etaEnvelope } : {}),
       envelope: socketEnvelope(
         fixId,
         SOCKET_EVENT.DRIVER_LOCATION,
-        {
+        buildDriverLocationPayload({
+          rideId: activeRide?.id ?? null,
           driverId,
+          fixId,
+          trackingSessionId: frame.trackingSessionId ?? null,
+          sequence: frame.sequence ?? null,
           latitude: frame.latitude,
           longitude: frame.longitude,
           heading: frame.heading ?? null,
+          bearing: frame.bearing ?? null,
           speedKmh: frame.speedKmh ?? null,
           accuracyMeters: frame.accuracyMeters ?? null,
-          recordedAt: new Date(recordedAtMs).toISOString(),
-          fixId,
-          sequence: frame.sequence ?? null,
-        },
-        new Date(recordedAtMs),
+          legType,
+          destinationVersion,
+          navRemainingMeters:
+            navTarget &&
+            destinationVersion != null &&
+            extractValidNavProgress(frame, navTarget.legType, destinationVersion)
+              ? (frame.navRemainingMeters ?? null)
+              : null,
+          navRemainingSeconds:
+            navTarget &&
+            destinationVersion != null &&
+            extractValidNavProgress(frame, navTarget.legType, destinationVersion)
+              ? (frame.navRemainingSeconds ?? null)
+              : null,
+          ...(nearbyState
+            ? {
+                isDriverNearby: nearbyState.isNearby,
+                driverNearbyMeters: nearbyState.driverNearbyMeters,
+              }
+            : {}),
+          recordedAt: recordedAtDate,
+        }),
+        recordedAtDate,
       ),
     };
   }
 
   forget(driverId: string): void {
     this.state.delete(driverId);
+    this.fallbackDedupe.forgetDriver(driverId);
   }
 }

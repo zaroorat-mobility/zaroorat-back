@@ -60,6 +60,18 @@ export class RoomAuthorizationService {
     if (!isCustomer && !isAssignedDriver) {
       throw new RoomAccessDeniedError(room.ride(rideId));
     }
+    if (
+      ride.status &&
+      [
+        'COMPLETED',
+        'CANCELLED_BY_CUSTOMER',
+        'CANCELLED_BY_DRIVER',
+        'CANCELLED_BY_SYSTEM',
+        'NO_DRIVERS_FOUND',
+      ].includes(ride.status)
+    ) {
+      throw new RoomAccessDeniedError(room.ride(rideId));
+    }
     return room.ride(rideId);
   }
 

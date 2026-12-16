@@ -30,6 +30,49 @@ describe('client ride view waiting policy', () => {
     const view = toClientRideView(ride({ freeWaitingMin: 3, waitingPerMin: 1 }) as never);
     const json = JSON.parse(JSON.stringify(view));
     assert.equal('pricingRule' in json.request, false);
+    assert.equal('pricingSnapshot' in json.request, false);
+  });
+
+  it('resolves waitingPolicy from Rental/Outstation/rateCard pricingSnapshot or Outstation plan when pricingRule is null', () => {
+    const rentalView = toClientRideView({
+      id: 'ride-rental',
+      status: 'DRIVER_ARRIVED',
+      serviceType: 'RENTAL',
+      request: {
+        pickupLat: 12.97,
+        pickupLng: 77.59,
+        serviceType: 'RENTAL',
+        pricingRule: null,
+        pricingSnapshot: {
+          serviceType: 'RENTAL',
+          rateCard: { freeWaitingMin: 3, perWaitingMinute: 3 },
+          rentalCard: { freeWaitingMin: 5, perWaitingMinute: 4 },
+        },
+      },
+    } as never);
+    assert.deepEqual(rentalView?.waitingPolicy, { freeMinutes: 5, perMinute: 4 });
+    const jsonRental = JSON.parse(JSON.stringify(rentalView));
+    assert.equal('pricingSnapshot' in jsonRental.request, false);
+
+    const outstationView = toClientRideView({
+      id: 'ride-out',
+      status: 'DRIVER_ARRIVED',
+      serviceType: 'OUTSTATION',
+      request: {
+        pickupLat: 12.97,
+        pickupLng: 77.59,
+        serviceType: 'OUTSTATION',
+        pricingRule: null,
+        outstationRatePlan: {
+          id: 'os-1',
+          code: 'OS1',
+          name: 'Airport',
+          freeWaitingMin: 15,
+          waitingPerMin: '2.50',
+        },
+      },
+    } as never);
+    assert.deepEqual(outstationView?.waitingPolicy, { freeMinutes: 15, perMinute: 2.5 });
   });
 });
 

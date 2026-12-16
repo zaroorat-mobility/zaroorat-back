@@ -9,7 +9,7 @@
       "recipient": "driver",
       "category": "RIDE_OFFER",
       "conditionalIds": ["requestId", "dispatchId", "expiresAt"],
-      "channelId": "ride-offer",
+      "channelId": "ride-offer-v2",
       "ttlMs": 45000,
       "collapseKey": "offer:<dispatchId>"
     },

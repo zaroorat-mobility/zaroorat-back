@@ -246,6 +246,19 @@ export const startRideSchema = z.object({
   }),
 });
 export type StartRideBody = z.infer<typeof startRideSchema>;
+
+export const arrivePickupExceptionSchema = z.object({
+  reasonCode: z.enum([
+    'GATE_BLOCKED',
+    'SECURITY_RESTRICTED',
+    'NO_STOPPING_ZONE',
+    'GPS_DRIFT_INDOORS',
+    'CUSTOMER_MOVED',
+    'OTHER',
+  ]),
+  note: z.string().trim().max(240).optional(),
+});
+export type ArrivePickupExceptionBody = z.infer<typeof arrivePickupExceptionSchema>;
 export const RIDE_END_REASON_CODES = [
   'RIDER_REQUESTED_END',
   'DESTINATION_CHANGED',

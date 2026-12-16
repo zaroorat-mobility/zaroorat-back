@@ -223,12 +223,41 @@ describe('Routes v2, legacy Directions fallback, Distance Matrix and Geocoding r
     assert.equal(calls[0]?.url.hostname, 'routes.googleapis.com');
     assert.equal(calls[0]?.url.pathname, '/directions/v2:computeRoutes');
     assert.equal(calls[0]?.body?.travelMode, 'DRIVE');
+    assert.equal(calls[0]?.body?.polylineQuality, 'HIGH_QUALITY');
     assert.equal(route.distanceMeters, 9100);
     assert.equal(route.durationSeconds, 1260);
     assert.equal(route.encodedPolyline, POLYLINE);
     assert.equal(route.path?.length, 3);
     assert.ok(Math.abs(route.path![0]!.latitude - 38.5) < 1e-5);
     assert.ok(Math.abs(route.path![2]!.longitude - -126.453) < 1e-5);
+  });
+
+  it('forwards multi-stop intermediates to Routes v2 computeRoutes in order', async () => {
+    const STOP = { latitude: 18.545, longitude: 73.88 };
+    const calls = stubFetch(
+      json(200, {
+        routes: [
+          {
+            distanceMeters: 10200,
+            duration: '1400s',
+            polyline: { encodedPolyline: POLYLINE },
+          },
+        ],
+      }),
+    );
+
+    const route = await outsideTestEnv(() =>
+      new GoogleMapsProvider({ apiKey: KEY }).getDirections(ORIGIN, DEST, {
+        intermediates: [STOP],
+      }),
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.body?.polylineQuality, 'HIGH_QUALITY');
+    assert.deepEqual(calls[0]?.body?.intermediates, [
+      { location: { latLng: { latitude: STOP.latitude, longitude: STOP.longitude } } },
+    ]);
+    assert.equal(route.distanceMeters, 10200);
   });
 
   it('falls back to legacy Google Directions API on Routes v2 403 without calling OSRM', async () => {
@@ -468,5 +497,82 @@ describe('Routes v2, legacy Directions fallback, Distance Matrix and Geocoding r
       if (saved === undefined) delete process.env.ALLOW_OFFLINE_ROUTING;
       else process.env.ALLOW_OFFLINE_ROUTING = saved;
     }
+  });
+
+  it('stitches step-level polylines when denser than simplified route overview polyline (Routes v2 + Legacy)', async () => {
+    const { encodeCoordinatesToPolyline } =
+      await import('../../../src/shared/geo/polyline.util.js');
+    const coarseOverview = encodeCoordinatesToPolyline([ORIGIN, DEST]);
+    const mid1 = { latitude: 18.54, longitude: 73.86 };
+    const mid2 = { latitude: 18.55, longitude: 73.89 };
+    const step1 = encodeCoordinatesToPolyline([ORIGIN, mid1]);
+    const step2 = encodeCoordinatesToPolyline([mid1, mid2, DEST]);
+
+    const calls = stubFetch(
+      json(200, {
+        routes: [
+          {
+            distanceMeters: 4500,
+            duration: '620s',
+            polyline: { encodedPolyline: coarseOverview },
+            legs: [
+              {
+                steps: [
+                  { polyline: { encodedPolyline: step1 } },
+                  { polyline: { encodedPolyline: step2 } },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const route = await outsideTestEnv(() =>
+      new GoogleMapsProvider({ apiKey: KEY }).getDirections(ORIGIN, DEST, {
+        travelMode: 'TWO_WHEELER',
+      }),
+    );
+
+    assert.equal(calls[0]?.body?.travelMode, 'TWO_WHEELER');
+    assert.equal(route.isSyntheticPath, undefined);
+    // Seam point `mid1` deduplicated: ORIGIN -> mid1 -> mid2 -> DEST = 4 vertices
+    assert.equal(route.path?.length, 4);
+    assert.ok(Math.abs((route.path?.[1]?.latitude ?? 0) - mid1.latitude) < 1e-4);
+
+    // Also verify Legacy Directions fallback prefers step polylines over coarse overview_polyline
+    mock.restoreAll();
+    mock.method(globalThis, 'fetch', async (input: string | URL) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'routes.googleapis.com') {
+        return new Response(JSON.stringify({ error: { status: 'PERMISSION_DENIED' } }), {
+          status: 403,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: 'OK',
+          routes: [
+            {
+              overview_polyline: { points: coarseOverview },
+              legs: [
+                {
+                  distance: { value: 4500 },
+                  duration: { value: 620 },
+                  steps: [{ polyline: { points: step1 } }, { polyline: { points: step2 } }],
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const legacyRoute = await outsideTestEnv(() =>
+      new GoogleMapsProvider({ apiKey: KEY }).getDirections(ORIGIN, DEST),
+    );
+    assert.equal(legacyRoute.path?.length, 4);
+    assert.equal(legacyRoute.isSyntheticPath, undefined);
   });
 });

@@ -12,6 +12,7 @@ export const RIDE_EVENT_CATALOG = {
   DISPATCH_OFFERED: 'ride.dispatch.offered',
   DISPATCH_REJECTED: 'ride.dispatch.rejected',
   DISPATCH_EXPIRED: 'ride.dispatch.expired',
+  DISPATCH_CANCELLED: 'ride.dispatch.cancelled',
   ACCEPTED: 'ride.accepted',
   DRIVER_NEARBY: 'ride.driver_nearby',
   DRIVER_ARRIVING: 'ride.driver_arriving',

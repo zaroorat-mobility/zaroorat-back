@@ -1,7 +1,12 @@
 import { decodeEncodedPolyline } from '@shared/geo/polyline.util.js';
 import type { RideEtaSnapshot } from '@modules/location/services/ride-eta.service.js';
+import {
+  resolveActiveNavigationLegForRideStatus,
+  resolveNavigationPhase,
+} from '@modules/drivers/services/location/location-pipeline.util.js';
 import type { FileRepository } from '@modules/files/repositories/file.repository.js';
 import type { FileStorageService } from '@modules/files/services/file-storage.service.js';
+import { RedisKeys } from '@core/cache/keys.js';
 import { logger } from '@shared/logger/index.js';
 /**
  * Shapes Prisma ride / offer rows for customer + driver mobile clients.
@@ -10,16 +15,95 @@ import { logger } from '@shared/logger/index.js';
 
 const FILE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DRIVER_PHOTO_TTL_SECONDS = 3600;
+const PICKUP_VERIFICATION_META_TTL_SECONDS = 86_400;
+
+export type PickupVerificationStatus = 'VERIFIED' | 'EXCEPTION' | 'OUTSIDE_ZONE' | 'UNKNOWN';
+
+export type PickupVerificationMethod = 'STANDARD_ARRIVAL' | 'EXCEPTION' | 'UNKNOWN';
+
+export interface PickupVerificationRuntimeMeta {
+  arrivalMethod?: 'STANDARD_ARRIVAL' | 'EXCEPTION';
+  arrivalLocationChecked?: boolean;
+  arrivalDistanceMeters?: number | null;
+  arrivalCheckedAt?: string | null;
+  exceptionReasonCode?: string | null;
+  startInsidePickupZone?: boolean | null;
+  startDistanceMeters?: number | null;
+  startCheckedAt?: string | null;
+}
+
+export interface RidePickupVerificationView {
+  verified: boolean;
+  startedInPickupZone: boolean | null;
+  status: PickupVerificationStatus;
+  method: PickupVerificationMethod;
+  verifiedAt: Date | string | null;
+  distanceMeters: number | null;
+  exceptionReasonCode: string | null;
+}
+
+type RedisKvClientLike = {
+  get?: (key: string) => Promise<string | null>;
+  set?: (...args: unknown[]) => Promise<unknown>;
+};
+
+function resolveRedisKvClient(redis: unknown): RedisKvClientLike | null {
+  if (!redis || typeof redis !== 'object') return null;
+  const candidate =
+    (redis as { provider?: { client?: RedisKvClientLike } }).provider?.client ??
+    (redis as RedisKvClientLike);
+  return candidate && typeof candidate.get === 'function' ? candidate : null;
+}
+
+export async function readPickupVerificationMeta(
+  redis: unknown,
+  rideId: string | null | undefined,
+): Promise<PickupVerificationRuntimeMeta | null> {
+  if (!rideId) return null;
+  const client = resolveRedisKvClient(redis);
+  if (!client?.get) return null;
+  try {
+    const raw = await client.get(RedisKeys.ridePickupVerification(rideId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as PickupVerificationRuntimeMeta) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function writePickupVerificationMeta(
+  redis: unknown,
+  rideId: string,
+  meta: PickupVerificationRuntimeMeta,
+): Promise<void> {
+  const client = resolveRedisKvClient(redis);
+  if (!client?.set) return;
+  try {
+    await client.set(
+      RedisKeys.ridePickupVerification(rideId),
+      JSON.stringify(meta),
+      'EX',
+      PICKUP_VERIFICATION_META_TTL_SECONDS,
+    );
+  } catch {
+    // Non-fatal: durable Postgres RideStatusEvent + Ride.arrivedAt still govern baseline state.
+  }
+}
 
 export interface ClientRideMedia {
   driverProfileImageUrl?: string | null;
   vehicleTypeImageUrl?: string | null;
   vehicleTypeIconUrl?: string | null;
+  pickupVerificationMeta?: PickupVerificationRuntimeMeta | null;
+  destinationVersion?: number | null;
 }
 
 export interface RideMediaDependencies {
   fileRepository?: FileRepository | undefined;
   fileStorageService?: FileStorageService | undefined;
+  pickupVerificationMeta?: PickupVerificationRuntimeMeta | null | undefined;
+  destinationVersion?: number | null | undefined;
 }
 
 type NameProfile = { firstName?: string | null; lastName?: string | null };
@@ -48,6 +132,7 @@ type VehicleTypeInput = {
   id: string;
   name: string;
   code: string;
+  category?: string | null;
   icon?: string | null;
   imageUrl?: string | null;
   imageFileId?: string | null;
@@ -63,9 +148,12 @@ type VehicleInput = {
 };
 
 type RideStopInput = {
+  id?: string;
   sequence?: number;
   stopType?: string;
   address?: string | null;
+  arrivedAt?: Date | string | null;
+  departedAt?: Date | string | null;
   lat?: unknown;
   lng?: unknown;
 };
@@ -94,6 +182,8 @@ type OutstationPlanInput = {
   driverAllowancePerDay?: unknown;
   oneWayDriverAllowance?: unknown;
   nightHaltAllowance?: unknown;
+  freeWaitingMin?: number | null;
+  waitingPerMin?: unknown;
   tollIncluded?: boolean | null;
   statePermitNote?: string | null;
 };
@@ -131,6 +221,7 @@ type RideRequestInput = {
   vehicleType?: VehicleTypeInput | null;
   stops?: RideRequestStopInput[] | null;
   pricingRule?: { freeWaitingMin?: number | null; waitingPerMin?: unknown } | null;
+  pricingSnapshot?: unknown;
 };
 
 type FareInput = {
@@ -216,6 +307,11 @@ type RideInput = {
   vehicleType?: VehicleTypeInput | null;
   request?: RideRequestInput | null;
   stops?: RideStopInput[] | null;
+  ratings?: Array<{
+    id?: string;
+    ratedBy?: string | null;
+    rating?: number | null;
+  }> | null;
   statusEvents?: Array<{
     id?: string;
     fromStatus?: string | null;
@@ -239,7 +335,7 @@ type OfferInput = {
   request?: RideRequestInput | null;
 };
 
-function dec(value: unknown): number | null {
+export function dec(value: unknown): number | null {
   if (value == null) return null;
   const n = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(n) ? n : null;
@@ -282,6 +378,8 @@ export const OUTSTATION_PLAN_CLIENT_SELECT = {
   driverAllowancePerDay: true,
   oneWayDriverAllowance: true,
   nightHaltAllowance: true,
+  freeWaitingMin: true,
+  waitingPerMin: true,
   tollIncluded: true,
   statePermitNote: true,
 } as const;
@@ -317,6 +415,7 @@ export const VEHICLE_TYPE_CLIENT_SELECT = {
   id: true,
   name: true,
   code: true,
+  category: true,
   icon: true,
   imageUrl: true,
   imageFileId: true,
@@ -360,7 +459,7 @@ export function resolveVehicleTypeImageUrl(vt: VehicleTypeInput | null | undefin
   return resolveSafeClientImageUrl(vt?.imageUrl);
 }
 
-function presentVehicleType(
+export function presentVehicleType(
   vt: VehicleTypeInput | null | undefined,
   media?: ClientRideMedia | null,
 ): Record<string, unknown> | null {
@@ -542,29 +641,79 @@ export const CLIENT_RIDE_INCLUDE = {
         orderBy: { sequence: 'asc' as const },
       },
       pricingRule: { select: { freeWaitingMin: true, waitingPerMin: true } },
+      pricingSnapshot: true,
     },
   },
   stops: {
-    select: { sequence: true, stopType: true, address: true },
+    select: {
+      id: true,
+      sequence: true,
+      stopType: true,
+      address: true,
+      arrivedAt: true,
+      departedAt: true,
+    },
     orderBy: { sequence: 'asc' as const },
   },
 } as const;
 
-function mapStops(stops: RideRequestStopInput[] | RideStopInput[] | null | undefined): Array<{
+const {
+  statusEvents: _historyOmitStatusEvents,
+  routePlan: _historyOmitRoutePlan,
+  ...CUSTOMER_HISTORY_RIDE_INCLUDE_BASE
+} = CLIENT_RIDE_INCLUDE;
+
+/** Lightweight client include for `/rides/history` (omits bulky polylines & status audit trails). */
+export const CUSTOMER_HISTORY_RIDE_INCLUDE = {
+  ...CUSTOMER_HISTORY_RIDE_INCLUDE_BASE,
+  ratings: {
+    where: { ratedBy: 'CUSTOMER' },
+    select: { id: true, ratedBy: true, rating: true },
+  },
+} as const;
+
+type ClientStopView = {
   sequence: number | null;
   latitude: number | null;
   longitude: number | null;
   address: string | null;
   stopType?: string | null;
-}> {
+  arrivedAt?: Date | string | null;
+  departedAt?: Date | string | null;
+  visited?: boolean;
+};
+
+function mapStops(
+  stops: RideRequestStopInput[] | RideStopInput[] | null | undefined,
+  rideStops?: RideStopInput[] | null | undefined,
+): ClientStopView[] {
   if (!stops?.length) return [];
-  return stops.map((stop) => ({
-    sequence: stop.sequence ?? null,
-    latitude: dec((stop as RideRequestStopInput).lat),
-    longitude: dec((stop as RideRequestStopInput).lng),
-    address: stop.address ?? null,
-    ...('stopType' in stop ? { stopType: stop.stopType ?? null } : {}),
-  }));
+  const stateBySeq = new Map<number, RideStopInput>();
+  for (const rs of rideStops ?? []) {
+    if (rs.sequence != null && Number.isFinite(Number(rs.sequence))) {
+      stateBySeq.set(Number(rs.sequence), rs);
+    }
+  }
+  return [...stops]
+    .sort((a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0))
+    .map((stop) => {
+      const seq = stop.sequence ?? null;
+      const rs = seq != null ? stateBySeq.get(seq) : undefined;
+      const arrivedAt = rs?.arrivedAt ?? (stop as RideStopInput).arrivedAt ?? null;
+      const departedAt = rs?.departedAt ?? (stop as RideStopInput).departedAt ?? null;
+      const visited = arrivedAt != null || departedAt != null;
+      const stopType = rs?.stopType ?? ('stopType' in stop ? stop.stopType : undefined);
+      return {
+        sequence: seq,
+        latitude: dec((stop as RideRequestStopInput).lat),
+        longitude: dec((stop as RideRequestStopInput).lng),
+        address: stop.address ?? null,
+        ...(stopType !== undefined ? { stopType: stopType ?? null } : {}),
+        ...(rideStops !== undefined || 'arrivedAt' in stop || 'departedAt' in stop
+          ? { arrivedAt, departedAt, visited }
+          : {}),
+      };
+    });
 }
 
 /** Shared Prisma include for customer-facing pending request reads. */
@@ -695,6 +844,162 @@ export function toDriverFareDto(f: FareInput | null | undefined): Record<string,
   };
 }
 
+type WaitingCardShape = {
+  freeWaitingMin?: unknown;
+  perWaitingMinute?: unknown;
+};
+
+function readWaitingPolicyFromCard(
+  rawCard: unknown,
+): { freeMinutes: number; perMinute: number } | null {
+  if (!rawCard || typeof rawCard !== 'object') return null;
+  const card = rawCard as WaitingCardShape;
+  const freeRaw = dec(card.freeWaitingMin);
+  const perMinRaw = dec(card.perWaitingMinute);
+  if (freeRaw == null && perMinRaw == null) return null;
+  return {
+    freeMinutes: freeRaw != null ? Math.max(0, Math.floor(freeRaw)) : 0,
+    perMinute: perMinRaw != null ? Math.max(0, perMinRaw) : 0,
+  };
+}
+
+function resolveRideWaitingPolicy(
+  req: RideRequestInput | null | undefined,
+  ride: RideInput,
+): { freeMinutes: number; perMinute: number } | null {
+  if (req?.pricingRule) {
+    return {
+      freeMinutes: req.pricingRule.freeWaitingMin ?? 0,
+      perMinute: dec(req.pricingRule.waitingPerMin) ?? 0,
+    };
+  }
+
+  const snap =
+    req?.pricingSnapshot && typeof req.pricingSnapshot === 'object'
+      ? (req.pricingSnapshot as {
+          serviceType?: unknown;
+          rateCard?: unknown;
+          rentalCard?: unknown;
+          outstationCard?: unknown;
+        })
+      : null;
+  if (snap) {
+    const svc = String(
+      req?.serviceType ?? ride.serviceType ?? snap.serviceType ?? 'INSTANT',
+    ).toUpperCase();
+    const cardPolicy =
+      svc === 'OUTSTATION'
+        ? (readWaitingPolicyFromCard(snap.outstationCard) ??
+          readWaitingPolicyFromCard(snap.rateCard))
+        : svc === 'RENTAL'
+          ? (readWaitingPolicyFromCard(snap.rentalCard) ?? readWaitingPolicyFromCard(snap.rateCard))
+          : readWaitingPolicyFromCard(snap.rateCard);
+    if (cardPolicy) return cardPolicy;
+  }
+
+  const outstationPlan = req?.outstationRatePlan ?? ride.outstationRatePlan ?? null;
+  if (
+    outstationPlan &&
+    (outstationPlan.freeWaitingMin != null || outstationPlan.waitingPerMin != null)
+  ) {
+    return {
+      freeMinutes: Math.max(0, outstationPlan.freeWaitingMin ?? 0),
+      perMinute: Math.max(0, dec(outstationPlan.waitingPerMin) ?? 0),
+    };
+  }
+
+  return null;
+}
+
+export function resolveRidePickupVerification(
+  ride: Pick<RideInput, 'arrivedAt' | 'statusEvents'>,
+  meta?: PickupVerificationRuntimeMeta | null,
+): RidePickupVerificationView {
+  const events = Array.isArray(ride.statusEvents) ? ride.statusEvents : [];
+  let arrivalEvent: NonNullable<RideInput['statusEvents']>[number] | null = null;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const evt = events[i];
+    if (evt?.toStatus === 'DRIVER_ARRIVED') {
+      arrivalEvent = evt;
+      break;
+    }
+  }
+
+  // Without a durable DRIVER_ARRIVED status event we cannot distinguish standard geofenced arrival
+  // from arrive-exception or admin override; never rely solely on PIN start or volatile metadata.
+  if (!arrivalEvent) {
+    return {
+      verified: false,
+      startedInPickupZone: null,
+      status: 'UNKNOWN',
+      method: 'UNKNOWN',
+      verifiedAt: null,
+      distanceMeters: null,
+      exceptionReasonCode: null,
+    };
+  }
+
+  const rawReason = typeof arrivalEvent.reason === 'string' ? arrivalEvent.reason.trim() : '';
+  if (rawReason.startsWith('EXCEPTION:')) {
+    const reasonParts = rawReason.slice('EXCEPTION:'.length).split(':');
+    const reasonCode = reasonParts[0]?.trim() || meta?.exceptionReasonCode?.trim() || null;
+    return {
+      verified: false,
+      startedInPickupZone: false,
+      status: 'EXCEPTION',
+      method: 'EXCEPTION',
+      verifiedAt: ride.arrivedAt ?? arrivalEvent.createdAt ?? meta?.arrivalCheckedAt ?? null,
+      distanceMeters: null,
+      exceptionReasonCode: reasonCode,
+    };
+  }
+
+  if (meta?.arrivalLocationChecked === false) {
+    return {
+      verified: false,
+      startedInPickupZone: null,
+      status: 'UNKNOWN',
+      method: 'UNKNOWN',
+      verifiedAt: ride.arrivedAt ?? arrivalEvent.createdAt ?? null,
+      distanceMeters: null,
+      exceptionReasonCode: null,
+    };
+  }
+
+  const verifiedAt = ride.arrivedAt ?? arrivalEvent.createdAt ?? meta?.arrivalCheckedAt ?? null;
+  const arrivalDist =
+    typeof meta?.arrivalDistanceMeters === 'number' && Number.isFinite(meta.arrivalDistanceMeters)
+      ? Math.max(0, Math.round(meta.arrivalDistanceMeters))
+      : null;
+
+  if (meta?.startInsidePickupZone === false) {
+    const startDist =
+      typeof meta.startDistanceMeters === 'number' && Number.isFinite(meta.startDistanceMeters)
+        ? Math.max(0, Math.round(meta.startDistanceMeters))
+        : null;
+    return {
+      verified: false,
+      startedInPickupZone: false,
+      status: 'OUTSIDE_ZONE',
+      method: 'STANDARD_ARRIVAL',
+      verifiedAt,
+      distanceMeters: startDist ?? arrivalDist,
+      exceptionReasonCode: null,
+    };
+  }
+
+  return {
+    verified: true,
+    startedInPickupZone:
+      typeof meta?.startInsidePickupZone === 'boolean' ? meta.startInsidePickupZone : null,
+    status: 'VERIFIED',
+    method: 'STANDARD_ARRIVAL',
+    verifiedAt,
+    distanceMeters: arrivalDist,
+    exceptionReasonCode: null,
+  };
+}
+
 export function toClientRideView(
   ride: RideInput | null | undefined,
   eta?: RideEtaSnapshot | null,
@@ -715,20 +1020,223 @@ export function toClientRideView(
   const driver = driverDisplayProfile(ride.driver, media?.driverProfileImageUrl);
   const customer = customerDisplayProfile(ride.customer);
   const vehicleType = ride.vehicleType ?? ride.vehicle?.vehicleType ?? null;
-  const stops = mapStops(req?.stops?.length ? req.stops : undefined);
+  const stops = mapStops(req?.stops?.length ? req.stops : undefined, ride.stops);
+  const remainingStops = stops.filter((s) => !s.visited);
 
   const routePlan =
     (ride as { routePlan?: { encodedPolyline?: string | null } | null }).routePlan ?? null;
-  const encodedPolyline = routePlan?.encodedPolyline ?? null;
-  let routePath: Array<{ latitude: number; longitude: number }> | null = null;
-  if (encodedPolyline) {
+  const bookingEncodedPolyline = routePlan?.encodedPolyline ?? null;
+  let bookingRoutePath: Array<{ latitude: number; longitude: number }> | null = null;
+  if (bookingEncodedPolyline) {
     try {
-      const decoded = decodeEncodedPolyline(encodedPolyline);
-      routePath = decoded.map((p) => ({ latitude: p.latitude, longitude: p.longitude }));
+      const decoded = decodeEncodedPolyline(bookingEncodedPolyline);
+      bookingRoutePath = decoded.map((p) => ({ latitude: p.latitude, longitude: p.longitude }));
     } catch {
-      routePath = null;
+      bookingRoutePath = null;
     }
   }
+  const bookingRoute = {
+    encodedPolyline: bookingEncodedPolyline,
+    routePath: bookingRoutePath,
+    available: bookingRoutePath != null && bookingRoutePath.length > 0,
+  };
+
+  const activeNavLeg = resolveActiveNavigationLegForRideStatus(ride.status);
+  const preCheckTargetLat =
+    activeNavLeg === 'PICKUP' ? pickupLat : activeNavLeg === 'DROP' ? dropLat : null;
+  const preCheckTargetLng =
+    activeNavLeg === 'PICKUP' ? pickupLng : activeNavLeg === 'DROP' ? dropLng : null;
+  const etaLeg = eta ? (eta.legType ?? eta.destinationType) : null;
+  const etaTargetMatches = (() => {
+    if (!eta || activeNavLeg === null || preCheckTargetLat == null || preCheckTargetLng == null) {
+      return false;
+    }
+    if (!eta.activeTarget) return true;
+    if (
+      activeNavLeg === 'PICKUP' &&
+      Array.isArray(eta.activeTarget.waypoints) &&
+      eta.activeTarget.waypoints.length > 0
+    ) {
+      return false;
+    }
+    const dLat = (eta.activeTarget.latitude - preCheckTargetLat) * 111_320;
+    const dLng =
+      (eta.activeTarget.longitude - preCheckTargetLng) *
+      111_320 *
+      Math.cos((preCheckTargetLat * Math.PI) / 180);
+    return Math.hypot(dLat, dLng) <= 80;
+  })();
+  const matchingEta =
+    eta &&
+    activeNavLeg !== null &&
+    (!eta.rideId || eta.rideId === ride.id) &&
+    etaLeg === activeNavLeg &&
+    etaTargetMatches &&
+    (!ride.driverId || !eta.driverId || eta.driverId === ride.driverId)
+      ? eta
+      : null;
+
+  const explicitDestinationVersion =
+    typeof media?.destinationVersion === 'number' &&
+    Number.isInteger(media.destinationVersion) &&
+    media.destinationVersion >= 1
+      ? media.destinationVersion
+      : null;
+  const resolvedDestinationVersion = matchingEta?.destinationVersion ?? explicitDestinationVersion;
+  const destinationVersion = resolvedDestinationVersion ?? 1;
+
+  const activeTarget =
+    activeNavLeg === 'PICKUP' && pickupLat != null && pickupLng != null
+      ? {
+          legType: 'PICKUP' as const,
+          destinationVersion,
+          latitude: pickupLat,
+          longitude: pickupLng,
+          waypoints: [] as Array<{
+            latitude: number;
+            longitude: number;
+            address?: string | null;
+            sequence?: number | null;
+          }>,
+        }
+      : activeNavLeg === 'DROP' && dropLat != null && dropLng != null
+        ? {
+            legType: 'DROP' as const,
+            destinationVersion,
+            latitude: dropLat,
+            longitude: dropLng,
+            waypoints: remainingStops
+              .filter(
+                (s): s is ClientStopView & { latitude: number; longitude: number } =>
+                  s.latitude != null &&
+                  s.longitude != null &&
+                  Number.isFinite(s.latitude) &&
+                  Number.isFinite(s.longitude) &&
+                  !(s.latitude === 0 && s.longitude === 0),
+              )
+              .map((s) => ({
+                sequence: s.sequence,
+                latitude: s.latitude,
+                longitude: s.longitude,
+                address: s.address,
+              })),
+          }
+        : null;
+
+  const candidateOrigin =
+    (matchingEta as { origin?: { latitude: number; longitude: number } | null } | null)?.origin ??
+    null;
+  let activeLegPath: Array<{ latitude: number; longitude: number }> | null =
+    matchingEta?.routePath && matchingEta.routePath.length >= 2 ? matchingEta.routePath : null;
+  if (!activeLegPath && matchingEta?.encodedPolyline) {
+    try {
+      const decoded = decodeEncodedPolyline(matchingEta.encodedPolyline);
+      if (decoded.length >= 2) {
+        activeLegPath = decoded.map((p) => ({ latitude: p.latitude, longitude: p.longitude }));
+      }
+    } catch {
+      activeLegPath = null;
+    }
+  }
+  if (activeLegPath && activeLegPath.length === 2) {
+    const a = activeLegPath[0]!;
+    const b = activeLegPath[1]!;
+    const dLat = (b.latitude - a.latitude) * 111_320;
+    const dLng =
+      (b.longitude - a.longitude) *
+      111_320 *
+      Math.cos(((a.latitude + b.latitude) / 2) * (Math.PI / 180));
+    if (Math.hypot(dLat, dLng) > 45) {
+      activeLegPath = null;
+    }
+  }
+  // Reject any polyline whose last coordinate clearly terminates at the opposite endpoint
+  // (e.g. legacy pickup->drop geometry masquerading as TO_PICKUP).
+  if (
+    activeLegPath &&
+    activeLegPath.length >= 2 &&
+    activeNavLeg &&
+    pickupLat != null &&
+    pickupLng != null &&
+    dropLat != null &&
+    dropLng != null
+  ) {
+    const pairDistLat = (dropLat - pickupLat) * 111_320;
+    const pairDistLng = (dropLng - pickupLng) * 111_320 * Math.cos((pickupLat * Math.PI) / 180);
+    if (Math.hypot(pairDistLat, pairDistLng) > 250) {
+      const lastPt = activeLegPath[activeLegPath.length - 1]!;
+      const authLat = activeNavLeg === 'PICKUP' ? pickupLat : dropLat;
+      const authLng = activeNavLeg === 'PICKUP' ? pickupLng : dropLng;
+      const oppLat = activeNavLeg === 'PICKUP' ? dropLat : pickupLat;
+      const oppLng = activeNavLeg === 'PICKUP' ? dropLng : pickupLng;
+      const dAuth = Math.hypot(
+        (lastPt.latitude - authLat) * 111_320,
+        (lastPt.longitude - authLng) * 111_320 * Math.cos((authLat * Math.PI) / 180),
+      );
+      const dOpp = Math.hypot(
+        (lastPt.latitude - oppLat) * 111_320,
+        (lastPt.longitude - oppLng) * 111_320 * Math.cos((oppLat * Math.PI) / 180),
+      );
+      if (dOpp < 250 && dAuth > dOpp * 2 + 150) {
+        activeLegPath = null;
+      }
+    }
+  }
+  const activeLegPolyline =
+    activeLegPath && matchingEta?.encodedPolyline ? matchingEta.encodedPolyline : null;
+  const navigationPhase = resolveNavigationPhase(ride.status);
+  const activeRoute =
+    activeNavLeg !== null
+      ? {
+          rideId: ride.id,
+          driverId: ride.driverId ?? null,
+          legType: activeNavLeg,
+          navigationPhase,
+          routeVersion: matchingEta?.routeVersion ?? null,
+          destinationVersion,
+          origin: candidateOrigin ?? activeLegPath?.[0] ?? null,
+          activeTarget,
+          encodedPolyline: activeLegPolyline,
+          routePolyline: activeLegPolyline,
+          routePath: activeLegPath,
+          remainingMeters: matchingEta?.remainingDistanceMeters ?? null,
+          remainingSeconds: matchingEta?.remainingDurationSeconds ?? null,
+          available:
+            Boolean(activeLegPolyline) || (activeLegPath != null && activeLegPath.length >= 2),
+        }
+      : null;
+
+  // Legacy top-level routePath / encodedPolyline compatibility:
+  // NEVER expose booking `pickup -> drop` geometry during PICKUP or waiting (`DRIVER_ARRIVED`).
+  const statusUpper = String(ride.status ?? '').toUpperCase();
+  const isPickupOrWaiting =
+    statusUpper === 'ACCEPTED' ||
+    statusUpper === 'DRIVER_ARRIVING' ||
+    statusUpper === 'DRIVER_ARRIVED';
+  const isTerminalRide =
+    statusUpper === 'COMPLETED' ||
+    statusUpper === 'CANCELLED_BY_CUSTOMER' ||
+    statusUpper === 'CANCELLED_BY_DRIVER' ||
+    statusUpper === 'CANCELLED_BY_SYSTEM' ||
+    statusUpper === 'NO_DRIVERS_FOUND';
+  const encodedPolyline = isPickupOrWaiting
+    ? activeNavLeg === 'PICKUP'
+      ? activeLegPolyline
+      : null
+    : activeNavLeg === 'DROP'
+      ? activeLegPolyline
+      : isTerminalRide
+        ? bookingEncodedPolyline
+        : null;
+  const routePath = isPickupOrWaiting
+    ? activeNavLeg === 'PICKUP'
+      ? activeLegPath
+      : null
+    : activeNavLeg === 'DROP'
+      ? activeLegPath
+      : isTerminalRide
+        ? bookingRoutePath
+        : null;
 
   return {
     id: ride.id,
@@ -739,6 +1247,7 @@ export function toClientRideView(
     vehicleId: ride.vehicleId,
     vehicleTypeId: ride.vehicleTypeId,
     status: ride.status,
+    navigationPhase,
     serviceType: ride.serviceType ?? req?.serviceType ?? 'INSTANT',
     tripMode: ride.tripMode ?? req?.tripMode ?? null,
     returnAt: ride.returnAt ?? req?.returnAt ?? null,
@@ -760,27 +1269,44 @@ export function toClientRideView(
     quotedFare,
     boostAmount,
     totalOffered,
+    bookingRoute,
+    activeRoute,
+    ...(activeTarget ? { activeTarget } : {}),
     encodedPolyline,
     routePath,
     routeAvailable: routePath != null && routePath.length > 0,
-    eta: eta
+    eta: matchingEta
       ? {
-          destinationType: eta.destinationType,
-          remainingDistanceMeters: eta.remainingDistanceMeters,
-          remainingDurationSeconds: eta.remainingDurationSeconds,
-          providerName: eta.providerName,
-          stale: eta.stale,
-          computedAt: eta.computedAt,
+          destinationType: matchingEta.destinationType,
+          remainingDistanceMeters: matchingEta.remainingDistanceMeters,
+          remainingDurationSeconds: matchingEta.remainingDurationSeconds,
+          providerName: matchingEta.providerName,
+          stale: matchingEta.stale,
+          computedAt: matchingEta.computedAt,
+          ...(matchingEta.driverId ? { driverId: matchingEta.driverId } : {}),
+          ...(matchingEta.legType ? { legType: matchingEta.legType } : {}),
+          ...(matchingEta.routeVersion !== undefined
+            ? { routeVersion: matchingEta.routeVersion }
+            : {}),
+          ...(matchingEta.destinationVersion !== undefined
+            ? { destinationVersion: matchingEta.destinationVersion }
+            : {}),
+          ...(matchingEta.activeTarget ? { activeTarget: matchingEta.activeTarget } : {}),
+          ...(matchingEta.encodedPolyline ? { encodedPolyline: matchingEta.encodedPolyline } : {}),
+          ...(matchingEta.routePath && matchingEta.routePath.length >= 2
+            ? { routePath: matchingEta.routePath }
+            : {}),
+          ...(matchingEta.source ? { source: matchingEta.source } : {}),
         }
       : null,
+    ...(resolvedDestinationVersion != null
+      ? { destinationVersion: resolvedDestinationVersion }
+      : {}),
     stops,
-    // The booked rule's waiting terms, so the apps show what completion will bill.
-    waitingPolicy: req?.pricingRule
-      ? {
-          freeMinutes: req.pricingRule.freeWaitingMin ?? 0,
-          perMinute: dec(req.pricingRule.waitingPerMin) ?? 0,
-        }
-      : null,
+    remainingStops,
+    // The booked rule's waiting terms (with Rental/Outstation/snapshot fallbacks), so the apps show what completion will bill.
+    waitingPolicy: resolveRideWaitingPolicy(req, ride),
+    pickupVerification: resolveRidePickupVerification(ride, media?.pickupVerificationMeta),
     timeline: ride.statusEvents
       ? ride.statusEvents.map((e) => ({
           id: e.id,
@@ -845,11 +1371,24 @@ export function toClientRideView(
         }
       : null,
     vehicleType: presentVehicleType(vehicleType, media),
+    ...(isCustomer && ride.ratings !== undefined
+      ? (() => {
+          const customerRatingRow = Array.isArray(ride.ratings)
+            ? (ride.ratings.find((rt) => !rt.ratedBy || rt.ratedBy === 'CUSTOMER') ?? null)
+            : null;
+          return {
+            customerRating: customerRatingRow
+              ? { rated: true, rating: customerRatingRow.rating ?? null }
+              : { rated: false, rating: null },
+          };
+        })()
+      : {}),
     request: req
       ? {
           ...req,
           // Exposed once, normalised, as `waitingPolicy`.
           pricingRule: undefined,
+          pricingSnapshot: undefined,
           serviceType: req.serviceType ?? ride.serviceType ?? 'INSTANT',
           tripMode: req.tripMode ?? ride.tripMode ?? null,
           returnAt: req.returnAt ?? ride.returnAt ?? null,
@@ -930,7 +1469,16 @@ export async function toClientRideViewWithMedia(
     }
   }
 
-  return toClientRideView(ride, eta, { driverProfileImageUrl }, audience);
+  return toClientRideView(
+    ride,
+    eta,
+    {
+      driverProfileImageUrl,
+      pickupVerificationMeta: deps?.pickupVerificationMeta ?? null,
+      destinationVersion: deps?.destinationVersion ?? null,
+    },
+    audience,
+  );
 }
 
 /** Shape a RideRequest row for the customer app (active search / resume). */
@@ -1062,6 +1610,7 @@ export function toClientOfferView(
       estimatedDistanceKm: dec(req.estimatedDistanceKm),
       estimatedDurationMin: req.estimatedDurationMin,
       vehicleTypeId: req.vehicleTypeId,
+      vehicleType: presentVehicleType(req.vehicleType),
       passengerName: req.passengerName ?? null,
       passengerPhone: req.passengerPhone ?? null,
       pickupNotes: req.pickupNotes ?? null,

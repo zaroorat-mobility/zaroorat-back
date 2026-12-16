@@ -1,6 +1,7 @@
 import { DatabaseService } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
 import type { RideDispatch, RideRequest, DispatchResponse } from '../types';
+import { VEHICLE_TYPE_CLIENT_SELECT } from '../presenters/ride-client.presenter.js';
 export class RideDispatchRepository {
   constructor(private readonly db: DatabaseService) {}
   async createOffer(
@@ -79,6 +80,7 @@ export class RideDispatchRepository {
       include: {
         request: {
           include: {
+            vehicleType: { select: VEHICLE_TYPE_CLIENT_SELECT },
             rentalPackage: {
               select: {
                 id: true,
@@ -140,6 +142,47 @@ export class RideDispatchRepository {
       where: { requestId, response: 'PENDING' },
       data: { response: 'CANCELLED', respondedAt: new Date() },
     });
+  }
+
+  /** Lists currently pending dispatch offers for a request (optionally excluding the winning driver). */
+  async findPendingOffersForRequest(
+    requestId: string,
+    excludeDriverId?: string,
+    tx?: TransactionClient,
+  ): Promise<Array<{ id: string; driverId: string; requestId: string; expiresAt: Date | null }>> {
+    const client = tx ?? this.db.client;
+    return client.rideDispatch.findMany({
+      where: {
+        requestId,
+        response: 'PENDING',
+        ...(excludeDriverId ? { driverId: { not: excludeDriverId } } : {}),
+      },
+      select: { id: true, driverId: true, requestId: true, expiresAt: true },
+    });
+  }
+
+  /** Cancels pending dispatch offers for a driver outside the accepted request (or all when excludedRequestId omitted) and returns cancelled offer refs. */
+  async cancelPendingOffersForDriver(
+    driverId: string,
+    excludeRequestId?: string,
+    tx?: TransactionClient,
+  ): Promise<Array<{ id: string; driverId: string; requestId: string; expiresAt: Date | null }>> {
+    const client = tx ?? this.db.client;
+    const where = {
+      driverId,
+      response: 'PENDING' as const,
+      ...(excludeRequestId ? { requestId: { not: excludeRequestId } } : {}),
+    };
+    const pending = await client.rideDispatch.findMany({
+      where,
+      select: { id: true, driverId: true, requestId: true, expiresAt: true },
+    });
+    if (pending.length === 0) return [];
+    await client.rideDispatch.updateMany({
+      where: { id: { in: pending.map((offer) => offer.id) }, response: 'PENDING' },
+      data: { response: 'CANCELLED', respondedAt: new Date() },
+    });
+    return pending;
   }
   async findAllDriverIdsForRequest(requestId: string, tx?: TransactionClient): Promise<string[]> {
     const client = tx ?? this.db.client;

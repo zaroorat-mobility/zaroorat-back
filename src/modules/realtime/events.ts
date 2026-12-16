@@ -13,6 +13,7 @@ export const SOCKET_EVENT = {
   OFFER_RECEIVED: 'ride.offer.received',
   OFFER_REJECTED: 'ride.offer.rejected',
   OFFER_EXPIRED: 'ride.offer.expired',
+  OFFER_CANCELLED: 'ride.offer.cancelled',
 
   RIDE_REQUESTED: 'ride.requested',
   /// Server → the rider's own user room. Customer boosted the offer.

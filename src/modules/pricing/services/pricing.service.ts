@@ -984,12 +984,15 @@ export class PricingService {
     pickupLng: number;
     dropLat: number;
     dropLng: number;
+    travelMode?: 'DRIVE' | 'TWO_WHEELER';
   }): Promise<TripEstimate> {
     if (this.mapProviderService) {
       try {
         const result = await this.mapProviderService.getDirections(
           { latitude: params.pickupLat, longitude: params.pickupLng },
           { latitude: params.dropLat, longitude: params.dropLng },
+          undefined,
+          params.travelMode ? { travelMode: params.travelMode } : undefined,
         );
 
         const distanceKm = money(result.distanceMeters / 1000);
@@ -1002,6 +1005,7 @@ export class PricingService {
           source: result.providerName,
           ...(result.path?.length ? { path: result.path } : {}),
           ...(result.encodedPolyline ? { encodedPolyline: result.encodedPolyline } : {}),
+          ...(result.isSyntheticPath ? { isSyntheticPath: true } : {}),
         };
       } catch (err) {
         if (isOfflineRoutingEnabled() && err instanceof RoutingProviderUnavailableError) {
@@ -1034,22 +1038,77 @@ export class PricingService {
       source: 'haversine',
       path,
       encodedPolyline: encodeCoordinatesToPolyline(path),
+      isSyntheticPath: true,
     };
   }
 
-  /// A multi-stop journey, priced as the sum of its legs
-  /// (pickup → stop₁ → … → drop). Each leg is a separate directions call so a
-  /// detour through a stop is billed as driven, not as the straight pickup→drop
-  /// route. With only two points this is exactly `estimateTrip`.
-  async estimateRoute(points: ReadonlyArray<{ lat: number; lng: number }>): Promise<TripEstimate> {
+  /// A multi-stop journey, priced across its ordered waypoints
+  /// (pickup → stop₁ → … → drop). Uses Google Routes `intermediates` in a single
+  /// call when available so multi-stop polylines stay seamless without leg seams.
+  async estimateRoute(
+    points: ReadonlyArray<{ lat: number; lng: number }>,
+    options?: { travelMode?: 'DRIVE' | 'TWO_WHEELER' },
+  ): Promise<TripEstimate> {
     if (points.length < 2) {
       throw new Error('A route needs at least a pickup and a drop');
     }
+    if (points.length === 2) {
+      const from = points[0]!;
+      const to = points[1]!;
+      return this.estimateTrip({
+        pickupLat: from.lat,
+        pickupLng: from.lng,
+        dropLat: to.lat,
+        dropLng: to.lng,
+        ...(options?.travelMode ? { travelMode: options.travelMode } : {}),
+      });
+    }
+
+    if (this.mapProviderService) {
+      const first = points[0]!;
+      const last = points[points.length - 1]!;
+      const intermediates = points.slice(1, -1).map((p) => ({
+        latitude: p.lat,
+        longitude: p.lng,
+      }));
+      try {
+        const result = await this.mapProviderService.getDirections(
+          { latitude: first.lat, longitude: first.lng },
+          { latitude: last.lat, longitude: last.lng },
+          undefined,
+          {
+            intermediates,
+            ...(options?.travelMode ? { travelMode: options.travelMode } : {}),
+          },
+        );
+        const distanceKm = money(result.distanceMeters / 1000);
+        if (distanceKm <= 0) throw new ZeroDistanceTripError();
+        const durationMin = Math.max(1, Math.round(result.durationSeconds / 60));
+        return {
+          distanceKm,
+          durationMin,
+          source: result.providerName,
+          ...(result.path?.length ? { path: result.path } : {}),
+          ...(result.encodedPolyline ? { encodedPolyline: result.encodedPolyline } : {}),
+          ...(result.isSyntheticPath ? { isSyntheticPath: true } : {}),
+        };
+      } catch (err) {
+        if (isOfflineRoutingEnabled() && err instanceof RoutingProviderUnavailableError) {
+          logger.warn(
+            { err },
+            '[PricingService] Multi-stop route unavailable; falling back to leg offline routing',
+          );
+        } else {
+          throw err;
+        }
+      }
+    }
+
     let distanceKm = 0;
     let durationMin = 0;
     let source = '';
     const fullPath: Array<{ latitude: number; longitude: number }> = [];
-    let encodedPolyline: string | undefined;
+    let isSyntheticPath = false;
     for (let i = 1; i < points.length; i++) {
       const from = points[i - 1]!;
       const to = points[i]!;
@@ -1058,23 +1117,25 @@ export class PricingService {
         pickupLng: from.lng,
         dropLat: to.lat,
         dropLng: to.lng,
+        ...(options?.travelMode ? { travelMode: options.travelMode } : {}),
       });
       distanceKm += leg.distanceKm;
       durationMin += leg.durationMin;
       source ||= leg.source;
-      if (leg.path) {
-        fullPath.push(...leg.path);
-      }
-      if (leg.encodedPolyline && points.length === 2) {
-        encodedPolyline = leg.encodedPolyline;
+      if (leg.isSyntheticPath) isSyntheticPath = true;
+      if (leg.path?.length) {
+        if (fullPath.length > 0) fullPath.push(...leg.path.slice(1));
+        else fullPath.push(...leg.path);
       }
     }
     return {
       distanceKm: money(distanceKm),
       durationMin,
       source,
-      ...(fullPath.length > 0 ? { path: fullPath } : {}),
-      ...(encodedPolyline ? { encodedPolyline } : {}),
+      ...(fullPath.length > 0
+        ? { path: fullPath, encodedPolyline: encodeCoordinatesToPolyline(fullPath) }
+        : {}),
+      ...(isSyntheticPath ? { isSyntheticPath: true } : {}),
     };
   }
 

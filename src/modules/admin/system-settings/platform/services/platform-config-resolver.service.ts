@@ -1,3 +1,4 @@
+import type { RedisService } from '@core/cache/RedisService.js';
 import { geoConfig } from '@config/geo/geo.config.js';
 import { otpConfig } from '@config/otp/otp.config.js';
 import { paymentConfig } from '@config/payment/payment.config.js';
@@ -86,8 +87,77 @@ export async function resolveHomeRideTilesWithFreshUrls(
   );
 }
 
+export interface ResolvedRideConfig {
+  requestExpiryMinutes: number;
+  dispatchTimeoutSeconds: number;
+  dispatchBatchSize: number;
+  dispatchMaxRounds?: number;
+  dispatchMaxAttemptedDrivers?: number;
+  searchRadiusMeters: number;
+  maxSearchRadiusMeters: number;
+  cancellationGraceMinutes: number;
+  defaultCancellationFee: number;
+  commissionMinOnlineBalance: number;
+  scheduledMinLeadMinutes: number;
+  scheduledMaxAdvanceDays: number;
+  pickupGeofenceMeters: number;
+  dropGeofenceMeters: number;
+  driverNearbyMeters: number;
+  arrivalMaxAccuracyMeters: number;
+  arrivalRequiredFixes: number;
+  arrivalMaxFixAgeMs: number;
+  manualArrivalFixMaxAgeMs: number;
+  configVersion: number;
+}
+
+const RIDE_CONFIG_CACHE_TTL_MS = 15_000;
+const RIDE_CONFIG_VERSION_REDIS_KEY = 'system_settings:ride:version';
+
 export class PlatformConfigResolver {
-  constructor(private readonly systemSettingService: SystemSettingService) {}
+  private rideConfigCache: {
+    value: ResolvedRideConfig;
+    expiresAtMs: number;
+    sharedVersion: string | null;
+  } | null = null;
+  private rideConfigInflight: Promise<ResolvedRideConfig> | null = null;
+  private rideConfigVersion = 1;
+
+  constructor(
+    private readonly systemSettingService: SystemSettingService,
+    private readonly redisService?: RedisService,
+  ) {}
+
+  invalidateRideConfigCache(): void {
+    this.rideConfigVersion += 1;
+    this.rideConfigCache = null;
+    void this.bumpSharedRideConfigVersion();
+  }
+
+  async invalidateRideConfigCacheAsync(): Promise<void> {
+    this.rideConfigVersion += 1;
+    this.rideConfigCache = null;
+    await this.bumpSharedRideConfigVersion();
+  }
+
+  private async bumpSharedRideConfigVersion(): Promise<void> {
+    const client = this.redisService?.provider?.client;
+    if (!client) return;
+    try {
+      await client.incr(RIDE_CONFIG_VERSION_REDIS_KEY);
+    } catch {
+      // Fall back to local TTL invalidation when Redis is unavailable.
+    }
+  }
+
+  private async readSharedRideConfigVersion(): Promise<string | null> {
+    const client = this.redisService?.provider?.client;
+    if (!client) return null;
+    try {
+      return await client.get(RIDE_CONFIG_VERSION_REDIS_KEY);
+    } catch {
+      return null;
+    }
+  }
 
   async getGeneralConfig(app?: string) {
     const s = await this.systemSettingService.getCategorySettings('general');
@@ -126,50 +196,114 @@ export class PlatformConfigResolver {
     };
   }
 
-  async getRideConfig() {
-    const s = await this.systemSettingService.getCategorySettings('ride');
-    return {
-      requestExpiryMinutes: parseInt(
-        s.get(RIDE_SETTING_KEYS.REQUEST_EXPIRY_MINUTES)?.value,
-        rideConfig.requestExpiryMinutes,
-      ),
-      dispatchTimeoutSeconds: parseInt(
-        s.get(RIDE_SETTING_KEYS.DISPATCH_TIMEOUT_SECONDS)?.value,
-        rideConfig.dispatchTimeoutSeconds,
-      ),
-      dispatchBatchSize: parseInt(
-        s.get(RIDE_SETTING_KEYS.DISPATCH_BATCH_SIZE)?.value,
-        rideConfig.dispatchBatchSize,
-      ),
-      searchRadiusMeters: parseInt(
-        s.get(RIDE_SETTING_KEYS.SEARCH_RADIUS_METERS)?.value,
-        geoConfig.searchRadiusMeters,
-      ),
-      maxSearchRadiusMeters: parseInt(
-        s.get(RIDE_SETTING_KEYS.MAX_SEARCH_RADIUS_METERS)?.value,
-        geoConfig.maxSearchRadiusMeters,
-      ),
-      cancellationGraceMinutes: parseInt(
-        s.get(RIDE_SETTING_KEYS.CANCELLATION_GRACE_MINUTES)?.value,
-        rideConfig.cancellationGraceMinutes,
-      ),
-      defaultCancellationFee: parseFloat(
-        s.get(RIDE_SETTING_KEYS.DEFAULT_CANCELLATION_FEE)?.value,
-        rideConfig.defaultCancellationFee,
-      ),
-      commissionMinOnlineBalance: parseFloat(
-        s.get(RIDE_SETTING_KEYS.COMMISSION_MIN_ONLINE_BALANCE)?.value,
-        paymentConfig.commissionWalletMinOnlineBalance,
-      ),
-      scheduledMinLeadMinutes: parseInt(
-        s.get(RIDE_SETTING_KEYS.SCHEDULED_MIN_LEAD_MINUTES)?.value,
-        rideConfig.scheduledMinLeadMinutes,
-      ),
-      scheduledMaxAdvanceDays: parseInt(
-        s.get(RIDE_SETTING_KEYS.SCHEDULED_MAX_ADVANCE_DAYS)?.value,
-        rideConfig.scheduledMaxAdvanceDays,
-      ),
+  async getRideConfig(forceRefresh = false): Promise<ResolvedRideConfig> {
+    const now = Date.now();
+    const sharedVersion = await this.readSharedRideConfigVersion();
+    if (
+      !forceRefresh &&
+      this.rideConfigCache &&
+      this.rideConfigCache.expiresAtMs > now &&
+      this.rideConfigCache.sharedVersion === sharedVersion
+    ) {
+      return this.rideConfigCache.value;
+    }
+    if (!forceRefresh && this.rideConfigInflight) {
+      return this.rideConfigInflight;
+    }
+
+    const load = async (): Promise<ResolvedRideConfig> => {
+      const [s, latestSharedVersion] = await Promise.all([
+        this.systemSettingService.getCategorySettings('ride'),
+        this.readSharedRideConfigVersion(),
+      ]);
+      const resolved: ResolvedRideConfig = {
+        requestExpiryMinutes: parseInt(
+          s.get(RIDE_SETTING_KEYS.REQUEST_EXPIRY_MINUTES)?.value,
+          rideConfig.requestExpiryMinutes,
+        ),
+        dispatchTimeoutSeconds: parseInt(
+          s.get(RIDE_SETTING_KEYS.DISPATCH_TIMEOUT_SECONDS)?.value,
+          rideConfig.dispatchTimeoutSeconds,
+        ),
+        dispatchBatchSize: parseInt(
+          s.get(RIDE_SETTING_KEYS.DISPATCH_BATCH_SIZE)?.value,
+          rideConfig.dispatchBatchSize,
+        ),
+        dispatchMaxRounds: parseInt(
+          s.get(RIDE_SETTING_KEYS.DISPATCH_MAX_ROUNDS)?.value,
+          rideConfig.dispatchMaxRounds,
+        ),
+        dispatchMaxAttemptedDrivers: parseInt(
+          s.get(RIDE_SETTING_KEYS.DISPATCH_MAX_ATTEMPTED_DRIVERS)?.value,
+          rideConfig.dispatchMaxAttemptedDrivers,
+        ),
+        searchRadiusMeters: parseInt(
+          s.get(RIDE_SETTING_KEYS.SEARCH_RADIUS_METERS)?.value,
+          geoConfig.searchRadiusMeters,
+        ),
+        maxSearchRadiusMeters: parseInt(
+          s.get(RIDE_SETTING_KEYS.MAX_SEARCH_RADIUS_METERS)?.value,
+          geoConfig.maxSearchRadiusMeters,
+        ),
+        cancellationGraceMinutes: parseInt(
+          s.get(RIDE_SETTING_KEYS.CANCELLATION_GRACE_MINUTES)?.value,
+          rideConfig.cancellationGraceMinutes,
+        ),
+        defaultCancellationFee: parseFloat(
+          s.get(RIDE_SETTING_KEYS.DEFAULT_CANCELLATION_FEE)?.value,
+          rideConfig.defaultCancellationFee,
+        ),
+        commissionMinOnlineBalance: parseFloat(
+          s.get(RIDE_SETTING_KEYS.COMMISSION_MIN_ONLINE_BALANCE)?.value,
+          paymentConfig.commissionWalletMinOnlineBalance,
+        ),
+        scheduledMinLeadMinutes: parseInt(
+          s.get(RIDE_SETTING_KEYS.SCHEDULED_MIN_LEAD_MINUTES)?.value,
+          rideConfig.scheduledMinLeadMinutes,
+        ),
+        scheduledMaxAdvanceDays: parseInt(
+          s.get(RIDE_SETTING_KEYS.SCHEDULED_MAX_ADVANCE_DAYS)?.value,
+          rideConfig.scheduledMaxAdvanceDays,
+        ),
+        pickupGeofenceMeters: parseInt(
+          s.get(RIDE_SETTING_KEYS.PICKUP_GEOFENCE_METERS)?.value,
+          rideConfig.pickupGeofenceMeters,
+        ),
+        dropGeofenceMeters: parseInt(
+          s.get(RIDE_SETTING_KEYS.DROP_GEOFENCE_METERS)?.value,
+          rideConfig.dropGeofenceMeters,
+        ),
+        driverNearbyMeters: parseInt(
+          s.get(RIDE_SETTING_KEYS.DRIVER_NEARBY_METERS)?.value,
+          rideConfig.driverNearbyMeters,
+        ),
+        arrivalMaxAccuracyMeters: parseInt(
+          s.get(RIDE_SETTING_KEYS.ARRIVAL_MAX_ACCURACY_METERS)?.value,
+          rideConfig.arrivalMaxAccuracyMeters,
+        ),
+        arrivalRequiredFixes: parseInt(
+          s.get(RIDE_SETTING_KEYS.ARRIVAL_REQUIRED_FIXES)?.value,
+          rideConfig.arrivalRequiredFixes,
+        ),
+        arrivalMaxFixAgeMs: rideConfig.arrivalMaxFixAgeMs,
+        manualArrivalFixMaxAgeMs: rideConfig.manualArrivalFixMaxAgeMs,
+        configVersion: this.rideConfigVersion,
+      };
+      this.rideConfigCache = {
+        value: resolved,
+        expiresAtMs: Date.now() + RIDE_CONFIG_CACHE_TTL_MS,
+        sharedVersion: latestSharedVersion,
+      };
+      return resolved;
     };
+
+    const p = load().finally(() => {
+      if (this.rideConfigInflight === p) {
+        this.rideConfigInflight = null;
+      }
+    });
+    this.rideConfigInflight = p;
+    return p;
   }
 
   async getOtpConfig() {

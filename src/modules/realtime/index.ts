@@ -16,7 +16,11 @@ export function registerRealtimeModule(container: AwilixContainer): void {
   container.register({
     socketAuthService: asClass(SocketAuthService).singleton(),
     roomAuthorizationService: asClass(RoomAuthorizationService).singleton(),
-    locationStreamService: asClass(LocationStreamService).singleton(),
+    locationStreamService: asClass(LocationStreamService)
+      .singleton()
+      .inject((c) => ({
+        rideEtaService: c.resolve('rideEtaService'),
+      })),
     realtimeGateway: asClass(RealtimeGateway).singleton(),
     realtimeRevocationConsumer: asClass(RealtimeRevocationConsumer).singleton(),
   });

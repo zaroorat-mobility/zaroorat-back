@@ -79,7 +79,15 @@ export function registerRidesModule(container: AwilixContainer): void {
     cancellationService: asClass(CancellationService).singleton(),
     rideFinancialSettlementService: asClass(RideFinancialSettlementService).singleton(),
     dispatchService: asClass(DispatchService).singleton(),
-    lifecycleService: asClass(LifecycleService).singleton(),
+    lifecycleService: asClass(LifecycleService)
+      .singleton()
+      .inject((c) => ({
+        rideEtaService: c.resolve('rideEtaService'),
+        redisService: c.resolve('redisService'),
+        geoService: c.resolve('geoService'),
+        rideLocationHistoryService: c.resolve('rideLocationHistoryService'),
+        platformConfigResolver: c.resolve('platformConfigResolver'),
+      })),
     arrivalDetectionService: asClass(ArrivalDetectionService).singleton(),
     receiptService: asClass(ReceiptService).singleton(),
     scheduledRideService: asClass(ScheduledRideService).singleton(),
@@ -98,8 +106,19 @@ export function registerRidesModule(container: AwilixContainer): void {
         receipt: c.resolve('receiptService'),
       })),
     rideRequestController: asClass(RideRequestController).singleton(),
-    rideStateController: asClass(RideStateController).singleton(),
-    rideQueryController: asClass(RideQueryController).singleton(),
+    rideStateController: asClass(RideStateController)
+      .singleton()
+      .inject((c) => ({
+        rideEtaService: c.resolve('rideEtaService'),
+        redisService: c.resolve('redisService'),
+      })),
+    rideQueryController: asClass(RideQueryController)
+      .singleton()
+      .inject((c) => ({
+        rideEtaService: c.resolve('rideEtaService'),
+        redisService: c.resolve('redisService'),
+        platformConfigResolver: c.resolve('platformConfigResolver'),
+      })),
     rideChatController: asClass(RideChatController).singleton(),
     rideCallController: asClass(RideCallController).singleton(),
     rideScheduledController: asClass(RideScheduledController).singleton(),
@@ -122,7 +141,12 @@ export function registerRidesModule(container: AwilixContainer): void {
     rideRequestedConsumer: asClass(RideRequestedConsumer).singleton(),
     rideRequestBoostedConsumer: asClass(RideRequestBoostedConsumer).singleton(),
     rideNotificationConsumer: asClass(RideNotificationConsumer).singleton(),
-    rideRealtimeConsumer: asClass(RideRealtimeConsumer).singleton(),
+    rideRealtimeConsumer: asClass(RideRealtimeConsumer)
+      .singleton()
+      .inject((c) => ({
+        rideEtaService: c.resolve('rideEtaService'),
+        geoService: c.resolve('geoService'),
+      })),
     rideRepo: aliasTo('rideRepository'),
     requestRepo: aliasTo('rideRequestRepository'),
     statusEventRepo: aliasTo('rideStatusEventRepository'),

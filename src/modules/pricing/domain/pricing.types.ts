@@ -33,6 +33,7 @@ export interface TripEstimate {
   /// Road-following coordinates from the directions provider, when available.
   path?: Array<{ latitude: number; longitude: number }>;
   encodedPolyline?: string;
+  isSyntheticPath?: boolean;
 }
 
 export interface RentalRateCard {

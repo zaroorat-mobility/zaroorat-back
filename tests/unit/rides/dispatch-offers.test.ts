@@ -29,6 +29,7 @@ function makeWorld(
     /// this finds nobody — how a driver sitting beyond the default circle looks
     /// to dispatch.
     visibleFromMeters?: number;
+    platformConfigResolver?: { getRideConfig: () => Promise<Record<string, unknown>> };
   } = {},
 ) {
   const offers = new Map<string, Offer>();
@@ -165,7 +166,20 @@ function makeWorld(
     redis as never,
     {
       async execute<T>(fn: (tx: unknown) => Promise<T>) {
-        return fn({});
+        return fn({
+          rideRequest: {
+            updateMany: async (args: {
+              where: { id: string; status: { in: string[] } };
+              data: { status: string };
+            }) => {
+              if (args.where.id === request.id && args.where.status.in.includes(request.status)) {
+                request.status = args.data.status;
+                return { count: 1 };
+              }
+              return { count: 0 };
+            },
+          },
+        });
       },
     } as never,
     {
@@ -182,6 +196,7 @@ function makeWorld(
       },
     } as never,
     { estimatedCommission: async () => 0 } as never,
+    options.platformConfigResolver as never,
   );
 
   return {
@@ -557,6 +572,126 @@ describe('Dispatch offers', () => {
       assert.equal(world.offers.get(`req_1:${second!.driverId}`)?.response, 'REJECTED');
       const drivers = world.offersFor('req_1').map((entry) => entry.driverId);
       assert.equal(new Set(drivers).size, drivers.length, 'no duplicate offers anywhere');
+    });
+  });
+
+  describe('dynamic admin ride policy (PlatformConfigResolver)', () => {
+    it('applies admin-updated dispatchTimeoutSeconds and dispatchBatchSize without restart', async () => {
+      let policy = {
+        dispatchTimeoutSeconds: 45,
+        dispatchBatchSize: 2,
+        dispatchMaxRounds: 5,
+        dispatchMaxAttemptedDrivers: 20,
+        searchRadiusMeters: 3000,
+        maxSearchRadiusMeters: 15000,
+      };
+      const world = makeWorld({
+        platformConfigResolver: {
+          getRideConfig: async () => policy,
+        },
+      });
+
+      const beforeMs = Date.now();
+      const firstRoundCount = await world.service.dispatchNextBatch('req_1');
+      assert.equal(firstRoundCount, 2, 'batch size follows resolver (2 instead of env default)');
+
+      const firstOffer = world.offersFor('req_1')[0]!;
+      assert.ok(firstOffer.expiresAt instanceof Date);
+      const ttlMs = firstOffer.expiresAt.getTime() - beforeMs;
+      assert.ok(
+        ttlMs >= 43_000 && ttlMs <= 47_000,
+        `expected offer expiry ~45s from dynamic config, got ${ttlMs}ms`,
+      );
+      const offeredEvent = world.events.find((e) => e.type === 'ride.dispatch.offered');
+      assert.ok(offeredEvent, 'published dispatch offered event');
+      assert.equal(offeredEvent.data.expiresAt, firstOffer.expiresAt.toISOString());
+
+      // Admin updates timeout to 18s; next dispatch round picks it up immediately.
+      world.offers.get('req_1:drv_a')!.response = 'TIMEOUT';
+      policy = { ...policy, dispatchTimeoutSeconds: 18, dispatchBatchSize: 2 };
+      const secondBeforeMs = Date.now();
+      const topUp = await world.service.dispatchNextBatch('req_1');
+      assert.equal(topUp, 1);
+      const newerOffer = world.offers.get('req_1:drv_c')!;
+      assert.ok(newerOffer.expiresAt instanceof Date);
+      const newerTtlMs = newerOffer.expiresAt.getTime() - secondBeforeMs;
+      assert.ok(
+        newerTtlMs >= 16_500 && newerTtlMs <= 20_000,
+        `expected updated offer expiry ~18s, got ${newerTtlMs}ms`,
+      );
+    });
+
+    it('uses admin searchRadiusMeters and clamps maxSearchRadiusMeters to geoConfig ceiling', async () => {
+      const configuredTooWide = makeWorld({
+        visibleFromMeters: 15_500,
+        platformConfigResolver: {
+          getRideConfig: async () => ({
+            dispatchTimeoutSeconds: 15,
+            dispatchBatchSize: 2,
+            dispatchMaxRounds: 5,
+            dispatchMaxAttemptedDrivers: 20,
+            searchRadiusMeters: 5000,
+            maxSearchRadiusMeters: 50_000,
+          }),
+        },
+      });
+      assert.equal(
+        await configuredTooWide.service.dispatchNextBatch('req_1'),
+        0,
+        'maxSearchRadiusMeters must clamp to geoConfig.maxSearchRadiusMeters (15000m)',
+      );
+
+      const customStep = makeWorld({
+        visibleFromMeters: 5500,
+        platformConfigResolver: {
+          getRideConfig: async () => ({
+            dispatchTimeoutSeconds: 15,
+            dispatchBatchSize: 2,
+            dispatchMaxRounds: 5,
+            dispatchMaxAttemptedDrivers: 20,
+            searchRadiusMeters: 6000,
+            maxSearchRadiusMeters: 15000,
+          }),
+        },
+      });
+      assert.equal(await customStep.service.dispatchNextBatch('req_1'), 2);
+    });
+
+    it('enforces admin dispatchMaxRounds and dispatchMaxAttemptedDrivers limits', async () => {
+      const roundLimited = makeWorld({
+        platformConfigResolver: {
+          getRideConfig: async () => ({
+            dispatchTimeoutSeconds: 10,
+            dispatchBatchSize: 1,
+            dispatchMaxRounds: 1,
+            dispatchMaxAttemptedDrivers: 20,
+            searchRadiusMeters: 3000,
+            maxSearchRadiusMeters: 15000,
+          }),
+        },
+      });
+      assert.equal(await roundLimited.service.dispatchNextBatch('req_1'), 1);
+      roundLimited.offers.get('req_1:drv_a')!.response = 'TIMEOUT';
+      assert.equal(await roundLimited.service.dispatchNextBatch('req_1'), 0);
+      assert.equal(roundLimited.request.status, 'EXPIRED');
+
+      const driverLimited = makeWorld({
+        platformConfigResolver: {
+          getRideConfig: async () => ({
+            dispatchTimeoutSeconds: 10,
+            dispatchBatchSize: 2,
+            dispatchMaxRounds: 5,
+            dispatchMaxAttemptedDrivers: 2,
+            searchRadiusMeters: 3000,
+            maxSearchRadiusMeters: 15000,
+          }),
+        },
+      });
+      assert.equal(await driverLimited.service.dispatchNextBatch('req_1'), 2);
+      driverLimited.offers.get('req_1:drv_a')!.response = 'TIMEOUT';
+      driverLimited.offers.get('req_1:drv_b')!.response = 'TIMEOUT';
+      assert.equal(await driverLimited.service.dispatchNextBatch('req_1'), 0);
+      assert.equal(driverLimited.request.status, 'EXPIRED');
     });
   });
 });

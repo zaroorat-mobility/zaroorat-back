@@ -106,7 +106,11 @@ export class FcmPushProvider implements PushProvider {
               title: message.title,
               body: message.body,
             },
-            sound: 'default',
+            sound: message.sound
+              ? message.sound.includes('.')
+                ? message.sound
+                : `${message.sound}.mp3`
+              : 'default',
           },
         },
         headers: {

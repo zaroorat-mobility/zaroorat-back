@@ -82,7 +82,12 @@ export function registerLocationModule(container: AwilixContainer): void {
     // Business services
     geographicCoverageService: asClass(GeographicCoverageService).singleton(),
     rideLocationHistoryService: asClass(RideLocationHistoryService).singleton(),
-    rideEtaService: asClass(RideEtaService).singleton(),
+    rideEtaService: asClass(RideEtaService)
+      .singleton()
+      .inject((c) => ({
+        mapProviderService: c.resolve('mapProviderService'),
+        redisService: c.resolve('redisService'),
+      })),
     mapsController: asClass(MapsController).singleton(),
   });
 }

@@ -49,6 +49,30 @@ export interface AdminVehicleTypeView extends VehicleTypeView {
 const UUID_REGEX = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/;
 
 /**
+ * Resolves an explicit Admin-uploaded custom top-view Map Icon (`vehicleType.icon`),
+ * normalizing file UUIDs onto `/api/v1/vehicle-types/images/:fileId`.
+ * Returns `null` for preset strings (e.g. `'auto'`, `'cab-mini'`) and never falls back to side-view card images.
+ */
+export function resolveDedicatedVehicleMapIconUrl(rawIcon?: string | null): string | null {
+  const trimmed = typeof rawIcon === 'string' ? rawIcon.trim() : '';
+  if (!trimmed) return null;
+  const iconUuid = trimmed.match(UUID_REGEX);
+  if (iconUuid) {
+    return `/api/v1/vehicle-types/images/${iconUuid[1]}`;
+  }
+  if (trimmed.startsWith('/api/v1/vehicle-types/images/')) {
+    return null;
+  }
+  if (trimmed.includes('X-Amz-Signature=') || trimmed.includes('X-Amz-Date=')) {
+    return null;
+  }
+  if (/^(https?:\/\/|data:image\/|\/)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+/**
  * Resolves the map top-view icon URL for a vehicle type (`icon` if custom uploaded/URL,
  * otherwise falling back to `imageFileId` / `imageUrl`), normalizing stored file UUIDs
  * onto `/api/v1/vehicle-types/images/:fileId`.
@@ -62,15 +86,9 @@ export function resolveVehicleTypeMapIconUrl(
 ): string | null {
   if (!vehicleType) return null;
 
-  const rawIcon = vehicleType.icon?.trim();
-  if (rawIcon) {
-    const iconUuid = rawIcon.match(UUID_REGEX);
-    if (iconUuid) {
-      return `/api/v1/vehicle-types/images/${iconUuid[1]}`;
-    }
-    if (/^(https?:\/\/|data:image\/|\/)/i.test(rawIcon)) {
-      return rawIcon;
-    }
+  const customIcon = resolveDedicatedVehicleMapIconUrl(vehicleType.icon);
+  if (customIcon) {
+    return customIcon;
   }
 
   if (vehicleType.imageFileId) {
@@ -106,7 +124,9 @@ export function toVehicleTypeView(
   const directUrl = vehicleType.imageUrl ?? null;
   let resolvedFileId = fileId;
   if (!resolvedFileId && directUrl && typeof directUrl === 'string') {
-    const match = directUrl.match(/vehicles\/([0-9a-fA-F-]{36})/);
+    const match = directUrl.match(
+      /vehicles\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/,
+    );
     if (match && match[1]) {
       resolvedFileId = match[1];
     }
@@ -123,9 +143,8 @@ export function toVehicleTypeView(
 
   let resolvedIcon = vehicleType.icon ?? null;
   if (resolvedIcon && typeof resolvedIcon === 'string') {
-    // If the icon contains a file UUID (either in an S3 presigned URL or relative path),
-    // always resolve to the permanent public proxy endpoint to prevent S3 expiration.
-    const iconMatch = resolvedIcon.match(/([0-9a-fA-F-]{36})/);
+    // Only rewrite genuine RFC UUID references (never arbitrary 36-char hex hashes in S3 object keys).
+    const iconMatch = resolvedIcon.match(UUID_REGEX);
     if (iconMatch && !resolvedIcon.startsWith('/api/v1/vehicle-types/images/')) {
       resolvedIcon = `/api/v1/vehicle-types/images/${iconMatch[1]}`;
     }

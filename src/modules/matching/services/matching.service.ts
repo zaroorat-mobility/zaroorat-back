@@ -1,6 +1,7 @@
 import { DatabaseService } from '@core/database';
 import { GeoService } from '@modules/location';
 import { VehicleEligibilityService } from '@modules/vehicles/services/vehicle-eligibility.service.js';
+import { rideConfig } from '@config/ride/index.js';
 export interface MatchCandidate {
   driverId: string;
   distanceMeters: number;
@@ -137,6 +138,43 @@ export class MatchingService {
       },
       select: { id: true },
     });
-    return new Set(rows.map((row) => row.id));
+    const operableIds = rows.map((row) => row.id);
+    if (operableIds.length === 0) return new Set();
+
+    const rideDispatchModel = (
+      this.db.client as unknown as {
+        rideDispatch?: {
+          findMany?: (args: {
+            where: {
+              driverId: { in: string[] };
+              response: 'PENDING';
+              OR: Array<{ expiresAt: null } | { expiresAt: { gt: Date } }>;
+            };
+            select: { driverId: true };
+          }) => Promise<Array<{ driverId: string }>>;
+        };
+      }
+    ).rideDispatch;
+
+    if (!rideDispatchModel || typeof rideDispatchModel.findMany !== 'function') {
+      return new Set(operableIds);
+    }
+
+    const activeOffers = await rideDispatchModel.findMany({
+      where: {
+        driverId: { in: operableIds },
+        response: 'PENDING',
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      select: { driverId: true },
+    });
+    const pendingCountByDriver = new Map<string, number>();
+    for (const offer of activeOffers) {
+      pendingCountByDriver.set(offer.driverId, (pendingCountByDriver.get(offer.driverId) ?? 0) + 1);
+    }
+    const maxOffers = rideConfig.maxConcurrentOffersPerDriver;
+    return new Set(
+      operableIds.filter((driverId) => (pendingCountByDriver.get(driverId) ?? 0) < maxOffers),
+    );
   }
 }

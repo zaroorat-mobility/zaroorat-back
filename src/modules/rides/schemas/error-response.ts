@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { ZodError } from 'zod';
+import { ConnectionError } from '@core/database';
 import { errorEnvelope, isCodedError } from '@core/errors/envelope.js';
 import { RideError } from '../errors/index.js';
 export function handleRideError(err: unknown, request: FastifyRequest, reply: FastifyReply): void {
@@ -23,9 +24,18 @@ export function handleRideError(err: unknown, request: FastifyRequest, reply: Fa
     );
     return;
   }
+  if (err instanceof ConnectionError) {
+    request.log.error({ err }, '[rides] datastore unavailable');
+    reply
+      .status(503)
+      .send(errorEnvelope('SERVICE_UNAVAILABLE', 'Service temporarily unavailable', request.id));
+    return;
+  }
   console.error('[rides] UNHANDLED ERROR:', err);
   request.log.error({ err }, '[rides] unhandled error');
-  const msg = err instanceof Error ? err.message : 'An unexpected rides error occurred';
-  reply.status(500).send(errorEnvelope('INTERNAL', msg, request.id));
+  // Never leak raw Prisma / SQL / stack details to mobile clients on 500.
+  reply
+    .status(500)
+    .send(errorEnvelope('INTERNAL', 'An unexpected rides error occurred', request.id));
 }
 export { RideError };

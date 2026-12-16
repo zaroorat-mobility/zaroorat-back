@@ -144,7 +144,7 @@ describe('Arrival Detection Service Tests', () => {
       driverId: 'd-1',
       latitude: pickupLat,
       longitude: pickupLng,
-      accuracyMeters: 80, // Default max allowed is 50
+      accuracyMeters: 80, // Default max allowed is 30
     });
     assert.equal(res.evaluated, false);
     assert.equal(res.reason, 'LOW_ACCURACY');
@@ -159,7 +159,7 @@ describe('Arrival Detection Service Tests', () => {
         latitude: pickupLat,
         longitude: pickupLng,
         accuracyMeters: 10,
-        recordedAt: new Date(now - 45000), // 45s old, max age 30s
+        recordedAt: new Date(now - 45000), // 45s old, max age 15s
       },
       now,
     );
@@ -343,5 +343,148 @@ describe('Arrival Detection Service Tests', () => {
     assert.equal(res.transitioned, false);
     assert.equal(res.reason, 'LOCKED');
     assert.equal(fixture.getMarkDropoffCalls(), 0);
+  });
+
+  it('evaluates eligibility in manual arrivalMode without auto-transitioning pickup to DRIVER_ARRIVED', async () => {
+    const fixture = createFixture({
+      id: 'ride-manual-1',
+      driverId: 'd-1',
+      status: 'DRIVER_ARRIVING',
+      request: { pickupLat, pickupLng, dropLat, dropLng },
+    });
+
+    await fixture.service.evaluateFix({
+      driverId: 'd-1',
+      latitude: pickupLat,
+      longitude: pickupLng,
+      accuracyMeters: 10,
+      arrivalMode: 'manual',
+    });
+    await fixture.service.evaluateFix({
+      driverId: 'd-1',
+      latitude: pickupLat,
+      longitude: pickupLng,
+      accuracyMeters: 12,
+      arrivalMode: 'manual',
+    });
+    const res3 = await fixture.service.evaluateFix({
+      driverId: 'd-1',
+      latitude: pickupLat,
+      longitude: pickupLng,
+      accuracyMeters: 10,
+      arrivalMode: 'manual',
+    });
+
+    assert.equal(res3.evaluated, true);
+    assert.equal(res3.target, 'pickup');
+    assert.equal(res3.consecutiveFixes, 3);
+    assert.equal(res3.eligible, true);
+    assert.equal(res3.transitioned, false);
+    assert.equal(res3.reason, 'ELIGIBLE_MANUAL_CONFIRM');
+    assert.equal(fixture.getMarkArrivedCalls(), 0);
+    assert.equal(fixture.getActiveRide()?.status, 'DRIVER_ARRIVING');
+  });
+
+  it('retains drop-off automatic detection cleanly even when fixes carry arrivalMode manual', async () => {
+    const fixture = createFixture({
+      id: 'ride-drop-manual',
+      driverId: 'd-1',
+      status: 'IN_PROGRESS',
+      request: { pickupLat, pickupLng, dropLat, dropLng },
+    });
+
+    for (let i = 0; i < 3; i++) {
+      const res = await fixture.service.evaluateFix({
+        driverId: 'd-1',
+        latitude: dropLat,
+        longitude: dropLng,
+        accuracyMeters: 10,
+        arrivalMode: 'manual',
+      });
+      if (i === 2) {
+        assert.equal(res.target, 'drop');
+        assert.equal(res.transitioned, true);
+      }
+    }
+    assert.equal(fixture.getMarkDropoffCalls(), 1);
+  });
+
+  it('respects dynamic pickupGeofenceMeters & arrivalMaxAccuracyMeters from PlatformConfigResolver', async () => {
+    const mockResolver = {
+      getRideConfig: async () => ({
+        requestExpiryMinutes: 5,
+        dispatchTimeoutSeconds: 10,
+        dispatchBatchSize: 3,
+        searchRadiusMeters: 3000,
+        maxSearchRadiusMeters: 10000,
+        cancellationGraceMinutes: 2,
+        defaultCancellationFee: 50,
+        commissionMinOnlineBalance: 0,
+        scheduledMinLeadMinutes: 30,
+        scheduledMaxAdvanceDays: 7,
+        pickupGeofenceMeters: 50,
+        dropGeofenceMeters: 100,
+        driverNearbyMeters: 400,
+        arrivalMaxAccuracyMeters: 25,
+        arrivalRequiredFixes: 2,
+        arrivalMaxFixAgeMs: 30000,
+        manualArrivalFixMaxAgeMs: 120000,
+        configVersion: 2,
+      }),
+    };
+    const base = createFixture({
+      id: 'ride-cfg',
+      driverId: 'd-1',
+      status: 'ACCEPTED',
+      request: { pickupLat, pickupLng, dropLat, dropLng },
+    });
+    const service = new ArrivalDetectionService(
+      { findActiveByDriver: async () => base.getActiveRide() } as unknown as RideRepository,
+      {
+        markDriverArrived: async () => base.getActiveRide(),
+        markDriverArrivedAtDropoff: async () => base.getActiveRide(),
+      } as unknown as LifecycleService,
+      {
+        provider: {
+          client: {
+            incr: async (k: string) => {
+              const v = Number(base.memory.get(k) ?? '0') + 1;
+              base.memory.set(k, String(v));
+              return v;
+            },
+            expire: async () => 1,
+            del: async (k: string) => {
+              base.memory.delete(k);
+              return 1;
+            },
+            set: async () => 'OK',
+            get: async () => null,
+          },
+        },
+      } as unknown as RedisService,
+      mockResolver as never,
+    );
+
+    const lowAcc = await service.evaluateFix({
+      driverId: 'd-1',
+      latitude: pickupLat,
+      longitude: pickupLng,
+      accuracyMeters: 35,
+      arrivalMode: 'manual',
+    });
+    assert.equal(lowAcc.evaluated, false);
+    assert.equal(lowAcc.reason, 'LOW_ACCURACY');
+
+    // ~75m North of pickup: inside default 100m, outside configured 50m
+    const outsideCustom = await service.evaluateFix({
+      driverId: 'd-1',
+      latitude: pickupLat + 0.00068,
+      longitude: pickupLng,
+      accuracyMeters: 12,
+      arrivalMode: 'manual',
+    });
+    assert.equal(outsideCustom.evaluated, true);
+    assert.equal(outsideCustom.reason, 'OUT_OF_RADIUS');
+    assert.equal(outsideCustom.requiredMeters, 50);
   });
 });

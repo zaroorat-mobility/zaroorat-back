@@ -8,6 +8,13 @@ interface StoredPosition {
   lng: number;
   h3: string;
   at: number;
+  hdg?: number | null;
+  brg?: number | null;
+  spd?: number | null;
+  acc?: number | null;
+  fix?: string | null;
+  sid?: string | null;
+  seq?: number | null;
 }
 const WRITE_POSITION = `
 local existing = redis.call('GET', KEYS[1])
@@ -20,9 +27,18 @@ if existing then
     redis.call('SREM', 'geo:cell:' .. prev.h3, ARGV[6])
   end
 end
-redis.call('SET', KEYS[1], cjson.encode({
+local payload = {
   lat = tonumber(ARGV[1]), lng = tonumber(ARGV[2]), h3 = ARGV[3], at = tonumber(ARGV[4])
-}), 'EX', tonumber(ARGV[5]))
+}
+if ARGV[7] and ARGV[7] ~= '' then
+  local ok, meta = pcall(cjson.decode, ARGV[7])
+  if ok and type(meta) == 'table' then
+    for k, v in pairs(meta) do
+      payload[k] = v
+    end
+  end
+end
+redis.call('SET', KEYS[1], cjson.encode(payload), 'EX', tonumber(ARGV[5]))
 redis.call('SADD', KEYS[2], ARGV[6])
 redis.call('EXPIRE', KEYS[2], tonumber(ARGV[5]))
 return 1
@@ -33,6 +49,15 @@ export class RedisGeoProvider {
     this.client = redisService.provider.client;
   }
   async setPosition(position: DriverPosition): Promise<boolean> {
+    const meta: Record<string, unknown> = {};
+    if (position.heading != null) meta.hdg = position.heading;
+    if (position.bearing != null) meta.brg = position.bearing;
+    if (position.speedKmh != null) meta.spd = position.speedKmh;
+    if (position.accuracyMeters != null) meta.acc = position.accuracyMeters;
+    if (position.fixId) meta.fix = position.fixId;
+    if (position.trackingSessionId) meta.sid = position.trackingSessionId;
+    if (position.sequence != null) meta.seq = position.sequence;
+
     const written = await this.client.eval(
       WRITE_POSITION,
       2,
@@ -44,6 +69,7 @@ export class RedisGeoProvider {
       String(position.updatedAt.getTime()),
       String(geoConfig.liveLocationTtlSeconds),
       position.driverId,
+      JSON.stringify(meta),
     );
     return written === 1;
   }
@@ -57,6 +83,13 @@ export class RedisGeoProvider {
       longitude: stored.lng,
       h3Cell: stored.h3,
       updatedAt: new Date(stored.at),
+      ...(stored.hdg !== undefined ? { heading: stored.hdg } : {}),
+      ...(stored.brg !== undefined ? { bearing: stored.brg } : {}),
+      ...(stored.spd !== undefined ? { speedKmh: stored.spd } : {}),
+      ...(stored.acc !== undefined ? { accuracyMeters: stored.acc } : {}),
+      ...(stored.fix !== undefined ? { fixId: stored.fix } : {}),
+      ...(stored.sid !== undefined ? { trackingSessionId: stored.sid } : {}),
+      ...(stored.seq !== undefined ? { sequence: stored.seq } : {}),
     };
   }
   async removePosition(driverId: string): Promise<void> {

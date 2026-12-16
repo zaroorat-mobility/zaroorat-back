@@ -24,6 +24,12 @@ export class InvalidRideStateTransitionError extends RideError {
     this.name = 'InvalidRideStateTransitionError';
   }
 }
+export class DuplicateRideIdempotencyKeyError extends RideError {
+  constructor(message = 'An operation with this Idempotency-Key has different payload parameters') {
+    super(message, 'DUPLICATE_IDEMPOTENCY_KEY', 409);
+    this.name = 'DuplicateRideIdempotencyKeyError';
+  }
+}
 export class ActiveRideExistsError extends RideError {
   constructor(message = 'Customer already has an active ride in progress') {
     super(message, 'ACTIVE_RIDE_EXISTS', 409);

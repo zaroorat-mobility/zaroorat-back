@@ -6,6 +6,7 @@ export const IDEMPOTENCY_OPERATIONS = Object.freeze({
   PAYMENT: 'payment',
   RIDE_REQUEST: 'ride-request',
   RIDE_CANCEL: 'ride-cancel',
+  RIDE_COMPLETE: 'ride-complete',
 } as const);
 export type IdempotencyOperation =
   (typeof IDEMPOTENCY_OPERATIONS)[keyof typeof IDEMPOTENCY_OPERATIONS];
@@ -28,11 +29,16 @@ export const RedisKeys = {
   tripDistance: (driverId: string): string => `ride:distance:${driverId}`,
   /// One-shot flag so "driver nearby" push fires at most once per ride.
   driverNearbySent: (rideId: string): string => `ride:nearby-sent:${rideId}`,
+  /// Hysteresis proximity state independent of one-shot notification history.
+  driverNearbyActive: (rideId: string): string => `ride:nearby-active:${rideId}`,
   arrivalFixCount: (rideId: string, target: 'pickup' | 'drop'): string =>
     `ride:arrival:fixes:${rideId}:${target}`,
   arrivalFixSpacing: (rideId: string, target: 'pickup' | 'drop'): string =>
     `ride:arrival:spacing:${rideId}:${target}`,
   arrivalLock: (rideId: string, target: 'pickup' | 'drop'): string =>
     `ride:arrival:lock:${rideId}:${target}`,
+  rideEtaEpoch: (rideId: string): string => `ride:eta:epoch:${rideId}`,
+  rideEtaSnapshot: (rideId: string): string => `ride:eta:snapshot:${rideId}`,
+  ridePickupVerification: (rideId: string): string => `ride:pickup-verification:${rideId}`,
 } as const;
 export type RedisKeys = typeof RedisKeys;

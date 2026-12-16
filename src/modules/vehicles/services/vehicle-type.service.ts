@@ -209,6 +209,10 @@ export class VehicleTypeService {
     return type;
   }
 
+  async enrichVehicleType(type: VehicleType): Promise<VehicleType> {
+    return this.enrichWithDirectUrls(type);
+  }
+
   async listActive(options: FindActiveTypesOptions = {}): Promise<VehicleType[]> {
     const types = await this.vehicleTypeRepository.findActive(options);
     return Promise.all(types.map((type) => this.enrichWithDirectUrls(type)));

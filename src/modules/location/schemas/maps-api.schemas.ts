@@ -35,6 +35,11 @@ export const routeBodySchema = z.object({
   originLng: longitudeSchema,
   destinationLat: latitudeSchema,
   destinationLng: longitudeSchema,
+  travelMode: z.enum(['DRIVE', 'TWO_WHEELER']).optional(),
+  intermediates: z
+    .array(z.object({ latitude: latitudeSchema, longitude: longitudeSchema }))
+    .max(5)
+    .optional(),
 });
 
 export const placeDetailsParamsSchema = z.object({

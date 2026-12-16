@@ -65,6 +65,7 @@ describe('Outbox to socket bridge', () => {
       ['ride.dispatch.offered', 'ride.offer.received'],
       ['ride.dispatch.rejected', 'ride.offer.rejected'],
       ['ride.dispatch.expired', 'ride.offer.expired'],
+      ['ride.dispatch.cancelled', 'ride.offer.cancelled'],
     ];
 
     for (const [domainEvent, socketEvent] of cases) {
@@ -155,6 +156,7 @@ describe('Outbox to socket bridge', () => {
       const world = makeWorld();
       await world.publish('ride.destination_changed', {
         rideId: 'ride_1',
+        destinationVersion: 3,
         dropLat: 12.97,
         dropLng: 77.64,
         newFare: 310,
@@ -162,6 +164,7 @@ describe('Outbox to socket bridge', () => {
       });
       assert.deepEqual(world.closedRooms, []);
       const data = world.emissions[0]!.envelope.data;
+      assert.equal(data.destinationVersion, 3);
       for (const key of ['dropLat', 'dropLng', 'newFare', 'previousFare']) {
         assert.equal(data[key], undefined, `${key} must be read from the ride, not the event`);
       }

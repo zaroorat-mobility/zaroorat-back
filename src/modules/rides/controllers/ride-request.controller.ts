@@ -171,8 +171,11 @@ export class RideRequestController {
       lng: number;
       limit?: number;
       radiusMeters?: number;
+      cityId?: string;
       vehicleTypeId?: string;
       vehicleTypeCode?: string;
+      perVehicleTypeLimit?: number;
+      includeEta?: boolean;
     } = { lat, lng };
     const limitRaw = query.limit != null ? Number(query.limit) : NaN;
     const radiusRaw =
@@ -181,8 +184,19 @@ export class RideRequestController {
         : query.radiusKm != null
           ? Number(query.radiusKm) * 1000
           : NaN;
+    const perVehicleLimitRaw =
+      query.perVehicleTypeLimit != null ? Number(query.perVehicleTypeLimit) : NaN;
     if (Number.isFinite(limitRaw)) params.limit = limitRaw;
     if (Number.isFinite(radiusRaw)) params.radiusMeters = radiusRaw;
+    if (Number.isFinite(perVehicleLimitRaw) && perVehicleLimitRaw > 0) {
+      params.perVehicleTypeLimit = Math.min(5, Math.floor(perVehicleLimitRaw));
+    }
+    if (query.includeEta === true || query.includeEta === 'true' || query.includeEta === '1') {
+      params.includeEta = true;
+    }
+    if (typeof query.cityId === 'string' && query.cityId.trim()) {
+      params.cityId = query.cityId.trim();
+    }
     if (typeof query.vehicleTypeId === 'string' && query.vehicleTypeId.trim()) {
       params.vehicleTypeId = query.vehicleTypeId.trim();
     }

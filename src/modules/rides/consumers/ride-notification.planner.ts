@@ -154,7 +154,7 @@ export async function planNotifications(
       return toRideCustomerOf(
         envelope,
         lookups,
-        'Driver is nearby',
+        'Your driver is nearby',
         'Your driver is almost at the pickup point.',
       );
     case RIDE_EVENT_CATALOG.DRIVER_ARRIVING:

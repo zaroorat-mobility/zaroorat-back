@@ -30,6 +30,13 @@ export class GeoService {
     latitude: number;
     longitude: number;
     recordedAt?: Date;
+    heading?: number | null;
+    bearing?: number | null;
+    speedKmh?: number | null;
+    accuracyMeters?: number | null;
+    fixId?: string | null;
+    trackingSessionId?: string | null;
+    sequence?: number | null;
   }): Promise<DriverPosition> {
     return this.nearby.recordPosition(position);
   }

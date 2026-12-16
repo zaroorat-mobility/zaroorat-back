@@ -88,6 +88,8 @@ export interface DeliveryPresentation {
   channelId: string;
   /// Relative TTL. FCM's default is four weeks, which is indefensible for
   /// anything whose subject expires.
+  /// Android notification sound resource name in res/raw (without extension); mapped with .mp3 on APNs.
+  sound?: string;
   ttlMs: number;
 }
 
@@ -101,7 +103,7 @@ const CLASS_PRESENTATION: Record<NotificationDeliveryClass, DeliveryPresentation
   CRITICAL: { channelId: 'safety', ttlMs: 10 * MINUTE },
   // Bounded by the dispatch window itself. A push that lands after the offer
   // expired can only present something the driver must not act on.
-  RIDE_OFFER: { channelId: 'ride-offer', ttlMs: 45_000 },
+  RIDE_OFFER: { channelId: 'ride-offer-v2', sound: 'ride_incoming_bell', ttlMs: 45_000 },
   TRANSACTIONAL: { channelId: 'ride', ttlMs: HOUR },
   GENERAL: { channelId: 'general', ttlMs: 24 * HOUR },
   PROMOTIONAL: { channelId: 'general', ttlMs: 24 * HOUR },

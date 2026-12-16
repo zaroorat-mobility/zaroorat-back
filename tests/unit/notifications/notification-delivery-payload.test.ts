@@ -153,7 +153,8 @@ describe('PA-2 — presentation is derived from the delivery class', () => {
     });
     await job.run(JOB);
 
-    assert.equal(captured()?.channelId, 'ride-offer');
+    assert.equal(captured()?.channelId, 'ride-offer-v2');
+    assert.equal(captured()?.sound, 'ride_incoming_bell');
     assert.equal(captured()?.ttlMs, 45_000);
     assert.equal(captured()?.collapseKey, 'offer:dsp-1');
   });

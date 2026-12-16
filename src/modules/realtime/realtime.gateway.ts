@@ -97,6 +97,30 @@ export class RealtimeGateway {
     });
 
     this.attachAdapter(this.io);
+    this.locationStreamService.registerRestLocationListener((event) => {
+      const targetRoom = room.ride(event.rideId);
+      const fixId = String(event.driverLocationEnvelopeData.fixId ?? uuidV7());
+      this.emitToRoom(
+        targetRoom,
+        socketEnvelope(
+          fixId,
+          SOCKET_EVENT.DRIVER_LOCATION,
+          event.driverLocationEnvelopeData,
+          event.occurredAt,
+        ),
+      );
+      if (event.etaUpdatedEnvelopeData) {
+        this.emitToRoom(
+          targetRoom,
+          socketEnvelope(
+            uuidV7(),
+            SOCKET_EVENT.ETA_UPDATED,
+            event.etaUpdatedEnvelopeData,
+            event.occurredAt,
+          ),
+        );
+      }
+    });
 
     this.io.use((socket: AuthedSocket, next) => {
       this.socketAuthService
@@ -247,7 +271,10 @@ export class RealtimeGateway {
   ): Promise<void> {
     try {
       const accepted = await this.locationStreamService.accept(principal, payload);
-      const rideRooms = [...socket.rooms].filter((name) => name.startsWith('ride:'));
+      // Authoritative room scoping: broadcast ONLY to the server-verified active ride room,
+      // never to unrelated or expired `ride:*` rooms even if a socket is still lingering in one.
+      const rideRooms =
+        !accepted.duplicate && accepted.targetRideId ? [room.ride(accepted.targetRideId)] : [];
       for (const rideRoom of rideRooms) {
         socket.to(rideRoom).emit(SOCKET_EVENT.DRIVER_LOCATION, accepted.envelope);
         if (accepted.etaEnvelope) {
@@ -257,6 +284,7 @@ export class RealtimeGateway {
       ack(callback, {
         ok: true,
         persisted: accepted.persisted,
+        ...(accepted.duplicate ? { duplicate: true } : {}),
         rooms: rideRooms.length,
         fixId: accepted.envelope.data.fixId ?? null,
       });

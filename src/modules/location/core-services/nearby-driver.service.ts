@@ -8,9 +8,41 @@ import { GeoMetrics } from '../metrics/location.metrics.js';
 import type {
   Coordinate,
   DriverPosition,
+  NearbyDriver,
   NearbyDriversResult,
   NearbySearch,
 } from '../types/geo.types.js';
+import { isValidCoordinate } from '../utils/coordinate.util.js';
+
+function normalizeAngle(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return ((value % 360) + 360) % 360;
+}
+
+function sanitizeDrivers(drivers: readonly NearbyDriver[], freshAfter: Date): NearbyDriver[] {
+  const seen = new Set<string>();
+  const valid: NearbyDriver[] = [];
+  for (const d of drivers) {
+    if (!d || typeof d.driverId !== 'string' || !d.driverId.trim() || seen.has(d.driverId)) {
+      continue;
+    }
+    if (!isValidCoordinate(d.latitude, d.longitude) || (d.latitude === 0 && d.longitude === 0)) {
+      continue;
+    }
+    if (d.recordedAt != null) {
+      if (!(d.recordedAt instanceof Date) || Number.isNaN(d.recordedAt.getTime())) continue;
+      if (d.recordedAt < freshAfter) continue;
+    }
+    seen.add(d.driverId);
+    valid.push({
+      ...d,
+      distanceMeters: Number.isFinite(d.distanceMeters) ? Math.max(0, d.distanceMeters) : 0,
+      heading: normalizeAngle(d.heading),
+      bearing: normalizeAngle(d.bearing),
+    });
+  }
+  return valid;
+}
 type CandidateLookup =
   | {
       available: true;
@@ -51,34 +83,48 @@ export class NearbyDriverService {
         radiusMeters,
         freshAfter,
         limit,
+        perVehicleTypeLimit: search.perVehicleTypeLimit,
         ...vehicleFilter,
       });
       if (freshDrivers.length === 0) {
         this.geoMetrics.noLiveCandidates({ result: 'no_live_candidates' });
         return { outcome: 'no-live-candidates' };
       }
-      this.geoMetrics.nearbyCandidates(freshDrivers.length, { result: 'degraded' });
+      const sanitizedFresh = sanitizeDrivers(freshDrivers, freshAfter);
+      if (sanitizedFresh.length === 0) {
+        this.geoMetrics.noLiveCandidates({ result: 'no_live_candidates' });
+        return { outcome: 'no-live-candidates' };
+      }
+      this.geoMetrics.nearbyCandidates(sanitizedFresh.length, { result: 'degraded' });
       this.geoMetrics.postgisFallback({ reason: 'live_index_empty' });
-      return { outcome: 'degraded', drivers: freshDrivers };
+      return { outcome: 'degraded', drivers: sanitizedFresh };
     }
-    const drivers = await this.postgisProvider.findNearbyDrivers({
-      origin,
-      radiusMeters,
-      freshAfter,
-      limit,
-      ...(lookup.available ? { driverIds: lookup.driverIds } : {}),
-      ...vehicleFilter,
-    });
-    // Live index may contain other categories only. If we filtered by vehicle type
-    // and got nothing, widen to PostGIS without the Redis id allow-list.
-    if (drivers.length === 0 && hasVehicleFilter && lookup.available) {
-      const freshDrivers = await this.postgisProvider.findNearbyDrivers({
+    const drivers = sanitizeDrivers(
+      await this.postgisProvider.findNearbyDrivers({
         origin,
         radiusMeters,
         freshAfter,
         limit,
+        perVehicleTypeLimit: search.perVehicleTypeLimit,
+        ...(lookup.available ? { driverIds: lookup.driverIds } : {}),
         ...vehicleFilter,
-      });
+      }),
+      freshAfter,
+    );
+    // Live index may contain other categories only. If we filtered by vehicle type
+    // and got nothing, widen to PostGIS without the Redis id allow-list.
+    if (drivers.length === 0 && hasVehicleFilter && lookup.available) {
+      const freshDrivers = sanitizeDrivers(
+        await this.postgisProvider.findNearbyDrivers({
+          origin,
+          radiusMeters,
+          freshAfter,
+          limit,
+          perVehicleTypeLimit: search.perVehicleTypeLimit,
+          ...vehicleFilter,
+        }),
+        freshAfter,
+      );
       if (freshDrivers.length > 0) {
         this.geoMetrics.nearbyCandidates(freshDrivers.length, { result: 'degraded' });
         this.geoMetrics.postgisFallback({ reason: 'vehicle_type_mismatch_in_live_index' });
@@ -95,6 +141,13 @@ export class NearbyDriverService {
     latitude: number;
     longitude: number;
     recordedAt?: Date;
+    heading?: number | null;
+    bearing?: number | null;
+    speedKmh?: number | null;
+    accuracyMeters?: number | null;
+    fixId?: string | null;
+    trackingSessionId?: string | null;
+    sequence?: number | null;
   }): Promise<DriverPosition> {
     const coordinate = this.coordinateService.normalize(position);
     const resolved: DriverPosition = {
@@ -102,6 +155,15 @@ export class NearbyDriverService {
       ...coordinate,
       h3Cell: this.h3Provider.cellFor(coordinate),
       updatedAt: position.recordedAt ?? new Date(),
+      ...(position.heading !== undefined ? { heading: position.heading } : {}),
+      ...(position.bearing !== undefined ? { bearing: position.bearing } : {}),
+      ...(position.speedKmh !== undefined ? { speedKmh: position.speedKmh } : {}),
+      ...(position.accuracyMeters !== undefined ? { accuracyMeters: position.accuracyMeters } : {}),
+      ...(position.fixId !== undefined ? { fixId: position.fixId } : {}),
+      ...(position.trackingSessionId !== undefined
+        ? { trackingSessionId: position.trackingSessionId }
+        : {}),
+      ...(position.sequence !== undefined ? { sequence: position.sequence } : {}),
     };
     try {
       if (await this.redisGeoProvider.setPosition(resolved)) {

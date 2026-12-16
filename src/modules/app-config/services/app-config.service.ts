@@ -44,12 +44,22 @@ export interface AppRideSettings {
   requestExpiryMinutes: number;
   dispatchTimeoutSeconds: number;
   dispatchBatchSize: number;
+  dispatchMaxRounds?: number;
+  dispatchMaxAttemptedDrivers?: number;
   searchRadiusMeters: number;
   maxSearchRadiusMeters: number;
   cancellationGraceMinutes: number;
   defaultCancellationFee: number;
   scheduledMinLeadMinutes?: number;
   scheduledMaxAdvanceDays?: number;
+  pickupGeofenceMeters?: number;
+  dropGeofenceMeters?: number;
+  driverNearbyMeters?: number;
+  arrivalMaxAccuracyMeters?: number;
+  arrivalRequiredFixes?: number;
+  arrivalMaxFixAgeMs?: number;
+  manualArrivalFixMaxAgeMs?: number;
+  configVersion?: number;
 }
 
 export interface AppOtpSettings {
@@ -151,12 +161,22 @@ export const DEFAULT_PLATFORM_SETTINGS: AppPlatformSettings = Object.freeze({
     requestExpiryMinutes: rideConfig.requestExpiryMinutes,
     dispatchTimeoutSeconds: rideConfig.dispatchTimeoutSeconds,
     dispatchBatchSize: rideConfig.dispatchBatchSize,
+    dispatchMaxRounds: rideConfig.dispatchMaxRounds,
+    dispatchMaxAttemptedDrivers: rideConfig.dispatchMaxAttemptedDrivers,
     searchRadiusMeters: geoConfig.searchRadiusMeters,
     maxSearchRadiusMeters: geoConfig.maxSearchRadiusMeters,
     cancellationGraceMinutes: rideConfig.cancellationGraceMinutes,
     defaultCancellationFee: rideConfig.defaultCancellationFee,
     scheduledMinLeadMinutes: rideConfig.scheduledMinLeadMinutes,
     scheduledMaxAdvanceDays: rideConfig.scheduledMaxAdvanceDays,
+    pickupGeofenceMeters: rideConfig.pickupGeofenceMeters,
+    dropGeofenceMeters: rideConfig.dropGeofenceMeters,
+    driverNearbyMeters: rideConfig.driverNearbyMeters,
+    arrivalMaxAccuracyMeters: rideConfig.arrivalMaxAccuracyMeters,
+    arrivalRequiredFixes: rideConfig.arrivalRequiredFixes,
+    arrivalMaxFixAgeMs: rideConfig.arrivalMaxFixAgeMs,
+    manualArrivalFixMaxAgeMs: rideConfig.manualArrivalFixMaxAgeMs,
+    configVersion: 1,
   },
   otp: {
     enabled: true,

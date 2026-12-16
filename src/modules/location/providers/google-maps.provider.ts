@@ -25,8 +25,9 @@ import {
 import { logger } from '@shared/logger/index.js';
 import {
   buildInterpolatedPath,
-  decodeEncodedPolyline,
   encodeCoordinatesToPolyline,
+  isCollinearStraightLinePath,
+  selectBestRoutePolylinePath,
 } from '@shared/geo/polyline.util.js';
 
 interface GoogleRoutesV2Response {
@@ -34,6 +35,14 @@ interface GoogleRoutesV2Response {
     distanceMeters?: number;
     duration?: string;
     polyline?: { encodedPolyline?: string };
+    legs?: Array<{
+      distanceMeters?: number;
+      duration?: string;
+      polyline?: { encodedPolyline?: string };
+      steps?: Array<{
+        polyline?: { encodedPolyline?: string };
+      }>;
+    }>;
   }>;
 }
 
@@ -73,6 +82,9 @@ interface GoogleDirectionsResponse {
     legs?: Array<{
       distance?: { value: number };
       duration?: { value: number };
+      steps?: Array<{
+        polyline?: { points?: string };
+      }>;
     }>;
   }>;
   status?: string;
@@ -347,11 +359,15 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
   private async getLegacyDirections(
     origin: Coordinate,
     destination: Coordinate,
+    intermediates: Coordinate[] = [],
   ): Promise<RoutingResult> {
     const response = await this.get<GoogleDirectionsResponse>('directions/json', {
       origin: `${origin.latitude},${origin.longitude}`,
       destination: `${destination.latitude},${destination.longitude}`,
       mode: 'driving',
+      ...(intermediates.length > 0
+        ? { waypoints: intermediates.map((c) => `${c.latitude},${c.longitude}`).join('|') }
+        : {}),
     });
 
     if (response.status && response.status !== 'OK') {
@@ -364,50 +380,94 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
     }
 
     const route = response.routes[0]!;
-    const leg = route.legs?.[0];
-    if (leg?.distance?.value == null || leg?.duration?.value == null) {
+    const legs = route.legs ?? [];
+    if (
+      legs.length === 0 ||
+      legs.some((l) => l.distance?.value == null || l.duration?.value == null)
+    ) {
       throw new Error('[GoogleMaps] getDirections: route leg has no distance/duration');
     }
 
-    const encodedPolyline = route.overview_polyline?.points;
-    const path = encodedPolyline
-      ? decodeEncodedPolyline(encodedPolyline)
-      : buildInterpolatedPath(origin, destination);
+    const distanceMeters = legs.reduce((sum, l) => sum + (l.distance?.value ?? 0), 0);
+    const durationSeconds = legs.reduce((sum, l) => sum + (l.duration?.value ?? 0), 0);
+    const stepPolylines = legs.flatMap((l) => l.steps?.map((s) => s.polyline?.points) ?? []);
+    const selected = selectBestRoutePolylinePath({
+      encodedOverview: route.overview_polyline?.points,
+      stepPolylines,
+      origin,
+      destination,
+    });
 
     return {
-      distanceMeters: leg.distance.value,
-      durationSeconds: leg.duration.value,
+      distanceMeters,
+      durationSeconds,
       providerName: this.providerName,
-      ...(encodedPolyline ? { encodedPolyline } : {}),
-      path,
+      ...(selected.encodedPolyline ? { encodedPolyline: selected.encodedPolyline } : {}),
+      path: selected.path,
+      ...(selected.isSyntheticPath ? { isSyntheticPath: true } : {}),
     };
   }
 
-  async getDirections(origin: Coordinate, destination: Coordinate): Promise<RoutingResult> {
+  async getDirections(
+    origin: Coordinate,
+    destination: Coordinate,
+    options?: MapProviderOptions,
+  ): Promise<RoutingResult> {
+    const intermediates = (options?.intermediates ?? []).filter(
+      (c) => Number.isFinite(c.latitude) && Number.isFinite(c.longitude),
+    );
     const offline = offlineRoutingResult(origin, destination, this.providerName);
     if (offline) {
-      const path = buildInterpolatedPath(origin, destination);
+      if (intermediates.length === 0) {
+        const path = buildInterpolatedPath(origin, destination);
+        return {
+          ...offline,
+          path,
+          encodedPolyline: encodeCoordinatesToPolyline(path),
+          isSyntheticPath: true,
+        };
+      }
+      const waypoints = [origin, ...intermediates, destination];
+      let distanceMeters = 0;
+      let durationSeconds = 0;
+      const path: Coordinate[] = [];
+      for (let i = 1; i < waypoints.length; i++) {
+        const leg = offlineRoutingResult(waypoints[i - 1]!, waypoints[i]!, this.providerName)!;
+        distanceMeters += leg.distanceMeters;
+        durationSeconds += leg.durationSeconds;
+        const legPath = buildInterpolatedPath(waypoints[i - 1]!, waypoints[i]!);
+        if (path.length > 0) path.push(...legPath.slice(1));
+        else path.push(...legPath);
+      }
       return {
-        ...offline,
+        distanceMeters,
+        durationSeconds,
+        providerName: this.providerName,
         path,
         encodedPolyline: encodeCoordinatesToPolyline(path),
+        isSyntheticPath: true,
       };
     }
 
     if (this.isCustomBaseUrl) {
-      return this.getLegacyDirections(origin, destination);
+      return this.getLegacyDirections(origin, destination, intermediates);
     }
 
+    const travelMode = options?.travelMode === 'TWO_WHEELER' ? 'TWO_WHEELER' : 'DRIVE';
     try {
       const response = await this.routes<GoogleRoutesV2Response>('directions/v2:computeRoutes', {
-        fieldMask: 'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline',
+        fieldMask:
+          'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.polyline.encodedPolyline,routes.legs.steps.polyline.encodedPolyline',
         label: 'directions/v2:computeRoutes',
         body: {
           origin: toRoutesWaypoint(origin).waypoint,
           destination: toRoutesWaypoint(destination).waypoint,
-          travelMode: 'DRIVE',
+          ...(intermediates.length > 0
+            ? { intermediates: intermediates.map((c) => toRoutesWaypoint(c).waypoint) }
+            : {}),
+          travelMode,
           routingPreference: 'TRAFFIC_AWARE',
-          polylineQuality: 'OVERVIEW',
+          polylineQuality: 'HIGH_QUALITY',
           polylineEncoding: 'ENCODED_POLYLINE',
         },
       });
@@ -422,17 +482,36 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
         throw new Error('[GoogleMaps] getDirections: route has no distance/duration');
       }
 
-      const encodedPolyline = route.polyline?.encodedPolyline?.trim() || undefined;
-      const path = encodedPolyline
-        ? decodeEncodedPolyline(encodedPolyline)
-        : buildInterpolatedPath(origin, destination);
+      const stepPolylines = (route.legs ?? []).flatMap((leg) => {
+        const steps = leg.steps?.map((s) => s.polyline?.encodedPolyline) ?? [];
+        return steps.length > 0 ? steps : [leg.polyline?.encodedPolyline];
+      });
+      const selected = selectBestRoutePolylinePath({
+        encodedOverview: route.polyline?.encodedPolyline,
+        stepPolylines,
+        origin,
+        destination,
+      });
+
+      const distanceMeters = Math.round(route.distanceMeters);
+      if (
+        !selected.isSyntheticPath &&
+        distanceMeters > 800 &&
+        isCollinearStraightLinePath(selected.path)
+      ) {
+        logger.warn(
+          { distanceMeters, vertexCount: selected.path.length, travelMode },
+          '[GoogleMaps] Routes v2 returned unexpectedly collinear path for multi-block trip',
+        );
+      }
 
       return {
-        distanceMeters: Math.round(route.distanceMeters),
+        distanceMeters,
         durationSeconds,
         providerName: this.providerName,
-        ...(encodedPolyline ? { encodedPolyline } : {}),
-        path,
+        ...(selected.encodedPolyline ? { encodedPolyline: selected.encodedPolyline } : {}),
+        path: selected.path,
+        ...(selected.isSyntheticPath ? { isSyntheticPath: true } : {}),
       };
     } catch (error) {
       if (isLegacyGoogleRoutingFallbackError(error)) {
@@ -440,7 +519,7 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
           { status: (error as ProviderHttpError).status },
           '[GoogleMaps] Routes v2 computeRoutes unavailable; falling back to Google Directions API',
         );
-        return this.getLegacyDirections(origin, destination);
+        return this.getLegacyDirections(origin, destination, intermediates);
       }
       throw error;
     }
@@ -484,6 +563,7 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
   async getDistanceMatrix(
     origins: Coordinate[],
     destinations: Coordinate[],
+    options?: MapProviderOptions,
   ): Promise<MatrixResult> {
     if (origins.length === 0 || destinations.length === 0) {
       return { status: 'no_drivers', cells: [], providerName: this.providerName };
@@ -496,6 +576,7 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
       return this.getLegacyDistanceMatrix(origins, destinations);
     }
 
+    const travelMode = options?.travelMode === 'TWO_WHEELER' ? 'TWO_WHEELER' : 'DRIVE';
     try {
       const elements = await this.routes<GoogleRouteMatrixElement[]>(
         'distanceMatrix/v2:computeRouteMatrix',
@@ -505,7 +586,7 @@ export class GoogleMapsProvider extends GoogleMapsClient implements MapProvider 
           body: {
             origins: origins.map(toRoutesWaypoint),
             destinations: destinations.map(toRoutesWaypoint),
-            travelMode: 'DRIVE',
+            travelMode,
             routingPreference: 'TRAFFIC_AWARE',
           },
         },

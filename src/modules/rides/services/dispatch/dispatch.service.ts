@@ -14,6 +14,7 @@ import {
   RideOfferNotActionableError,
   RideOfferNotFoundError,
 } from '../../errors/ride.errors.js';
+import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
 import type { RideDispatch } from '../../types';
 import type { TransactionClient } from '@core/database/TransactionManager';
 
@@ -39,13 +40,36 @@ const DISPATCHABLE_REQUEST_STATUSES = new Set(['CREATED', 'SEARCHING']);
 /// The maximum is load-bearing rather than tidiness — `CoordinateService`
 /// throws above it, so an uncapped radius would take dispatch down instead of
 /// searching wider.
-function searchRadiiFrom(round: number): number[] {
-  const { searchRadiusMeters: step, maxSearchRadiusMeters: max } = geoConfig;
+function searchRadiiFrom(
+  round: number,
+  configuredStep = geoConfig.searchRadiusMeters,
+  configuredMax = geoConfig.maxSearchRadiusMeters,
+): number[] {
+  const max = Math.min(Math.max(100, configuredMax), geoConfig.maxSearchRadiusMeters);
+  const step = Math.min(Math.max(100, configuredStep), max);
   const radii: number[] = [];
   for (let n = Math.max(1, round); step * n < max; n++) radii.push(step * n);
   radii.push(max);
   return radii;
 }
+
+interface EffectiveDispatchPolicy {
+  dispatchTimeoutSeconds: number;
+  dispatchBatchSize: number;
+  dispatchMaxRounds: number;
+  dispatchMaxAttemptedDrivers: number;
+  searchRadiusMeters: number;
+  maxSearchRadiusMeters: number;
+}
+
+const DEFAULT_DISPATCH_POLICY: EffectiveDispatchPolicy = Object.freeze({
+  dispatchTimeoutSeconds: rideConfig.dispatchTimeoutSeconds,
+  dispatchBatchSize: rideConfig.dispatchBatchSize,
+  dispatchMaxRounds: rideConfig.dispatchMaxRounds,
+  dispatchMaxAttemptedDrivers: rideConfig.dispatchMaxAttemptedDrivers,
+  searchRadiusMeters: geoConfig.searchRadiusMeters,
+  maxSearchRadiusMeters: geoConfig.maxSearchRadiusMeters,
+});
 
 export class DispatchService {
   constructor(
@@ -57,7 +81,44 @@ export class DispatchService {
     private readonly eventPublisher: EventPublisher,
     private readonly rideMetrics: RideMetrics,
     private readonly pricingService: PricingService,
+    private readonly platformConfigResolver?: PlatformConfigResolver,
   ) {}
+
+  private async resolveDispatchPolicy(): Promise<EffectiveDispatchPolicy> {
+    if (
+      !this.platformConfigResolver ||
+      typeof this.platformConfigResolver.getRideConfig !== 'function'
+    ) {
+      return DEFAULT_DISPATCH_POLICY;
+    }
+    try {
+      const cfg = await this.platformConfigResolver.getRideConfig();
+      const positiveInt = (value: number | undefined, fallback: number): number =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 1
+          ? Math.floor(value)
+          : fallback;
+      return {
+        dispatchTimeoutSeconds: positiveInt(
+          cfg.dispatchTimeoutSeconds,
+          rideConfig.dispatchTimeoutSeconds,
+        ),
+        dispatchBatchSize: positiveInt(cfg.dispatchBatchSize, rideConfig.dispatchBatchSize),
+        dispatchMaxRounds: positiveInt(cfg.dispatchMaxRounds, rideConfig.dispatchMaxRounds),
+        dispatchMaxAttemptedDrivers: positiveInt(
+          cfg.dispatchMaxAttemptedDrivers,
+          rideConfig.dispatchMaxAttemptedDrivers,
+        ),
+        searchRadiusMeters: positiveInt(cfg.searchRadiusMeters, geoConfig.searchRadiusMeters),
+        maxSearchRadiusMeters: positiveInt(
+          cfg.maxSearchRadiusMeters,
+          geoConfig.maxSearchRadiusMeters,
+        ),
+      };
+    } catch {
+      return DEFAULT_DISPATCH_POLICY;
+    }
+  }
+
   async offerToDriver(
     data: {
       requestId: string;
@@ -66,11 +127,17 @@ export class DispatchService {
       driverDistanceM?: number;
       driverEtaSeconds?: number;
       dispatchRound?: number;
+      dispatchTimeoutSeconds?: number;
     },
     tx?: TransactionClient,
   ): Promise<RideDispatch> {
-    // Was hardcoded to 30s, silently ignoring `RIDE_DISPATCH_TIMEOUT_SEC`.
-    const expiresAt = new Date(Date.now() + rideConfig.dispatchTimeoutSeconds * 1000);
+    const dispatchTimeoutSeconds =
+      typeof data.dispatchTimeoutSeconds === 'number' &&
+      Number.isFinite(data.dispatchTimeoutSeconds) &&
+      data.dispatchTimeoutSeconds >= 1
+        ? Math.floor(data.dispatchTimeoutSeconds)
+        : (await this.resolveDispatchPolicy()).dispatchTimeoutSeconds;
+    const expiresAt = new Date(Date.now() + dispatchTimeoutSeconds * 1000);
     const offerParams = {
       requestId: data.requestId,
       driverId: data.driverId,
@@ -115,13 +182,18 @@ export class DispatchService {
     const lockToken = await this.redis.lock.acquire(lockKey, 10000);
     if (!lockToken) return 0;
     try {
-      return await this.runDispatchRound(requestId, batchSize ?? rideConfig.dispatchBatchSize);
+      const policy = await this.resolveDispatchPolicy();
+      return await this.runDispatchRound(requestId, batchSize ?? policy.dispatchBatchSize, policy);
     } finally {
       await this.redis.lock.release(lockKey, lockToken);
     }
   }
 
-  private async runDispatchRound(requestId: string, batchSize: number): Promise<number> {
+  private async runDispatchRound(
+    requestId: string,
+    batchSize: number,
+    policy: EffectiveDispatchPolicy,
+  ): Promise<number> {
     const request = await this.requestRepo.findById(requestId);
     if (!request) return 0;
     // Re-read rather than trust the caller: by the time a timeout job or a
@@ -142,9 +214,9 @@ export class DispatchService {
     const alreadyOffered = await this.dispatchRepo.findAllDriverIdsForRequest(requestId);
     const dispatchRound = (await this.dispatchRepo.highestRound(requestId)) + 1;
 
-    if (dispatchRound > rideConfig.dispatchMaxRounds) {
+    if (dispatchRound > policy.dispatchMaxRounds) {
       logger.info(
-        { requestId, dispatchRound, maxRounds: rideConfig.dispatchMaxRounds },
+        { requestId, dispatchRound, maxRounds: policy.dispatchMaxRounds },
         '[rides] dispatch max rounds limit reached',
       );
       if (live === 0 && request.status === 'SEARCHING') {
@@ -153,12 +225,12 @@ export class DispatchService {
       return 0;
     }
 
-    if (alreadyOffered.length >= rideConfig.dispatchMaxAttemptedDrivers) {
+    if (alreadyOffered.length >= policy.dispatchMaxAttemptedDrivers) {
       logger.info(
         {
           requestId,
           attempted: alreadyOffered.length,
-          maxDrivers: rideConfig.dispatchMaxAttemptedDrivers,
+          maxDrivers: policy.dispatchMaxAttemptedDrivers,
         },
         '[rides] dispatch max attempted drivers limit reached',
       );
@@ -170,7 +242,7 @@ export class DispatchService {
 
     const availableSlots = Math.min(
       slots,
-      rideConfig.dispatchMaxAttemptedDrivers - alreadyOffered.length,
+      policy.dispatchMaxAttemptedDrivers - alreadyOffered.length,
     );
     if (availableSlots <= 0) {
       if (live === 0 && request.status === 'SEARCHING') {
@@ -183,7 +255,11 @@ export class DispatchService {
     const commissionDue = await this.commissionDueFor(request);
     let candidates: MatchCandidate[] = [];
     let searchRadiusMeters = 0;
-    for (const radius of searchRadiiFrom(dispatchRound)) {
+    for (const radius of searchRadiiFrom(
+      dispatchRound,
+      policy.searchRadiusMeters,
+      policy.maxSearchRadiusMeters,
+    )) {
       searchRadiusMeters = radius;
       candidates = await this.matchingService.findEligibleCandidates(
         origin,
@@ -214,6 +290,7 @@ export class DispatchService {
           driverId: candidate.driverId,
           driverDistanceM: Math.round(candidate.distanceMeters),
           dispatchRound,
+          dispatchTimeoutSeconds: policy.dispatchTimeoutSeconds,
         });
         offered++;
       } catch (err) {
@@ -337,7 +414,8 @@ export class DispatchService {
     }
 
     const dispatchRound = (await this.dispatchRepo.highestRound(requestId)) + 1;
-    const expiresAt = new Date(Date.now() + rideConfig.dispatchTimeoutSeconds * 1000);
+    const policy = await this.resolveDispatchPolicy();
+    const expiresAt = new Date(Date.now() + policy.dispatchTimeoutSeconds * 1000);
     const refreshed = await this.dispatchRepo.refreshOffersAfterFareChange(requestId, {
       expiresAt,
       dispatchRound,
