@@ -285,6 +285,12 @@ export class RideRealtimeConsumer {
         status: ride.status,
         driverId: ride.driverId,
         customerId: ride.customerId,
+        ...(ride.paymentStatus !== undefined ? { paymentStatus: ride.paymentStatus } : {}),
+        ...(envelope.data.method !== undefined
+          ? { method: envelope.data.method }
+          : ride.paymentMethod !== undefined
+            ? { method: ride.paymentMethod }
+            : {}),
         ...(destinationVersion !== undefined ? { destinationVersion } : {}),
         ...(initialLocation ? { driverLocation: initialLocation } : {}),
         ...(initialEta ? { eta: initialEta } : {}),
@@ -296,6 +302,14 @@ export class RideRealtimeConsumer {
           : (ride as { fare?: { totalFare?: unknown } | null }).fare?.totalFare != null
             ? { totalFare: Number((ride as { fare?: { totalFare?: unknown } }).fare!.totalFare) }
             : {}),
+        ...(envelope.data.amount !== undefined ? { amount: envelope.data.amount } : {}),
+        ...(envelope.data.willRetry !== undefined ? { willRetry: envelope.data.willRetry } : {}),
+        ...(envelope.data.attempt !== undefined ? { attempt: envelope.data.attempt } : {}),
+        ...(envelope.data.reason !== undefined ? { reason: envelope.data.reason } : {}),
+        ...(envelope.data.automatic !== undefined ? { automatic: envelope.data.automatic } : {}),
+        ...(type === 'payment.ride.collected'
+          ? { collectionState: 'PAID', settledAt: envelope.occurredAt }
+          : {}),
       }),
     );
 

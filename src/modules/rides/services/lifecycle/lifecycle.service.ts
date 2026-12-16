@@ -52,6 +52,7 @@ import {
   WalletRidesNotAcceptedError,
   DriverNotAtLocationError,
   DriverLocationNotTrustedError,
+  DestinationVersionMismatchError,
 } from '../../errors/ride.errors.js';
 import { rideEvent, RIDE_EVENT_CATALOG } from '../../events/catalog.js';
 import {
@@ -330,6 +331,11 @@ export class LifecycleService {
     if (ageMs > maxFixAgeMs) {
       throw new DriverLocationNotTrustedError(target, 'stale', {
         ageSeconds: Math.round(ageMs / 1000),
+        requiredMeters,
+      });
+    }
+    if ((location as { isMockLocation?: boolean }).isMockLocation === true) {
+      throw new DriverLocationNotTrustedError(target, 'mock', {
         requiredMeters,
       });
     }
@@ -1411,7 +1417,22 @@ export class LifecycleService {
         | 'OTHER';
       endReasonText?: string;
     },
+    options?: {
+      destinationVersion?: number;
+      idempotencyKey?: string;
+      payloadDigest?: string;
+    },
   ): Promise<Ride> {
+    if (
+      options?.destinationVersion != null &&
+      this.rideEtaService &&
+      typeof this.rideEtaService.resolveDestinationVersion === 'function'
+    ) {
+      const currentDestVersion = await this.rideEtaService.resolveDestinationVersion(rideId);
+      if (currentDestVersion != null && currentDestVersion !== options.destinationVersion) {
+        throw new DestinationVersionMismatchError();
+      }
+    }
     const completed = await this.txManager.execute(async (tx) => {
       const ride = await this.lockAndValidate(
         rideId,
@@ -1420,8 +1441,9 @@ export class LifecycleService {
         tx,
       );
       const request = await this.requestRepo.findById(ride.requestId, tx);
-      // Early-end reasons skip the drop geofence; otherwise the driver must be nearby.
-      if (!endReason?.endReasonCode && ride.status !== 'DRIVER_AT_DROPOFF') {
+      // Early-end reasons skip the drop geofence; otherwise normal completion (including
+      // from DRIVER_AT_DROPOFF) authoritatively validates the driver's live drop location.
+      if (!endReason?.endReasonCode) {
         await this.assertDriverNearDropOrRoundTrip(driverId, request);
       }
       const completedAt = new Date();
@@ -1563,7 +1585,7 @@ export class LifecycleService {
         quotedFare != null &&
         Number.isFinite(quotedFare) &&
         quotedFare > 0
-          ? (quotedFare + boostAmount) * (1 + pricingConfig.maxFareIncreaseOverQuotePct / 100)
+          ? quotedFare * (1 + pricingConfig.maxFareIncreaseOverQuotePct / 100)
           : null;
 
       const itemizedFare = await this.pricingService.calculateFinalFare({
@@ -1760,8 +1782,8 @@ export class LifecycleService {
         if (!rev5Outcome.skipLegacyTripLedger) {
           await this.ledgerService.recordTripPayment(
             {
-              totalFare: new Decimal(itemizedFare.totalFare),
-              driverEarning: new Decimal(itemizedFare.driverEarning),
+              totalFare: new Decimal(totalWithBoost),
+              driverEarning: new Decimal(driverEarningWithBoost),
               platformCommission: new Decimal(itemizedFare.platformCommission),
               // FR-006. Tax and the platform fee are now distinct destinations
               // rather than amounts swallowed by the commission line.
@@ -1773,6 +1795,30 @@ export class LifecycleService {
               paymentMethod: ride.paymentMethod,
               driverPaymentModel: ride.driverPaymentModel,
             },
+            tx,
+          );
+        } else if (itemizedFare.platformFee > 0) {
+          const feeAmount = new Decimal(itemizedFare.platformFee);
+          await this.ledgerService.postTransactionGroup(
+            [
+              {
+                account: 'DRIVER_PAYABLE',
+                accountRefId: ride.driverId,
+                direction: 'DEBIT',
+                amount: feeAmount,
+                referenceType: 'RIDE',
+                referenceId: rideId,
+                description: `Platform fee owed on ride ${rideId}`,
+              },
+              {
+                account: 'PLATFORM_FEE',
+                direction: 'CREDIT',
+                amount: feeAmount,
+                referenceType: 'RIDE',
+                referenceId: rideId,
+                description: `Platform fee on ride ${rideId}`,
+              },
+            ],
             tx,
           );
         }
@@ -1801,12 +1847,54 @@ export class LifecycleService {
         },
         tx,
       );
+      if (options?.idempotencyKey && options?.payloadDigest) {
+        const idempotencyModel = (
+          tx as unknown as {
+            idempotencyKey?: {
+              upsert?: (args: {
+                where: { scope_key: { scope: string; key: string } };
+                create: {
+                  scope: string;
+                  key: string;
+                  requestHash: string;
+                  status: string;
+                  expiresAt: Date;
+                };
+                update: {
+                  requestHash: string;
+                  status: string;
+                  expiresAt: Date;
+                };
+              }) => Promise<unknown>;
+            };
+          }
+        ).idempotencyKey;
+        if (idempotencyModel?.upsert) {
+          const pgKey = `complete:${driverId}:${rideId}:${options.idempotencyKey}`;
+          const expiresAt = new Date(Date.now() + 24 * 3600 * 1000);
+          await idempotencyModel.upsert({
+            where: { scope_key: { scope: 'ride:complete', key: pgKey } },
+            create: {
+              scope: 'ride:complete',
+              key: pgKey,
+              requestHash: options.payloadDigest,
+              status: 'DONE',
+              expiresAt,
+            },
+            update: {
+              requestHash: options.payloadDigest,
+              status: 'DONE',
+              expiresAt,
+            },
+          });
+        }
+      }
       this.rideMetrics.rideCompleted({ rideId });
       await this.eventPublisher.publish(
         rideEvent(RIDE_EVENT_CATALOG.COMPLETED, ride.customerId, {
           rideId,
           driverId,
-          totalFare: itemizedFare.totalFare,
+          totalFare: totalWithBoost,
         }),
         tx,
       );

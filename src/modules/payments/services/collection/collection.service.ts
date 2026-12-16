@@ -165,12 +165,34 @@ export class RideCollectionService {
         /// Commission Wallet deduction, or the subscription fee) — this cash
         /// recovery must never also collect it.
         const commissionOwnedElsewhere = ride.driverPaymentModel != null;
+        // Rev 5 (Step G2 / G3) posts passenger GST liability (`TAX_PAYABLE`) and
+        // any GST recovery debit at completion inside `ride_settlement_steps`.
+        // Guard against crediting TAX_PAYABLE or charging the driver GST a second time.
+        const gstStep = await (
+          tx as unknown as {
+            rideSettlementStep?: {
+              findUnique?: (args: {
+                where: { rideId_stepType: { rideId: string; stepType: string } };
+              }) => Promise<{ status: string } | null>;
+            };
+          }
+        ).rideSettlementStep?.findUnique?.({
+          where: { rideId_stepType: { rideId, stepType: 'PASSENGER_GST_LIABILITY' } },
+        });
+        const taxOwnedElsewhere =
+          gstStep != null &&
+          gstStep.status !== 'SKIPPED_DISABLED' &&
+          gstStep.status !== 'SKIPPED_GRANDFATHERED_SUBSCRIPTION';
+
         const owedByDriver = fare.totalFare
           .minus(fare.driverEarning)
-          .minus(commissionOwnedElsewhere ? fare.platformCommission : new Decimal(0));
-        const creditFare = commissionOwnedElsewhere
-          ? { ...fare, platformCommission: new Decimal(0) }
-          : fare;
+          .minus(commissionOwnedElsewhere ? fare.platformCommission : new Decimal(0))
+          .minus(taxOwnedElsewhere ? fare.taxAmount : new Decimal(0));
+        const creditFare = {
+          ...fare,
+          ...(commissionOwnedElsewhere ? { platformCommission: new Decimal(0) } : {}),
+          ...(taxOwnedElsewhere ? { taxAmount: new Decimal(0) } : {}),
+        };
         if (!owedByDriver.isZero()) {
           // This is allowed to push the balance negative — that negative is the
           // debt, and the next settlement clears it.

@@ -7,6 +7,9 @@ import {
 import type { FileRepository } from '@modules/files/repositories/file.repository.js';
 import type { FileStorageService } from '@modules/files/services/file-storage.service.js';
 import { RedisKeys } from '@core/cache/keys.js';
+import { cashConfirmationRequired } from '@config';
+import { projectCollectionState } from '@modules/payments/services/collection/collection-state.js';
+import { Decimal } from '../types/index.js';
 import { logger } from '@shared/logger/index.js';
 /**
  * Shapes Prisma ride / offer rows for customer + driver mobile clients.
@@ -307,10 +310,18 @@ type RideInput = {
   vehicleType?: VehicleTypeInput | null;
   request?: RideRequestInput | null;
   stops?: RideStopInput[] | null;
+  payments?: Array<{
+    id?: string;
+    status?: string | null;
+    settledAt?: Date | string | null;
+  }> | null;
   ratings?: Array<{
     id?: string;
     ratedBy?: string | null;
     rating?: number | null;
+    tags?: string[] | null;
+    comment?: string | null;
+    createdAt?: Date | string | null;
   }> | null;
   statusEvents?: Array<{
     id?: string;
@@ -654,6 +665,25 @@ export const CLIENT_RIDE_INCLUDE = {
       departedAt: true,
     },
     orderBy: { sequence: 'asc' as const },
+  },
+  payments: {
+    select: {
+      id: true,
+      status: true,
+      settledAt: true,
+    },
+    orderBy: { createdAt: 'desc' as const },
+    take: 10,
+  },
+  ratings: {
+    select: {
+      id: true,
+      ratedBy: true,
+      rating: true,
+      tags: true,
+      comment: true,
+      createdAt: true,
+    },
   },
 } as const;
 
@@ -1257,6 +1287,35 @@ export function toClientRideView(
     outstationRatePlan: presentOutstationPlan(ride.outstationRatePlan ?? req?.outstationRatePlan),
     paymentMethod: ride.paymentMethod,
     paymentStatus: ride.paymentStatus,
+    cashConfirmationRequired: cashConfirmationRequired(),
+    ...(() => {
+      const normalizedPaymentStatus = String(ride.paymentStatus ?? 'PENDING').toUpperCase();
+      const paymentStatusUnion = (
+        normalizedPaymentStatus === 'PAID' ||
+        normalizedPaymentStatus === 'AUTHORIZED' ||
+        normalizedPaymentStatus === 'FAILED' ||
+        normalizedPaymentStatus === 'REFUNDED'
+          ? normalizedPaymentStatus
+          : 'PENDING'
+      ) as 'PENDING' | 'AUTHORIZED' | 'PAID' | 'FAILED' | 'REFUNDED';
+      const attempts = Array.isArray(ride.payments)
+        ? ride.payments.map((p) => ({ status: String(p.status ?? '') }))
+        : paymentStatusUnion === 'PAID'
+          ? [{ status: 'SUCCEEDED' }]
+          : [];
+      const fareObj = (ride.fare ?? null) as FareInput | null;
+      const totalFareNum = dec(fareObj?.totalFare) ?? 0;
+      const collection = projectCollectionState({
+        paymentStatus: paymentStatusUnion,
+        method: String(ride.paymentMethod ?? 'CASH'),
+        attempts,
+        totalFare: new Decimal(Number.isFinite(totalFareNum) ? totalFareNum : 0),
+      });
+      return {
+        collectionState: collection.collectionState,
+        amountOwed: collection.amountOwed.toNumber(),
+      };
+    })(),
     pickupAddress: ride.pickupAddress ?? req?.pickupAddress ?? null,
     dropAddress: ride.dropAddress ?? req?.dropAddress ?? null,
     pickupLat,
@@ -1332,6 +1391,16 @@ export function toClientRideView(
       ? {
           driverPaymentModel: ride.driverPaymentModel ?? null,
           commissionAmount: dec(ride.commissionAmount),
+          settledDriverEarning: (() => {
+            if (!ride.fare) return null;
+            const fareObj = ride.fare as FareInput;
+            const baseEarning = dec(fareObj.driverEarning ?? fareObj.driverEarnings);
+            if (baseEarning == null) return null;
+            const comm = dec(fareObj.platformCommission) ?? 0;
+            return ride.driverPaymentModel === 'SUBSCRIPTION'
+              ? Math.round((baseEarning + comm) * 100) / 100
+              : Math.round(baseEarning * 100) / 100;
+          })(),
         }
       : {}),
     fare: ride.fare
@@ -1371,15 +1440,32 @@ export function toClientRideView(
         }
       : null,
     vehicleType: presentVehicleType(vehicleType, media),
-    ...(isCustomer && ride.ratings !== undefined
+    ...(ride.ratings !== undefined
       ? (() => {
-          const customerRatingRow = Array.isArray(ride.ratings)
-            ? (ride.ratings.find((rt) => !rt.ratedBy || rt.ratedBy === 'CUSTOMER') ?? null)
+          const actorRole = isCustomer ? 'CUSTOMER' : 'DRIVER';
+          const myRatingRow = Array.isArray(ride.ratings)
+            ? (ride.ratings.find((rt) => rt.ratedBy === actorRole) ?? null)
             : null;
+          const customerRatingRow =
+            isCustomer && Array.isArray(ride.ratings)
+              ? (ride.ratings.find((rt) => !rt.ratedBy || rt.ratedBy === 'CUSTOMER') ?? null)
+              : null;
           return {
-            customerRating: customerRatingRow
-              ? { rated: true, rating: customerRatingRow.rating ?? null }
-              : { rated: false, rating: null },
+            myRating: myRatingRow
+              ? {
+                  rating: myRatingRow.rating ?? null,
+                  tags: Array.isArray(myRatingRow.tags) ? myRatingRow.tags : [],
+                  comment: myRatingRow.comment ?? null,
+                  createdAt: myRatingRow.createdAt ?? null,
+                }
+              : null,
+            ...(isCustomer
+              ? {
+                  customerRating: customerRatingRow
+                    ? { rated: true, rating: customerRatingRow.rating ?? null }
+                    : { rated: false, rating: null },
+                }
+              : {}),
           };
         })()
       : {}),

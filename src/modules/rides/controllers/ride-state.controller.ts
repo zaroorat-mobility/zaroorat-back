@@ -345,6 +345,20 @@ export class RideStateController {
     const idempotencyKey =
       typeof rawKey === 'string' && rawKey.trim().length > 0 ? rawKey.trim() : undefined;
 
+    const payloadDigest = createHash('sha256')
+      .update(
+        JSON.stringify({
+          rideId: id,
+          driverId,
+          actualDistanceKm: body.actualDistanceKm,
+          actualDurationMin: body.actualDurationMin,
+          destinationVersion: body.destinationVersion ?? null,
+          endReasonCode: body.endReasonCode ?? null,
+          endReasonText: body.endReasonText ?? null,
+        }),
+      )
+      .digest('hex');
+
     const completeFn = async () =>
       this.rideService.lifecycle.completeRide(
         id,
@@ -352,38 +366,64 @@ export class RideStateController {
         body.actualDistanceKm,
         body.actualDurationMin,
         endReasonPayload,
+        {
+          ...(body.destinationVersion !== undefined
+            ? { destinationVersion: body.destinationVersion }
+            : {}),
+          ...(idempotencyKey !== undefined ? { idempotencyKey, payloadDigest } : {}),
+        },
       );
 
     if (this.redisService?.idempotency && idempotencyKey) {
-      const payloadDigest = createHash('sha256')
-        .update(
-          JSON.stringify({
-            rideId: id,
-            driverId,
-            actualDistanceKm: body.actualDistanceKm,
-            actualDurationMin: body.actualDurationMin,
-            endReasonCode: body.endReasonCode ?? null,
-            endReasonText: body.endReasonText ?? null,
-          }),
-        )
-        .digest('hex');
-
-      const record = await this.redisService.idempotency.runOnce(
-        IDEMPOTENCY_OPERATIONS.RIDE_COMPLETE,
-        `complete:${driverId}:${id}:${idempotencyKey}`,
-        RIDE_REQUEST_IDEMPOTENCY_TTL_SECONDS,
-        async () => {
-          await completeFn();
-          return { payloadDigest };
-        },
-      );
-      if (
-        record &&
-        typeof record === 'object' &&
-        'payloadDigest' in record &&
-        record.payloadDigest !== payloadDigest
-      ) {
-        throw new DuplicateRideIdempotencyKeyError();
+      const pgKey = `complete:${driverId}:${id}:${idempotencyKey}`;
+      try {
+        const record = await this.redisService.idempotency.runOnce(
+          IDEMPOTENCY_OPERATIONS.RIDE_COMPLETE,
+          pgKey,
+          RIDE_REQUEST_IDEMPOTENCY_TTL_SECONDS,
+          async () => {
+            await completeFn();
+            return { payloadDigest };
+          },
+        );
+        if (
+          record &&
+          typeof record === 'object' &&
+          'payloadDigest' in record &&
+          record.payloadDigest !== payloadDigest
+        ) {
+          throw new DuplicateRideIdempotencyKeyError();
+        }
+      } catch (err) {
+        if (err instanceof DuplicateRideIdempotencyKeyError) {
+          throw err;
+        }
+        // Durable PostgreSQL backstop: if DB already committed this completion with the same
+        // Idempotency-Key (e.g. Redis failed right after PG commit or key evicted), replay 200
+        // cleanly on matching digest instead of returning 409/500.
+        const idempotencyRepo = (
+          this.db as unknown as {
+            client?: {
+              idempotencyKey?: {
+                findUnique?: (args: {
+                  where: { scope_key: { scope: string; key: string } };
+                }) => Promise<{ requestHash?: string | null; status?: string } | null>;
+              };
+            };
+          }
+        )?.client?.idempotencyKey;
+        const durableRecord = await idempotencyRepo
+          ?.findUnique?.({
+            where: { scope_key: { scope: 'ride:complete', key: pgKey } },
+          })
+          .catch(() => null);
+        if (durableRecord?.status === 'DONE') {
+          if (durableRecord.requestHash !== payloadDigest) {
+            throw new DuplicateRideIdempotencyKeyError();
+          }
+        } else {
+          throw err;
+        }
       }
     } else {
       await completeFn();

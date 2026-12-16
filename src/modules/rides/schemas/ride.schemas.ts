@@ -277,6 +277,7 @@ export const completeRideSchema = z
   .object({
     actualDistanceKm: z.number().nonnegative(),
     actualDurationMin: z.number().int().nonnegative(),
+    destinationVersion: z.number().int().positive().optional(),
     endReasonCode: rideEndReasonCodeSchema.optional(),
     endReasonText: z.string().max(500).optional(),
   })

@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { ZodError } from 'zod';
 import { ConnectionError } from '@core/database';
 import { errorEnvelope, isCodedError } from '@core/errors/envelope.js';
+import { IdempotencyInFlightError } from '@core/cache';
 import { RideError } from '../errors/index.js';
 export function handleRideError(err: unknown, request: FastifyRequest, reply: FastifyReply): void {
   // Ride controllers validate with Zod, and this handler did not recognise a
@@ -14,6 +15,10 @@ export function handleRideError(err: unknown, request: FastifyRequest, reply: Fa
         details: err.issues,
       }),
     );
+    return;
+  }
+  if (err instanceof IdempotencyInFlightError) {
+    reply.status(409).send(errorEnvelope(err.code, err.message, request.id));
     return;
   }
   if (isCodedError(err) && err.statusCode <= 503) {
