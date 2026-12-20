@@ -1,7 +1,7 @@
 import { DatabaseService } from '@core/database';
 import { Prisma } from '../../../../generated/prisma/index.js';
 import type { MapProviderService } from '@modules/location/business-services/map-provider.service.js';
-import { resolveVehicleTypeMapIconUrl } from '@modules/vehicles';
+import { resolveVehicleTypeMapIconUrl } from '@modules/vehicles/utils/vehicle-icon.util.js';
 import {
   coordinatesToLatLngPath,
   decodeEncodedPolyline,
