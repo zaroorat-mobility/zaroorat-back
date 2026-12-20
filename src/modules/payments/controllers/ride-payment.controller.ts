@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { callerHasRole, requireCaller } from '@core/auth';
+import { cashConfirmationRequired } from '@config';
 import { RideRepository } from '@modules/rides/repositories/ride.repository.js';
 import { DriverRepository } from '@modules/drivers/repositories/driver.repository.js';
 import { RideFareRepository } from '@modules/rides/repositories/ride-fare.repository.js';
@@ -24,6 +25,7 @@ interface RidePaymentView {
   settledAt: Date | null;
   attempts: number;
   amountOwed: number;
+  cashConfirmationRequired: boolean;
 }
 
 export class RidePaymentController {
@@ -186,6 +188,7 @@ export class RidePaymentController {
       settledAt: succeeded?.settledAt ?? null,
       attempts: attempts.filter((attempt) => attempt.status === 'FAILED').length,
       amountOwed: projection.amountOwed.toNumber(),
+      cashConfirmationRequired: cashConfirmationRequired(),
     };
   }
 }

@@ -22,6 +22,24 @@ export class DriverLocationController {
       ...(body.accuracyMeters !== undefined ? { accuracyMeters: body.accuracyMeters } : {}),
       ...(body.isMockLocation !== undefined ? { isMockLocation: body.isMockLocation } : {}),
       ...(body.rideId !== undefined ? { rideId: body.rideId } : {}),
+      ...(body.recordedAt !== undefined ? { recordedAt: body.recordedAt } : {}),
+      ...(body.fixId !== undefined ? { fixId: body.fixId } : {}),
+      ...(body.trackingSessionId !== undefined
+        ? { trackingSessionId: body.trackingSessionId }
+        : {}),
+      ...(body.sequence !== undefined ? { sequence: body.sequence } : {}),
+      ...(body.legType !== undefined ? { legType: body.legType } : {}),
+      ...(body.destinationVersion !== undefined
+        ? { destinationVersion: body.destinationVersion }
+        : {}),
+      ...(body.navRemainingMeters !== undefined
+        ? { navRemainingMeters: body.navRemainingMeters }
+        : {}),
+      ...(body.navRemainingSeconds !== undefined
+        ? { navRemainingSeconds: body.navRemainingSeconds }
+        : {}),
+      ...(body.arrivalMode !== undefined ? { arrivalMode: body.arrivalMode } : {}),
+      source: 'rest',
     };
     const location = await this.driverService.location.updateLocation(locationParams);
     reply.send({ data: location });

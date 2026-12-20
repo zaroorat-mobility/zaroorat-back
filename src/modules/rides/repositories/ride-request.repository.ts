@@ -1,9 +1,28 @@
 import { randomUUID } from 'node:crypto';
-import { DatabaseService } from '@core/database';
+import { DatabaseService, DatabaseError, PrismaErrorMapper } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
 import { Prisma, type OutstationTripMode, type RideServiceType } from '../../../generated/prisma';
 import { Decimal, type RideRequest, type RideRequestStatus } from '../types';
 import { CLIENT_REQUEST_INCLUDE } from '../presenters/ride-client.presenter.js';
+
+function nullableUuid(value?: string | null): Prisma.Sql {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return trimmed.length > 0 ? Prisma.sql`${trimmed}::uuid` : Prisma.sql`NULL`;
+}
+
+function nullableTrimmedText(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function assertFiniteCoordinate(value: Decimal, label: string): number {
+  const numeric = value.toNumber();
+  if (!Number.isFinite(numeric)) {
+    throw new Error(`Invalid coordinate value for ${label}`);
+  }
+  return numeric;
+}
 
 export type RideRequestClientRow = RideRequest & {
   vehicleType?: { id: string; name: string; code: string } | null;
@@ -71,7 +90,13 @@ export class RideRequestRepository {
     const id = randomUUID();
     const hasDrop = input.dropLat != null && input.dropLng != null;
     const boost = input.boostAmount ?? new Decimal(0);
-    await client.$executeRaw`
+    const pickupLatNum = assertFiniteCoordinate(input.pickupLat, 'pickupLat');
+    const pickupLngNum = assertFiniteCoordinate(input.pickupLng, 'pickupLng');
+    const dropLatNum = hasDrop ? assertFiniteCoordinate(input.dropLat!, 'dropLat') : null;
+    const dropLngNum = hasDrop ? assertFiniteCoordinate(input.dropLng!, 'dropLng') : null;
+
+    try {
+      await client.$executeRaw`
       INSERT INTO "ride_requests" (
         "id", "customer_id", "vehicle_type_id",
         "pickup_lat", "pickup_lng", "pickup_location", "pickup_address",
@@ -86,40 +111,44 @@ export class RideRequestRepository {
       ) VALUES (
         ${id}::uuid, ${input.customerId}::uuid, ${input.vehicleTypeId}::uuid,
         ${input.pickupLat}, ${input.pickupLng},
-        ST_SetSRID(ST_MakePoint(${input.pickupLng.toNumber()}, ${input.pickupLat.toNumber()}), 4326)::geography,
-        ${input.pickupAddress ?? null},
+        ST_SetSRID(ST_MakePoint(${pickupLngNum}, ${pickupLatNum}), 4326)::geography,
+        ${nullableTrimmedText(input.pickupAddress)},
         ${input.dropLat ?? null}, ${input.dropLng ?? null},
         ${
           hasDrop
-            ? Prisma.sql`ST_SetSRID(ST_MakePoint(${input.dropLng!.toNumber()}, ${input.dropLat!.toNumber()}), 4326)::geography`
+            ? Prisma.sql`ST_SetSRID(ST_MakePoint(${dropLngNum!}, ${dropLatNum!}), 4326)::geography`
             : Prisma.sql`NULL`
         },
-        ${input.dropAddress ?? null},
+        ${nullableTrimmedText(input.dropAddress)},
         ${input.estimatedDistanceKm ?? null}, ${input.estimatedDurationMin ?? null},
         ${input.quotedFare ?? null},
         ${boost},
         ${input.serviceType ?? 'INSTANT'}::"RideServiceType",
-        ${input.rentalPackageId ? Prisma.sql`${input.rentalPackageId}::uuid` : Prisma.sql`NULL`},
-        ${input.outstationRatePlanId ? Prisma.sql`${input.outstationRatePlanId}::uuid` : Prisma.sql`NULL`},
+        ${nullableUuid(input.rentalPackageId)},
+        ${nullableUuid(input.outstationRatePlanId)},
         ${input.tripMode ? Prisma.sql`${input.tripMode}::"OutstationTripMode"` : Prisma.sql`NULL`},
         ${input.returnAt ?? null},
         ${input.surgeMultiplier ?? new Decimal(1)},
-        ${input.surgeWindowId ?? null}::uuid,
-        ${input.pricingRuleId ?? null}::uuid,
-        ${input.quoteId ?? null}::uuid,
+        ${nullableUuid(input.surgeWindowId)},
+        ${nullableUuid(input.pricingRuleId)},
+        ${nullableUuid(input.quoteId)},
         ${
           input.pricingSnapshot != null
             ? Prisma.sql`${JSON.stringify(input.pricingSnapshot)}::jsonb`
             : Prisma.sql`NULL`
         },
-        ${input.paymentMethod ?? null}, ${input.promoCode ?? null},
+        ${input.paymentMethod ?? null}, ${nullableTrimmedText(input.promoCode)},
         ${input.scheduledFor ?? null}, 'CREATED'::"RideRequestStatus",
         now(), ${input.expiresAt ?? null},
         ${input.mapProvider ?? null}, ${input.mapConfigVersion ?? null},
-        ${input.passengerName ?? null}, ${input.passengerPhone ?? null},
-        ${input.pickupNotes ?? null}
+        ${nullableTrimmedText(input.passengerName)}, ${nullableTrimmedText(input.passengerPhone)},
+        ${nullableTrimmedText(input.pickupNotes)}
       )
     `;
+    } catch (error) {
+      if (error instanceof DatabaseError) throw error;
+      throw PrismaErrorMapper.mapError(error);
+    }
     return client.rideRequest.findUniqueOrThrow({ where: { id } });
   }
   /// Raw insert because `location` is a PostGIS column Prisma cannot write.

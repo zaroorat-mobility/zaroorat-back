@@ -128,6 +128,8 @@ export class AdminPricingSimulateService {
         perMinuteRate: card.perMinute,
         freeWaitingMinutes: card.freeWaitingMin,
         waitingChargePerMinute: card.perWaitingMinute,
+        waitingEnabled: card.waitingEnabled !== false,
+        maxWaitingCharge: card.maxWaitingCharge ?? null,
         bookingFee: card.bookingFee,
         platformFeePct: card.platformFeePct,
         platformFeeFlat: card.platformFeeFlat,

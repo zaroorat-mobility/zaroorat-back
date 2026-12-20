@@ -60,6 +60,8 @@ export interface FareRuleDto {
   perMinuteRate: number;
   freeWaitingMinutes: number;
   waitingChargePerMinute: number;
+  waitingEnabled: boolean;
+  maxWaitingCharge: number | null;
   bookingFee: number;
   platformFeePct: number;
   platformFeeFlat: number | null;
@@ -231,6 +233,8 @@ export class AdminFareService {
       perMinuteRate: body.perMinuteRate,
       waitingPerMin: body.waitingChargePerMinute,
       freeWaitingMin: body.freeWaitingMinutes,
+      waitingEnabled: body.waitingEnabled,
+      maxWaitingCharge: body.maxWaitingCharge ?? null,
       bookingFee: body.bookingFee,
       platformFeePct: body.platformFeePct,
       platformFeeFlat: body.platformFeeFlat ?? 0,
@@ -520,6 +524,10 @@ export class AdminFareService {
             perMinuteRate: body.perMinuteRate,
             freeWaitingMin: body.freeWaitingMinutes,
             waitingPerMin: body.waitingChargePerMinute,
+            waitingEnabled: body.waitingEnabled,
+            ...(body.maxWaitingCharge !== undefined
+              ? { maxWaitingCharge: body.maxWaitingCharge }
+              : {}),
             bookingFee: body.bookingFee,
             platformFeePct: body.platformFeePct,
             ...(body.platformFeeFlat !== undefined
@@ -678,6 +686,11 @@ export class AdminFareService {
             perMinuteRate: body.perMinuteRate ?? toNum(existing.perMinuteRate),
             freeWaitingMin: body.freeWaitingMinutes ?? existing.freeWaitingMin,
             waitingPerMin: body.waitingChargePerMinute ?? toNum(existing.waitingPerMin),
+            waitingEnabled: body.waitingEnabled ?? existing.waitingEnabled,
+            maxWaitingCharge:
+              body.maxWaitingCharge !== undefined
+                ? body.maxWaitingCharge
+                : existing.maxWaitingCharge,
             bookingFee: body.bookingFee ?? toNum(existing.bookingFee),
             platformFeePct: body.platformFeePct ?? toNum(existing.platformFeePct),
             platformFeeFlat:
@@ -853,6 +866,8 @@ export class AdminFareService {
       perMinuteRate: { toString(): string };
       freeWaitingMin: number;
       waitingPerMin: { toString(): string };
+      waitingEnabled?: boolean;
+      maxWaitingCharge?: { toString(): string } | null;
       bookingFee: { toString(): string };
       platformFeePct: { toString(): string };
       platformFeeFlat: { toString(): string } | null;
@@ -897,6 +912,8 @@ export class AdminFareService {
       perMinuteRate: toNum(row.perMinuteRate),
       freeWaitingMinutes: row.freeWaitingMin,
       waitingChargePerMinute: toNum(row.waitingPerMin),
+      waitingEnabled: row.waitingEnabled !== false,
+      maxWaitingCharge: row.maxWaitingCharge != null ? toNum(row.maxWaitingCharge) : null,
       bookingFee: toNum(row.bookingFee),
       platformFeePct: toNum(row.platformFeePct),
       platformFeeFlat: row.platformFeeFlat != null ? toNum(row.platformFeeFlat) : null,

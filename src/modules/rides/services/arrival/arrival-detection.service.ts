@@ -3,6 +3,8 @@ import { rideConfig } from '@config';
 import { haversineMeters } from '@modules/location/utils/coordinate.util.js';
 import { RedisKeys } from '@core/cache/keys.js';
 import type { RedisService } from '@core/cache/RedisService.js';
+import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
+import { resolveArrivalAndNearbyPolicy } from '@modules/drivers/services/location/location-pipeline.util.js';
 import type { RideRepository } from '../../repositories/ride.repository.js';
 import type { LifecycleService } from '../lifecycle/lifecycle.service.js';
 
@@ -13,13 +15,16 @@ export interface LocationFixInput {
   accuracyMeters?: number | null | undefined;
   isMockLocation?: boolean | undefined;
   recordedAt?: Date | string | number | null | undefined;
+  arrivalMode?: 'manual' | 'auto' | undefined;
 }
 
 export interface ArrivalEvaluationResult {
   evaluated: boolean;
   target?: 'pickup' | 'drop';
   distanceMeters?: number;
+  requiredMeters?: number;
   consecutiveFixes?: number;
+  eligible?: boolean;
   transitioned?: boolean;
   reason?: string;
 }
@@ -29,9 +34,12 @@ export class ArrivalDetectionService {
     private readonly rideRepository: RideRepository,
     private readonly lifecycleService: LifecycleService,
     private readonly redisService: RedisService,
+    private readonly platformConfigResolver?: PlatformConfigResolver,
   ) {}
 
   async evaluateFix(input: LocationFixInput, now = Date.now()): Promise<ArrivalEvaluationResult> {
+    const policy = await resolveArrivalAndNearbyPolicy(this.platformConfigResolver);
+
     // 1. Reject mock locations
     if (input.isMockLocation) {
       return { evaluated: false, reason: 'MOCK_LOCATION' };
@@ -43,7 +51,7 @@ export class ArrivalDetectionService {
     }
 
     // 3. Reject low-accuracy fixes beyond allowed threshold
-    if (Number(input.accuracyMeters) > rideConfig.arrivalMaxAccuracyMeters) {
+    if (Number(input.accuracyMeters) > policy.arrivalMaxAccuracyMeters) {
       return { evaluated: false, reason: 'LOW_ACCURACY' };
     }
 
@@ -59,10 +67,10 @@ export class ArrivalDetectionService {
       if (Number.isNaN(recordedAtMs)) {
         return { evaluated: false, reason: 'INVALID_TIMESTAMP' };
       }
-      if (now - recordedAtMs > rideConfig.arrivalMaxFixAgeMs) {
+      if (now - recordedAtMs > policy.arrivalMaxFixAgeMs) {
         return { evaluated: false, reason: 'STALE_FIX' };
       }
-      if (recordedAtMs > now + rideConfig.arrivalMaxFixAgeMs) {
+      if (recordedAtMs > now + policy.arrivalMaxFixAgeMs) {
         return { evaluated: false, reason: 'FUTURE_FIX' };
       }
     }
@@ -93,12 +101,12 @@ export class ArrivalDetectionService {
       target = 'pickup';
       targetLat = req?.pickupLat != null ? Number(req.pickupLat) : null;
       targetLng = req?.pickupLng != null ? Number(req.pickupLng) : null;
-      radiusMeters = rideConfig.pickupGeofenceMeters;
+      radiusMeters = policy.pickupGeofenceMeters;
     } else if (ride.status === 'IN_PROGRESS') {
       target = 'drop';
       targetLat = req?.dropLat != null ? Number(req.dropLat) : null;
       targetLng = req?.dropLng != null ? Number(req.dropLng) : null;
-      radiusMeters = rideConfig.dropGeofenceMeters;
+      radiusMeters = policy.dropGeofenceMeters;
     } else {
       return { evaluated: false, reason: 'STATUS_NOT_AWAITING_ARRIVAL' };
     }
@@ -132,6 +140,7 @@ export class ArrivalDetectionService {
           evaluated: true,
           target,
           distanceMeters,
+          requiredMeters: radiusMeters,
           transitioned: false,
           reason: 'DUPLICATE_FIX',
         };
@@ -139,7 +148,27 @@ export class ArrivalDetectionService {
       const count = await client.incr(fixKey);
       await client.expire(fixKey, 300);
 
-      if (count >= rideConfig.arrivalRequiredFixes) {
+      if (count >= policy.arrivalRequiredFixes) {
+        // Updated driver apps (arrivalMode === 'manual') explicitly tap "Arrived";
+        // evaluate eligibility without auto-committing DRIVER_ARRIVED. Legacy driver builds
+        // remain supported while rideConfig.legacyAutoPickupArrivalEnabled is active, and
+        // destination arrival (target === 'drop') retains its automatic behavior.
+        if (
+          target === 'pickup' &&
+          (input.arrivalMode === 'manual' || !rideConfig.legacyAutoPickupArrivalEnabled)
+        ) {
+          return {
+            evaluated: true,
+            target,
+            distanceMeters,
+            requiredMeters: radiusMeters,
+            consecutiveFixes: count,
+            eligible: true,
+            transitioned: false,
+            reason: 'ELIGIBLE_MANUAL_CONFIRM',
+          };
+        }
+
         const lockKey = RedisKeys.arrivalLock(ride.id, target);
         const lockAcquired = await client.set(lockKey, '1', 'EX', 60, 'NX');
         if (!lockAcquired) {
@@ -147,7 +176,9 @@ export class ArrivalDetectionService {
             evaluated: true,
             target,
             distanceMeters,
+            requiredMeters: radiusMeters,
             consecutiveFixes: count,
+            eligible: true,
             transitioned: false,
             reason: 'LOCKED',
           };
@@ -164,7 +195,9 @@ export class ArrivalDetectionService {
             evaluated: true,
             target,
             distanceMeters,
+            requiredMeters: radiusMeters,
             consecutiveFixes: count,
+            eligible: true,
             transitioned: true,
           };
         } catch (err) {
@@ -176,7 +209,9 @@ export class ArrivalDetectionService {
             evaluated: true,
             target,
             distanceMeters,
+            requiredMeters: radiusMeters,
             consecutiveFixes: count,
+            eligible: true,
             transitioned: false,
             reason: 'TRANSITION_ERROR',
           };
@@ -187,7 +222,9 @@ export class ArrivalDetectionService {
         evaluated: true,
         target,
         distanceMeters,
+        requiredMeters: radiusMeters,
         consecutiveFixes: count,
+        eligible: false,
         transitioned: false,
       };
     } else {
@@ -196,7 +233,9 @@ export class ArrivalDetectionService {
         evaluated: true,
         target,
         distanceMeters,
+        requiredMeters: radiusMeters,
         consecutiveFixes: 0,
+        eligible: false,
         transitioned: false,
         reason: 'OUT_OF_RADIUS',
       };

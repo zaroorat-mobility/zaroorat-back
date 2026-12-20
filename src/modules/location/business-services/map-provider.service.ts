@@ -20,6 +20,7 @@ import type { SystemSettingService } from '@modules/admin/system-settings/servic
 import type { RedisService } from '@core/cache';
 import { GoogleMapsProvider } from '../providers/google-maps.provider.js';
 import { isTimeoutError, ProviderHttpError } from '../../../integrations/provider-http-error.js';
+import { isOfflineRoutingEnabled } from '../utils/offline-route.js';
 import type { MapCapability, MapResultMeta } from '../types/map-capabilities.types.js';
 import { resolveMapCredential } from '@modules/admin/system-settings/map/constants/map-settings.constants.js';
 import type { MapProviderName } from '@modules/admin/system-settings/map/types/map-settings.types.js';
@@ -51,6 +52,7 @@ export class MapProviderService {
   private readonly providerCredentials: Record<string, string> = {};
   private readonly systemSettingService?: SystemSettingService | undefined;
   private readonly redisService?: RedisService | undefined;
+  private offlineRoutingWarned = false;
 
   constructor(options: MapProviderServiceOptions) {
     const staticList = options.primaryProvider ? [options.primaryProvider] : [];
@@ -207,12 +209,12 @@ export class MapProviderService {
   private async withProvider<T extends { providerName: string }>(
     capability: MapCapability,
     pinnedProvider: MapProviderName | undefined,
-    invoke: (provider: MapProvider) => Promise<T>,
+    invoke: (provider: MapProvider, policy: CachedMapSettings) => Promise<T>,
   ): Promise<T> {
     const { provider, policy } = await this.providerForCapability(pinnedProvider);
 
     try {
-      const result = await invoke(provider);
+      const result = await invoke(provider, policy);
       return attachMeta(result, this.buildMeta(provider, policy, capability));
     } catch (err) {
       logger.warn(
@@ -223,27 +225,99 @@ export class MapProviderService {
     }
   }
 
+  private routeCacheKey(
+    providerName: string,
+    configVersion: number,
+    origin: Coordinate,
+    destination: Coordinate,
+    intermediates: Coordinate[],
+    travelMode: 'DRIVE' | 'TWO_WHEELER' = 'DRIVE',
+  ): string {
+    const segs = intermediates
+      .map((c) => `${c.latitude.toFixed(5)},${c.longitude.toFixed(5)}`)
+      .join(';');
+    return `geo:route:v2:${providerName}:cfg${configVersion}:${travelMode}:${origin.latitude.toFixed(5)},${origin.longitude.toFixed(5)}|${segs}|${destination.latitude.toFixed(5)},${destination.longitude.toFixed(5)}`;
+  }
+
   async getDirections(
     origin: Coordinate,
     destination: Coordinate,
     pinnedProvider?: MapProviderName,
+    options?: MapProviderOptions,
   ): Promise<RoutingResult> {
-    return this.withProvider('route', pinnedProvider, (provider) =>
-      provider.getDirections(origin, destination),
+    if (
+      isOfflineRoutingEnabled() &&
+      process.env.APP_ENV !== 'test' &&
+      process.env.NODE_ENV !== 'test' &&
+      !this.offlineRoutingWarned
+    ) {
+      this.offlineRoutingWarned = true;
+      logger.warn(
+        '[MapProviderService] Offline routing flag is active; returning simulated straight-line routes instead of live Google Routes.',
+      );
+    }
+    const intermediates = (options?.intermediates ?? []).filter(
+      (c) => Number.isFinite(c.latitude) && Number.isFinite(c.longitude),
     );
+    const travelMode = options?.travelMode === 'TWO_WHEELER' ? 'TWO_WHEELER' : 'DRIVE';
+    return this.withProvider('route', pinnedProvider, async (provider, policy) => {
+      const canCache =
+        !isOfflineRoutingEnabled() &&
+        (!pinnedProvider || pinnedProvider === 'google') &&
+        Boolean(this.redisService) &&
+        provider.providerName === 'google';
+      const cacheKey = canCache
+        ? this.routeCacheKey(
+            provider.providerName,
+            policy.configVersion,
+            origin,
+            destination,
+            intermediates,
+            travelMode,
+          )
+        : null;
+
+      if (cacheKey && this.redisService) {
+        try {
+          const cached = await this.redisService.provider.client.get(cacheKey);
+          if (cached) {
+            return JSON.parse(cached) as RoutingResult;
+          }
+        } catch {
+          /* cache read is fail-open */
+        }
+      }
+
+      const route = await provider.getDirections(
+        origin,
+        destination,
+        intermediates.length > 0 ? { ...options, intermediates } : options,
+      );
+
+      if (cacheKey && this.redisService && !route.isSyntheticPath && route.path?.length) {
+        try {
+          await this.redisService.provider.client.set(cacheKey, JSON.stringify(route), 'EX', 90);
+        } catch {
+          /* cache write is fail-open */
+        }
+      }
+
+      return route;
+    });
   }
 
   async getDistanceMatrix(
     origins: Coordinate[],
     destinations: Coordinate[],
     pinnedProvider?: MapProviderName,
+    options?: MapProviderOptions,
   ): Promise<MatrixResult> {
     if (origins.length === 0 || destinations.length === 0) {
       return { status: 'no_drivers', cells: [], providerName: 'none' };
     }
 
     return this.withProvider('route_matrix', pinnedProvider, (provider) =>
-      provider.getDistanceMatrix(origins, destinations),
+      provider.getDistanceMatrix(origins, destinations, options),
     );
   }
 

@@ -33,6 +33,7 @@ export interface TripEstimate {
   /// Road-following coordinates from the directions provider, when available.
   path?: Array<{ latitude: number; longitude: number }>;
   encodedPolyline?: string;
+  isSyntheticPath?: boolean;
 }
 
 export interface RentalRateCard {
@@ -47,6 +48,8 @@ export interface RentalRateCard {
   extraMinuteRate: number;
   freeWaitingMin: number;
   perWaitingMinute: number;
+  waitingEnabled?: boolean;
+  maxWaitingCharge?: number | null;
   bookingFee: number;
   platformFeePct: number;
   platformFeeFlat: number;
@@ -74,6 +77,8 @@ export interface OutstationRateCard {
   nightHaltAllowance: number;
   freeWaitingMin: number;
   perWaitingMinute: number;
+  waitingEnabled?: boolean;
+  maxWaitingCharge?: number | null;
   bookingFee: number;
   platformFeePct: number;
   platformFeeFlat: number;

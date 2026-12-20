@@ -144,7 +144,10 @@ export class VehicleAssignmentService {
   /// The driver's own vehicle, with its type and documents. Returns null rather
   /// than throwing so a driver mid-onboarding gets an empty result, not a 404.
   async findMyVehicle(driverId: string) {
-    return this.vehicleRepo.findByCurrentDriver(driverId);
+    const vehicle = await this.vehicleRepo.findByCurrentDriver(driverId);
+    if (!vehicle?.vehicleType) return vehicle;
+    const enrichedType = await this.vehicleTypeService.enrichVehicleType(vehicle.vehicleType);
+    return { ...vehicle, vehicleType: enrichedType };
   }
 
   private async assertOwned(vehicleId: string, driverId: string): Promise<Vehicle> {

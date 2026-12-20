@@ -519,7 +519,7 @@ export async function markDriverOnline(driverId: string): Promise<void> {
 /// Gives a user the profile name that ride booking requires.
 ///
 /// `RideRequestService.createRequest` refuses with 422 INCOMPLETE_PROFILE
-/// unless both `firstName` and `lastName` are set. Without this, a freshly
+/// unless `firstName` is set (`lastName` is optional). Without this, a freshly
 /// logged-in user cannot book, and every assertion after the booking step in a
 /// suite is unreachable — which is exactly why 15 integration tests appeared to
 /// "fail on payments" while never reaching a payment assertion at all.

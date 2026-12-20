@@ -58,6 +58,8 @@ export interface OutstationPlanDto {
   nightHaltAllowance: number;
   freeWaitingMinutes: number;
   waitingChargePerMinute: number;
+  waitingEnabled: boolean;
+  maxWaitingCharge: number | null;
   bookingFee: number;
   platformFeePct: number;
   platformFeeFlat: number | null;
@@ -125,6 +127,8 @@ export class AdminOutstationService {
       nightHaltAllowance: decNum(row.nightHaltAllowance),
       freeWaitingMinutes: row.freeWaitingMin,
       waitingChargePerMinute: decNum(row.waitingPerMin),
+      waitingEnabled: row.waitingEnabled !== false,
+      maxWaitingCharge: nullableDecNum(row.maxWaitingCharge),
       bookingFee: decNum(row.bookingFee),
       platformFeePct: decNum(row.platformFeePct),
       platformFeeFlat: nullableDecNum(row.platformFeeFlat),
@@ -271,6 +275,9 @@ export class AdminOutstationService {
             nightHaltAllowance: new Prisma.Decimal(body.nightHaltAllowance),
             freeWaitingMin: body.freeWaitingMinutes,
             waitingPerMin: new Prisma.Decimal(body.waitingChargePerMinute),
+            waitingEnabled: body.waitingEnabled,
+            maxWaitingCharge:
+              body.maxWaitingCharge != null ? new Prisma.Decimal(body.maxWaitingCharge) : null,
             bookingFee: new Prisma.Decimal(body.bookingFee),
             platformFeePct: new Prisma.Decimal(body.platformFeePct),
             platformFeeFlat:
@@ -411,6 +418,15 @@ export class AdminOutstationService {
               : {}),
             ...(body.waitingChargePerMinute !== undefined
               ? { waitingPerMin: new Prisma.Decimal(body.waitingChargePerMinute) }
+              : {}),
+            ...(body.waitingEnabled !== undefined ? { waitingEnabled: body.waitingEnabled } : {}),
+            ...(body.maxWaitingCharge !== undefined
+              ? {
+                  maxWaitingCharge:
+                    body.maxWaitingCharge != null
+                      ? new Prisma.Decimal(body.maxWaitingCharge)
+                      : null,
+                }
               : {}),
             ...(body.bookingFee !== undefined
               ? { bookingFee: new Prisma.Decimal(body.bookingFee) }

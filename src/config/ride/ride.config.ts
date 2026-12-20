@@ -24,6 +24,8 @@ export interface RideConfig {
   dispatchMaxRounds: number;
   /// Maximum total unique drivers attempted before expiring the request.
   dispatchMaxAttemptedDrivers: number;
+  /// Maximum concurrent PENDING ride offers held by a single driver (Rapido-style queue cap).
+  maxConcurrentOffersPerDriver: number;
   /// Fire a one-shot "driver nearby" push when the driver is this close to pickup.
   driverNearbyMeters: number;
   /// A location hop shorter than this is GPS jitter, not travel, and must not
@@ -37,6 +39,9 @@ export interface RideConfig {
   scheduledMinLeadMinutes: number;
   /// Furthest days ahead a scheduled pickup may be booked.
   scheduledMaxAdvanceDays: number;
+  /// Whether legacy driver builds (without explicit arrivalMode='manual') still
+  /// allow server auto-arrival on pickup fixes during phased rollout.
+  legacyAutoPickupArrivalEnabled: boolean;
   /// Public trip-tracking link: `${shareBaseUrl}/${token}`.
   shareBaseUrl: string;
   shareTokenTtlHours: number;
@@ -52,9 +57,9 @@ export const rideConfig: RideConfig = Object.freeze({
   requestExpiryMinutes: numericEnv('RIDE_REQUEST_EXPIRY_MIN', 5, { min: 1 }),
   pickupGeofenceMeters: numericEnv('RIDE_PICKUP_GEOFENCE_M', 100, { min: 10 }),
   dropGeofenceMeters: numericEnv('RIDE_DROP_GEOFENCE_M', 100, { min: 10 }),
-  arrivalMaxAccuracyMeters: numericEnv('RIDE_ARRIVAL_MAX_ACCURACY_M', 50, { min: 1 }),
+  arrivalMaxAccuracyMeters: numericEnv('RIDE_ARRIVAL_MAX_ACCURACY_M', 30, { min: 1 }),
   arrivalRequiredFixes: numericEnv('RIDE_ARRIVAL_REQUIRED_FIXES', 3, { min: 1, integer: true }),
-  arrivalMaxFixAgeMs: numericEnv('RIDE_ARRIVAL_MAX_FIX_AGE_MS', 30000, { min: 1000 }),
+  arrivalMaxFixAgeMs: numericEnv('RIDE_ARRIVAL_MAX_FIX_AGE_MS', 15000, { min: 1000 }),
   arrivalMinFixSpacingMs: numericEnv('RIDE_ARRIVAL_MIN_FIX_SPACING_MS', 2000, { min: 1 }),
   manualArrivalFixMaxAgeMs: numericEnv('RIDE_MANUAL_ARRIVAL_FIX_MAX_AGE_MS', 120_000, {
     min: 5_000,
@@ -62,6 +67,11 @@ export const rideConfig: RideConfig = Object.freeze({
   dispatchMaxRounds: numericEnv('RIDE_DISPATCH_MAX_ROUNDS', 5, { min: 1, integer: true }),
   dispatchMaxAttemptedDrivers: numericEnv('RIDE_DISPATCH_MAX_ATTEMPTED_DRIVERS', 20, {
     min: 1,
+    integer: true,
+  }),
+  maxConcurrentOffersPerDriver: numericEnv('RIDE_MAX_CONCURRENT_OFFERS_PER_DRIVER', 5, {
+    min: 1,
+    max: 20,
     integer: true,
   }),
   driverNearbyMeters: numericEnv('RIDE_DRIVER_NEARBY_M', 500, { min: 50 }),
@@ -75,6 +85,7 @@ export const rideConfig: RideConfig = Object.freeze({
     max: 30,
     integer: true,
   }),
+  legacyAutoPickupArrivalEnabled: process.env.RIDE_LEGACY_AUTO_PICKUP_ARRIVAL !== 'false',
   shareBaseUrl: (process.env.RIDE_SHARE_BASE_URL ?? 'https://zaroorat.app/track').replace(
     /\/+$/,
     '',

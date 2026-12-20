@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { Decimal } from '../../types/index.js';
 import { TransactionManager, UniqueConstraintError } from '@core/database';
 import { EventPublisher } from '@core/events';
@@ -24,7 +25,10 @@ import {
 import { UserProfileRepository } from '@modules/users/repositories/user-profile.repository.js';
 import { UserRepository } from '@modules/auth/repositories/user.repository.js';
 import { VehicleTypeService } from '@modules/vehicles/services/vehicle-type.service.js';
-import { toVehicleTypeView } from '@modules/vehicles/controllers/vehicle-type.controller.js';
+import {
+  resolveDedicatedVehicleMapIconUrl,
+  toVehicleTypeView,
+} from '@modules/vehicles/controllers/vehicle-type.controller.js';
 import {
   ActiveRideExistsError,
   RideNotFoundError,
@@ -75,6 +79,8 @@ import {
   MapProviderService,
   NearbyDriverService,
 } from '@modules/location';
+import type { RideEtaService } from '@modules/location/services/ride-eta.service.js';
+import { resolveVehicleTravelMode } from '@shared/geo/road-route.util.js';
 import { logger } from '@shared/logger/index.js';
 import type { Ride, RideRequest } from '../../types';
 import type {
@@ -83,6 +89,7 @@ import type {
   OutstationRateCard,
   PricingSnapshot,
   RentalRateCard,
+  TripEstimate,
 } from '@modules/pricing';
 import { CancellationPolicyService } from '@modules/pricing';
 import { DispatchService } from '../dispatch/dispatch.service.js';
@@ -107,13 +114,24 @@ export interface QuoteOption {
   badge?: string | null;
   description?: string | null;
   icon: string | null;
+  mapIconUrl?: string | null;
   imageUrl?: string | null;
   passengerCapacity: number | null;
   luggageCapacity: number | null;
   estimatedFare: number;
   minimumFare: number;
+  estimatedDistanceKm?: number;
+  estimatedDurationMin?: number;
+  nearbyDriverEtaMin?: number | null;
+  nearbyDriverEtaStatus?: 'ok' | 'no_drivers' | 'matrix_unavailable';
+  nearbyDriversCount?: number;
   fareBreakdown: CustomerFareBreakdown;
-  waitingPolicy: { freeMinutes: number; perMinute: number };
+  waitingPolicy: {
+    freeMinutes: number;
+    perMinute: number;
+    enabled?: boolean;
+    maxCharge?: number | null;
+  };
   surge: { multiplier: number; windowId: string | null; label: string | null };
   promoApplied: boolean;
   promoDiscountAmount: number;
@@ -140,6 +158,100 @@ export interface NearbyDriverSpot {
   heading?: number | null;
   vehicleTypeId?: string | null;
   vehicleTypeCode?: string | null;
+  mapIconUrl?: string | null;
+  etaSeconds?: number | null;
+  etaMinutes?: number | null;
+  updatedAt?: string | null;
+}
+
+export interface NearbyDriverCategoryEta {
+  vehicleTypeId: string;
+  vehicleTypeCode: string;
+  nearbyDriverEtaMin: number | null;
+  nearbyDriverEtaStatus: 'ok' | 'no_drivers' | 'matrix_unavailable';
+  nearbyDriversCount: number;
+}
+
+const NEARBY_SPOT_PRIVACY_SALT =
+  process.env.NEARBY_DRIVER_PRIVACY_SALT ||
+  process.env.JWT_ACCESS_SECRET ||
+  'zaroorat-nearby-driver-spot-v1';
+
+function anonymizeNearbyDriverId(rawDriverId: string): string {
+  if (rawDriverId.startsWith('spot_')) return rawDriverId;
+  const digest = createHmac('sha256', NEARBY_SPOT_PRIVACY_SALT)
+    .update(rawDriverId)
+    .digest('hex')
+    .slice(0, 16);
+  return `spot_${digest}`;
+}
+
+function quantizePublicCoordinate(value: number): number {
+  return Math.round(value * 20_000) / 20_000;
+}
+
+function normalizeNearbyHeading(heading?: number | null, bearing?: number | null): number | null {
+  const candidate =
+    typeof heading === 'number' && Number.isFinite(heading)
+      ? heading
+      : typeof bearing === 'number' && Number.isFinite(bearing)
+        ? bearing
+        : null;
+  if (candidate == null) return null;
+  return ((candidate % 360) + 360) % 360;
+}
+
+type RawNearbyCandidate = {
+  driverId: string;
+  latitude: number;
+  longitude: number;
+  distanceMeters: number;
+  heading?: number | null;
+  bearing?: number | null;
+  vehicleTypeId?: string | null;
+  vehicleTypeCode?: string | null;
+  vehicleTypeIcon?: string | null;
+  recordedAt?: Date | null;
+};
+
+function isValidNearbyCandidate(d: RawNearbyCandidate): boolean {
+  if (!d || typeof d.driverId !== 'string' || !d.driverId.trim()) return false;
+  if (
+    !Number.isFinite(d.latitude) ||
+    !Number.isFinite(d.longitude) ||
+    d.latitude < -90 ||
+    d.latitude > 90 ||
+    d.longitude < -180 ||
+    d.longitude > 180 ||
+    (d.latitude === 0 && d.longitude === 0)
+  ) {
+    return false;
+  }
+  if (d.recordedAt instanceof Date && Number.isNaN(d.recordedAt.getTime())) {
+    return false;
+  }
+  return true;
+}
+
+function toPublicNearbySpot(d: RawNearbyCandidate): NearbyDriverSpot {
+  const mapIconUrl = resolveDedicatedVehicleMapIconUrl(d.vehicleTypeIcon);
+  return {
+    driverId: anonymizeNearbyDriverId(d.driverId),
+    latitude: quantizePublicCoordinate(d.latitude),
+    longitude: quantizePublicCoordinate(d.longitude),
+    distanceMeters: Number.isFinite(d.distanceMeters)
+      ? Math.max(0, Math.round(d.distanceMeters))
+      : 0,
+    heading: normalizeNearbyHeading(d.heading, d.bearing),
+    vehicleTypeId: d.vehicleTypeId ?? null,
+    vehicleTypeCode: d.vehicleTypeCode ?? null,
+    ...(mapIconUrl ? { mapIconUrl } : {}),
+    etaSeconds: null,
+    etaMinutes: null,
+    ...(d.recordedAt instanceof Date && !Number.isNaN(d.recordedAt.getTime())
+      ? { updatedAt: d.recordedAt.toISOString() }
+      : {}),
+  };
 }
 
 export interface RideQuote {
@@ -164,6 +276,8 @@ export interface RideQuote {
   } | null;
   /// Name of the map provider that supplied the directions (e.g. 'google').
   distanceSource: string;
+  /// True when routePath is offline/interpolated rather than live road geometry.
+  routeIsSynthetic?: boolean;
   currency: string;
   /// ETA in minutes for the nearest available driver to reach the pickup point.
   /// Null when no drivers are nearby or the Matrix API call failed.
@@ -208,6 +322,23 @@ export interface DestinationQuote {
   fareBreakdown: ItemizedFareResult;
 }
 const DESTINATION_FARE_TOLERANCE = 1;
+
+function matchesCandidateVehicleType(
+  candidate: NearbyDriverSpot,
+  option: Pick<QuoteOption, 'vehicleTypeId' | 'vehicleTypeCode'>,
+  allowUntypedFallback: boolean,
+): boolean {
+  if (candidate.vehicleTypeId) {
+    return candidate.vehicleTypeId === option.vehicleTypeId;
+  }
+  if (candidate.vehicleTypeCode) {
+    return (
+      candidate.vehicleTypeCode.trim().toUpperCase() === option.vehicleTypeCode.trim().toUpperCase()
+    );
+  }
+  return allowUntypedFallback;
+}
+
 function routePoints(
   pickupLat: number,
   pickupLng: number,
@@ -250,7 +381,26 @@ export class RideRequestService {
     private readonly platformConfigResolver?: PlatformConfigResolver,
     private readonly rentalPackageRepository?: RentalPackageRepository,
     private readonly outstationPlanRepository?: OutstationPlanRepository,
+    private readonly rideEtaService?: RideEtaService,
   ) {}
+
+  private async resolveRequestExpiryMinutes(): Promise<number> {
+    if (
+      !this.platformConfigResolver ||
+      typeof this.platformConfigResolver.getRideConfig !== 'function'
+    ) {
+      return rideConfig.requestExpiryMinutes;
+    }
+    try {
+      const cfg = await this.platformConfigResolver.getRideConfig();
+      const minutes = cfg.requestExpiryMinutes;
+      return typeof minutes === 'number' && Number.isFinite(minutes) && minutes >= 1
+        ? minutes
+        : rideConfig.requestExpiryMinutes;
+    } catch {
+      return rideConfig.requestExpiryMinutes;
+    }
+  }
 
   private validateOutstationTimes(
     tripMode: OutstationTripMode,
@@ -369,15 +519,40 @@ export class RideRequestService {
 
     const stops = params.stops ?? [];
     const hasDrop = params.dropLat != null && params.dropLng != null;
-    const trip = hasDrop
-      ? await this.pricingService.estimateRoute(
-          routePoints(params.pickupLat, params.pickupLng, stops, params.dropLat!, params.dropLng!),
-        )
-      : {
-          distanceKm: rentalPkg ? Number(rentalPkg.includedKm) : 0,
-          durationMin: rentalPkg ? rentalPkg.durationMinutes : 0,
-          source: 'rental_package',
-        };
+    const quoteRoutePoints = hasDrop
+      ? routePoints(params.pickupLat, params.pickupLng, stops, params.dropLat!, params.dropLng!)
+      : [];
+    const hasTwoWheelerCategory =
+      hasDrop &&
+      !isRental &&
+      !isOutstation &&
+      vehicleTypes.some(
+        (vehicleType) =>
+          resolveVehicleTravelMode(vehicleType.code, vehicleType.category) === 'TWO_WHEELER',
+      );
+    const [trip, twoWheelerTrip] = hasDrop
+      ? await Promise.all([
+          this.pricingService.estimateRoute(quoteRoutePoints),
+          hasTwoWheelerCategory
+            ? this.pricingService
+                .estimateRoute(quoteRoutePoints, { travelMode: 'TWO_WHEELER' })
+                .catch((err) => {
+                  logger.warn(
+                    { err },
+                    '[RideRequestService] TWO_WHEELER route estimation failed; falling back to DRIVE estimate',
+                  );
+                  return null;
+                })
+            : Promise.resolve<TripEstimate | null>(null),
+        ])
+      : [
+          {
+            distanceKm: rentalPkg ? Number(rentalPkg.includedKm) : 0,
+            durationMin: rentalPkg ? rentalPkg.durationMinutes : 0,
+            source: 'rental_package',
+          },
+          null,
+        ];
 
     const pickupContext = await this.geographicCoverageService.resolvePickupContext(
       params.pickupLat,
@@ -526,6 +701,16 @@ export class RideRequestService {
       const surgeWindowId = surgeDetail?.windowId ?? null;
       const surgeReason = surgeDetail?.reason ?? null;
 
+      const view = toVehicleTypeView(vehicleType);
+      const optionTrip =
+        !isRental &&
+        !isOutstation &&
+        resolveVehicleTravelMode(view.code, view.category) === 'TWO_WHEELER' &&
+        twoWheelerTrip &&
+        (!twoWheelerTrip.isSyntheticPath || trip.isSyntheticPath)
+          ? twoWheelerTrip
+          : trip;
+
       const baseFare = rentalCard
         ? this.pricingService.calculateRentalFareQuote({
             rentalCard,
@@ -533,8 +718,8 @@ export class RideRequestService {
           })
         : outstationCard
           ? this.pricingService.calculateOutstationFareQuote({
-              oneWayDistanceKm: trip.distanceKm,
-              oneWayDurationMin: trip.durationMin,
+              oneWayDistanceKm: optionTrip.distanceKm,
+              oneWayDurationMin: optionTrip.durationMin,
               outstationCard,
               tripMode: outstationTripMode ?? 'ONE_WAY',
               departureAt: outstationDepartureAt,
@@ -551,7 +736,7 @@ export class RideRequestService {
               serviceType: resolvedServiceType,
               surgeMultiplier,
               rateCard,
-              trip,
+              trip: optionTrip,
             });
 
       const promoResult = await this.promotionService.quotePromo(params.promoCode, {
@@ -572,8 +757,8 @@ export class RideRequestService {
               })
             : outstationCard
               ? this.pricingService.calculateOutstationFareQuote({
-                  oneWayDistanceKm: trip.distanceKm,
-                  oneWayDurationMin: trip.durationMin,
+                  oneWayDistanceKm: optionTrip.distanceKm,
+                  oneWayDurationMin: optionTrip.durationMin,
                   outstationCard,
                   tripMode: outstationTripMode ?? 'ONE_WAY',
                   departureAt: outstationDepartureAt,
@@ -592,12 +777,19 @@ export class RideRequestService {
                   surgeMultiplier,
                   rateCard,
                   discountAmount: promoResult.discountAmount,
-                  trip,
+                  trip: optionTrip,
                 })
           : baseFare;
 
       const customerFareBreakdown = toCustomerFareBreakdown(fare);
-      const view = toVehicleTypeView(vehicleType);
+      const optionEstimatedDistanceKm =
+        isOutstation && outstationTripMode === 'ROUND_TRIP'
+          ? Math.round(optionTrip.distanceKm * 2 * 100) / 100
+          : optionTrip.distanceKm;
+      const optionEstimatedDurationMin =
+        isOutstation && outstationTripMode === 'ROUND_TRIP'
+          ? Math.max(1, Math.round(optionTrip.durationMin * 2))
+          : optionTrip.durationMin;
       const optionMinimumFare = rentalCard
         ? rentalCard.packageBaseFare
         : outstationCard
@@ -605,14 +797,14 @@ export class RideRequestService {
             ? outstationCard.minDailyKm * outstationCard.roundTripPerKmRate
             : outstationCard.minOneWayKm * outstationCard.oneWayPerKmRate
           : rateCard.minimumFare;
-      const optionWaitingPolicy = rentalCard
-        ? { freeMinutes: rentalCard.freeWaitingMin, perMinute: rentalCard.perWaitingMinute }
-        : outstationCard
-          ? {
-              freeMinutes: outstationCard.freeWaitingMin,
-              perMinute: outstationCard.perWaitingMinute,
-            }
-          : { freeMinutes: rateCard.freeWaitingMin, perMinute: rateCard.perWaitingMinute };
+      const activeWaitingCard = rentalCard ?? outstationCard ?? rateCard;
+      const optionWaitingEnabled = activeWaitingCard.waitingEnabled !== false;
+      const optionWaitingPolicy = {
+        freeMinutes: activeWaitingCard.freeWaitingMin,
+        perMinute: optionWaitingEnabled ? activeWaitingCard.perWaitingMinute : 0,
+        enabled: optionWaitingEnabled,
+        maxCharge: activeWaitingCard.maxWaitingCharge ?? null,
+      };
       options.push({
         vehicleTypeId: vehicleType.id,
         vehicleTypeCode: view.code,
@@ -622,11 +814,14 @@ export class RideRequestService {
         badge: view.badge,
         description: view.description,
         icon: view.icon,
+        mapIconUrl: resolveDedicatedVehicleMapIconUrl(view.icon),
         imageUrl: view.imageUrl,
         passengerCapacity: view.passengerCapacity,
         luggageCapacity: view.luggageCapacity,
         estimatedFare: fare.totalFare,
         minimumFare: optionMinimumFare,
+        estimatedDistanceKm: optionEstimatedDistanceKm,
+        estimatedDurationMin: optionEstimatedDurationMin,
         fareBreakdown: customerFareBreakdown,
         waitingPolicy: optionWaitingPolicy,
         surge: {
@@ -688,73 +883,16 @@ export class RideRequestService {
       throw new OutstationDistanceTooShortError(shortestRejectedOutstationMinKm, trip.distanceKm);
     }
 
-    // ── Driver ETA via Distance Matrix (MapProviderService) ──────────────────────
-    // Step 1: Redis GEO lookup for nearby candidate drivers
-    // Step 2: Distance Matrix routing call to get real road ETAs for candidates
-    // Clearly distinguishes 'no_drivers' (0 candidates) vs 'matrix_unavailable' (API failure).
+    // ── Per-Category Driver ETA via Distance Matrix (MapProviderService) ───────
+    // Step 1: Collect up to 2 nearest fresh ONLINE drivers per vehicle category
+    //         (capped at 25 total so a single Google computeRouteMatrix call covers all categories)
+    // Step 2: Single batched Distance Matrix call to compute real road ETAs to pickup
+    // Preserves strict distinction: 'ok' | 'no_drivers' | 'matrix_unavailable'.
     let nearbyDriverEtaMin: number | null = null;
-    let nearbyDriverEtaStatus: 'ok' | 'no_drivers' | 'matrix_unavailable' = 'no_drivers';
+    let nearbyDriverEtaStatus: 'ok' | 'no_drivers' | 'matrix_unavailable';
     let nearbyDrivers: NearbyDriverSpot[] = [];
-
-    try {
-      const nearby = await this.nearbyDriverService.find({
-        origin: { latitude: params.pickupLat, longitude: params.pickupLng },
-        limit: 5,
-      });
-      const drivers = 'drivers' in nearby && nearby.drivers.length > 0 ? nearby.drivers : null;
-
-      if (!drivers || drivers.length === 0) {
-        nearbyDriverEtaStatus = 'no_drivers';
-      } else {
-        nearbyDrivers = drivers.map((d) => ({
-          driverId: d.driverId,
-          latitude: d.latitude,
-          longitude: d.longitude,
-          distanceMeters: d.distanceMeters,
-          heading: d.heading ?? d.bearing ?? null,
-          vehicleTypeId: d.vehicleTypeId ?? null,
-          vehicleTypeCode: d.vehicleTypeCode ?? null,
-        }));
-        if (this.mapProviderService) {
-          const origins = drivers.map((d) => ({
-            latitude: d.latitude,
-            longitude: d.longitude,
-          }));
-          const destination = [{ latitude: params.pickupLat, longitude: params.pickupLng }];
-
-          const matrixResult = await this.mapProviderService.getDistanceMatrix(
-            origins,
-            destination,
-          );
-
-          if (matrixResult.status === 'ok' && matrixResult.cells.length > 0) {
-            const etaSeconds = matrixResult.cells
-              .map((row) => row[0])
-              .filter((cell): cell is NonNullable<typeof cell> => !!cell && cell.status === 'OK')
-              .map((cell) => cell.durationSeconds);
-
-            if (etaSeconds.length > 0) {
-              nearbyDriverEtaMin = Math.ceil(Math.min(...etaSeconds) / 60);
-              nearbyDriverEtaStatus = 'ok';
-            } else {
-              nearbyDriverEtaStatus = 'matrix_unavailable';
-            }
-          } else {
-            nearbyDriverEtaStatus = 'matrix_unavailable';
-          }
-        }
-      }
-    } catch (err) {
-      logger.warn({ err }, '[RideRequestService] Driver candidate ETA matrix calculation failed');
-      nearbyDriverEtaStatus = 'matrix_unavailable';
-    }
-
-    const quoteStops = stops.map((stop, index) => ({
-      sequence: index + 1,
-      latitude: stop.lat,
-      longitude: stop.lng,
-      address: stop.address ?? null,
-    }));
+    const etaSecondsByDriverId = new Map<string, number>();
+    let matrixAvailable = false;
 
     const quoteEstimatedDistanceKm =
       isOutstation && outstationTripMode === 'ROUND_TRIP'
@@ -764,6 +902,134 @@ export class RideRequestService {
       isOutstation && outstationTripMode === 'ROUND_TRIP'
         ? Math.max(1, Math.round(trip.durationMin * 2))
         : trip.durationMin;
+
+    try {
+      const candidateLimit = Math.min(25, Math.max(options.length * 2, 10));
+      const initialNearby = await this.nearbyDriverService.find({
+        origin: { latitude: params.pickupLat, longitude: params.pickupLng },
+        limit: candidateLimit,
+        perVehicleTypeLimit: 2,
+        ...(params.vehicleTypeId ? { vehicleTypeId: params.vehicleTypeId } : {}),
+      });
+      const initialDrivers =
+        'drivers' in initialNearby && initialNearby.drivers.length > 0 ? initialNearby.drivers : [];
+      const mergedDrivers = [...initialDrivers];
+      const seenDriverIds = new Set(initialDrivers.map((d) => d.driverId));
+      const initialAllowUntyped =
+        options.length === 1 && !initialDrivers.some((d) => d.vehicleTypeId || d.vehicleTypeCode);
+      const hasMissingCategory = options.some(
+        (opt) =>
+          !initialDrivers.some((d) => matchesCandidateVehicleType(d, opt, initialAllowUntyped)),
+      );
+      if (hasMissingCategory && mergedDrivers.length < 25) {
+        const widenedNearby = await this.nearbyDriverService.find({
+          origin: { latitude: params.pickupLat, longitude: params.pickupLng },
+          radiusMeters: 12_000,
+          limit: 25,
+          perVehicleTypeLimit: 2,
+          ...(params.vehicleTypeId ? { vehicleTypeId: params.vehicleTypeId } : {}),
+        });
+        const widenedDrivers =
+          'drivers' in widenedNearby && widenedNearby.drivers.length > 0
+            ? widenedNearby.drivers
+            : [];
+        for (const d of widenedDrivers) {
+          if (!seenDriverIds.has(d.driverId) && mergedDrivers.length < 25) {
+            seenDriverIds.add(d.driverId);
+            mergedDrivers.push(d);
+          }
+        }
+      }
+      const iconByTypeId = new Map<string, string>();
+      const iconByTypeCode = new Map<string, string>();
+      for (const vt of vehicleTypes) {
+        if (vt.icon) {
+          iconByTypeId.set(vt.id, vt.icon);
+          if (vt.code) iconByTypeCode.set(vt.code.trim().toUpperCase(), vt.icon);
+        }
+      }
+      const seenRawDriverIds = new Set<string>();
+      const validDrivers: RawNearbyCandidate[] = [];
+      for (const candidate of mergedDrivers) {
+        if (!isValidNearbyCandidate(candidate) || seenRawDriverIds.has(candidate.driverId)) {
+          continue;
+        }
+        seenRawDriverIds.add(candidate.driverId);
+        const enrichedIcon =
+          candidate.vehicleTypeIcon ??
+          (candidate.vehicleTypeId ? iconByTypeId.get(candidate.vehicleTypeId) : undefined) ??
+          (candidate.vehicleTypeCode
+            ? iconByTypeCode.get(candidate.vehicleTypeCode.trim().toUpperCase())
+            : undefined) ??
+          null;
+        validDrivers.push({
+          ...candidate,
+          ...(enrichedIcon ? { vehicleTypeIcon: enrichedIcon } : {}),
+        });
+        if (validDrivers.length >= 25) break;
+      }
+
+      if (validDrivers.length === 0) {
+        nearbyDriverEtaStatus = 'no_drivers';
+      } else {
+        const computed = await this.computeDriverMatrixEtas(validDrivers, {
+          latitude: params.pickupLat,
+          longitude: params.pickupLng,
+        });
+        nearbyDrivers = computed.nearbyDrivers;
+        nearbyDriverEtaMin = computed.nearbyDriverEtaMin;
+        nearbyDriverEtaStatus = computed.nearbyDriverEtaStatus;
+        matrixAvailable = computed.matrixAvailable;
+        computed.etaSecondsByDriverId.forEach((sec, id) => {
+          etaSecondsByDriverId.set(id, sec);
+        });
+      }
+    } catch (err) {
+      logger.warn({ err }, '[RideRequestService] Driver candidate ETA matrix calculation failed');
+      nearbyDriverEtaStatus = 'matrix_unavailable';
+    }
+
+    const allowUntypedFallback =
+      options.length === 1 && !nearbyDrivers.some((d) => d.vehicleTypeId || d.vehicleTypeCode);
+
+    for (const opt of options) {
+      opt.estimatedDistanceKm ??= quoteEstimatedDistanceKm;
+      opt.estimatedDurationMin ??= quoteEstimatedDurationMin;
+
+      const matchingSpots = nearbyDrivers.filter((spot) =>
+        matchesCandidateVehicleType(spot, opt, allowUntypedFallback),
+      );
+      opt.nearbyDriversCount = matchingSpots.length;
+
+      if (matchingSpots.length === 0) {
+        opt.nearbyDriverEtaMin = null;
+        opt.nearbyDriverEtaStatus =
+          nearbyDriverEtaStatus === 'matrix_unavailable' && allowUntypedFallback
+            ? 'matrix_unavailable'
+            : 'no_drivers';
+        continue;
+      }
+
+      const categorySeconds = matchingSpots
+        .map((spot) => etaSecondsByDriverId.get(spot.driverId))
+        .filter((sec): sec is number => typeof sec === 'number' && Number.isFinite(sec));
+
+      if (categorySeconds.length > 0) {
+        opt.nearbyDriverEtaMin = Math.max(1, Math.ceil(Math.min(...categorySeconds) / 60));
+        opt.nearbyDriverEtaStatus = 'ok';
+      } else {
+        opt.nearbyDriverEtaMin = null;
+        opt.nearbyDriverEtaStatus = matrixAvailable ? 'no_drivers' : 'matrix_unavailable';
+      }
+    }
+
+    const quoteStops = stops.map((stop, index) => ({
+      sequence: index + 1,
+      latitude: stop.lat,
+      longitude: stop.lng,
+      address: stop.address ?? null,
+    }));
+
     const outstationBillingDays =
       isOutstation && outstationTripMode === 'ROUND_TRIP'
         ? this.pricingService.calculateOutstationBillingDays(outstationDepartureAt, params.returnAt)
@@ -798,6 +1064,8 @@ export class RideRequestService {
       expiresAtIso = savedQuote.expiresAt.toISOString();
     }
 
+    const routeIsSynthetic = Boolean('isSyntheticPath' in trip && trip.isSyntheticPath);
+
     return {
       ...(quoteId !== undefined ? { quoteId } : {}),
       ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
@@ -826,6 +1094,7 @@ export class RideRequestService {
           }
         : {}),
       distanceSource: trip.source,
+      ...(routeIsSynthetic ? { routeIsSynthetic: true } : {}),
       currency: 'INR',
       nearbyDriverEtaMin,
       nearbyDriverEtaStatus,
@@ -837,19 +1106,167 @@ export class RideRequestService {
     };
   }
 
+  /**
+   * Computes batched road-matrix arrival ETAs from candidate drivers to pickup.
+   * Shared by both `createQuote` and live `findNearbyDrivers` polling so ETA logic never diverges.
+   */
+  private async computeDriverMatrixEtas(
+    drivers: ReadonlyArray<RawNearbyCandidate>,
+    pickup: { latitude: number; longitude: number },
+  ): Promise<{
+    nearbyDrivers: NearbyDriverSpot[];
+    nearbyDriverEtaMin: number | null;
+    nearbyDriverEtaStatus: 'ok' | 'no_drivers' | 'matrix_unavailable';
+    etaSecondsByDriverId: Map<string, number>;
+    matrixAvailable: boolean;
+  }> {
+    const etaSecondsByDriverId = new Map<string, number>();
+    const validDrivers = drivers.filter(isValidNearbyCandidate).slice(0, 25);
+    if (validDrivers.length === 0) {
+      return {
+        nearbyDrivers: [],
+        nearbyDriverEtaMin: null,
+        nearbyDriverEtaStatus: 'no_drivers',
+        etaSecondsByDriverId,
+        matrixAvailable: false,
+      };
+    }
+
+    const nearbyDrivers: NearbyDriverSpot[] = validDrivers.map(toPublicNearbySpot);
+
+    if (!this.mapProviderService) {
+      return {
+        nearbyDrivers,
+        nearbyDriverEtaMin: null,
+        nearbyDriverEtaStatus: 'matrix_unavailable',
+        etaSecondsByDriverId,
+        matrixAvailable: false,
+      };
+    }
+
+    try {
+      const destination = [{ latitude: pickup.latitude, longitude: pickup.longitude }];
+      const validEtaSeconds: number[] = [];
+      const driveIndices: number[] = [];
+      const twoWheelerIndices: number[] = [];
+
+      nearbyDrivers.forEach((spot, index) => {
+        if (resolveVehicleTravelMode(spot.vehicleTypeCode) === 'TWO_WHEELER') {
+          twoWheelerIndices.push(index);
+        } else {
+          driveIndices.push(index);
+        }
+      });
+
+      const evaluateBatch = async (
+        indices: number[],
+        travelMode?: 'TWO_WHEELER',
+      ): Promise<boolean> => {
+        if (indices.length === 0) return false;
+        const origins = indices.map((index) => ({
+          latitude: validDrivers[index]!.latitude,
+          longitude: validDrivers[index]!.longitude,
+        }));
+        const matrixResult = travelMode
+          ? await this.mapProviderService!.getDistanceMatrix(origins, destination, undefined, {
+              travelMode,
+            })
+          : await this.mapProviderService!.getDistanceMatrix(origins, destination);
+        if (matrixResult.status !== 'ok' || matrixResult.cells.length === 0) {
+          return false;
+        }
+        matrixResult.cells.forEach((row, batchIndex) => {
+          const driverIndex = indices[batchIndex];
+          const cell = row[0];
+          const spot = driverIndex !== undefined ? nearbyDrivers[driverIndex] : undefined;
+          if (cell && cell.status === 'OK' && spot) {
+            const sec = Math.max(0, Math.round(cell.durationSeconds));
+            const etaMin = Math.max(1, Math.ceil(sec / 60));
+            etaSecondsByDriverId.set(spot.driverId, sec);
+            validEtaSeconds.push(sec);
+            spot.etaSeconds = sec;
+            spot.etaMinutes = etaMin;
+          }
+        });
+        return true;
+      };
+
+      const batchResults = await Promise.all([
+        evaluateBatch(driveIndices),
+        evaluateBatch(twoWheelerIndices, 'TWO_WHEELER'),
+      ]);
+      const anyMatrixOk = batchResults.some(Boolean);
+
+      if (anyMatrixOk && validEtaSeconds.length > 0) {
+        return {
+          nearbyDrivers,
+          nearbyDriverEtaMin: Math.max(1, Math.ceil(Math.min(...validEtaSeconds) / 60)),
+          nearbyDriverEtaStatus: 'ok',
+          etaSecondsByDriverId,
+          matrixAvailable: true,
+        };
+      }
+    } catch (err) {
+      logger.warn({ err }, '[RideRequestService] Driver candidate ETA matrix calculation failed');
+    }
+
+    return {
+      nearbyDrivers,
+      nearbyDriverEtaMin: null,
+      nearbyDriverEtaStatus: 'matrix_unavailable',
+      etaSecondsByDriverId,
+      matrixAvailable: false,
+    };
+  }
+
   /// Live nearby driver positions for the customer map (no mock/fallback spots).
-  /// Expands search radius in steps until drivers of the requested category are found.
+  /// Dynamically covers active/requested vehicle categories across ascending search rings.
   async findNearbyDrivers(params: {
     lat: number;
     lng: number;
     limit?: number;
     radiusMeters?: number;
+    cityId?: string;
     vehicleTypeId?: string;
     vehicleTypeCode?: string;
-  }): Promise<{ drivers: NearbyDriverSpot[]; searchRadiusMeters: number }> {
-    const limit = params.limit ?? 10;
+    perVehicleTypeLimit?: number;
+    includeEta?: boolean;
+  }): Promise<{
+    drivers: NearbyDriverSpot[];
+    searchRadiusMeters: number;
+    serverTime: string;
+    nearbyDriverEtaMin?: number | null;
+    nearbyDriverEtaStatus?: 'ok' | 'no_drivers' | 'matrix_unavailable';
+    categoryEtas?: NearbyDriverCategoryEta[];
+  }> {
+    if (
+      !Number.isFinite(params.lat) ||
+      !Number.isFinite(params.lng) ||
+      params.lat < -90 ||
+      params.lat > 90 ||
+      params.lng < -180 ||
+      params.lng > 180 ||
+      (params.lat === 0 && params.lng === 0)
+    ) {
+      return {
+        drivers: [],
+        searchRadiusMeters: 0,
+        serverTime: new Date().toISOString(),
+        ...(params.includeEta
+          ? {
+              nearbyDriverEtaMin: null,
+              nearbyDriverEtaStatus: 'no_drivers' as const,
+              categoryEtas: [],
+            }
+          : {}),
+      };
+    }
+
+    const limit = Math.min(25, Math.max(1, params.limit ?? (params.perVehicleTypeLimit ? 20 : 10)));
     const maxRadius = Math.min(
-      params.radiusMeters ?? 10_000,
+      params.radiusMeters != null && Number.isFinite(params.radiusMeters) && params.radiusMeters > 0
+        ? params.radiusMeters
+        : 10_000,
       // Cap at geo max via service assert; keep steps below typical max (15km).
       12_000,
     );
@@ -862,34 +1279,182 @@ export class RideRequestService {
       ...(params.vehicleTypeId ? { vehicleTypeId: params.vehicleTypeId } : {}),
       ...(params.vehicleTypeCode ? { vehicleTypeCode: params.vehicleTypeCode } : {}),
     };
+    const perVehicleTypeLimit =
+      params.perVehicleTypeLimit &&
+      params.perVehicleTypeLimit > 0 &&
+      !params.vehicleTypeId &&
+      !params.vehicleTypeCode
+        ? Math.min(5, Math.floor(params.perVehicleTypeLimit))
+        : undefined;
 
-    let usedRadius = steps[0] ?? 2_000;
+    let activeCategories: Array<{ vehicleTypeId: string; vehicleTypeCode: string }> = [];
+    if (perVehicleTypeLimit && typeof this.vehicleTypeService?.listActive === 'function') {
+      try {
+        const activeTypes = await this.vehicleTypeService.listActive(
+          params.cityId !== undefined ? { cityId: params.cityId } : {},
+        );
+        activeCategories = activeTypes.map((vt) => ({
+          vehicleTypeId: vt.id,
+          vehicleTypeCode: vt.code,
+        }));
+      } catch (err) {
+        logger.warn(
+          { err },
+          '[RideRequestService] Could not resolve active vehicle types for nearby search',
+        );
+      }
+    }
+
+    let usedRadius = steps[0] ?? maxRadius;
+    const collectedDrivers: RawNearbyCandidate[] = [];
+    const seenDriverIds = new Set<string>();
+    const categoryCounts = new Map<string, number>();
+
     for (const radiusMeters of steps) {
       usedRadius = radiusMeters;
       const nearby = await this.nearbyDriverService.find({
         origin: { latitude: params.lat, longitude: params.lng },
         limit,
+        ...(perVehicleTypeLimit ? { perVehicleTypeLimit } : {}),
         radiusMeters,
         ...vehicleFilter,
       });
-      if (!('drivers' in nearby) || nearby.drivers.length === 0) {
-        continue;
+      if ('drivers' in nearby && nearby.drivers.length > 0) {
+        for (const d of nearby.drivers) {
+          if (
+            !isValidNearbyCandidate(d) ||
+            seenDriverIds.has(d.driverId) ||
+            collectedDrivers.length >= limit
+          ) {
+            continue;
+          }
+          if (perVehicleTypeLimit) {
+            const catKey =
+              d.vehicleTypeId || (d.vehicleTypeCode ? d.vehicleTypeCode.trim().toUpperCase() : '');
+            if (catKey) {
+              const curCount = categoryCounts.get(catKey) ?? 0;
+              if (curCount >= perVehicleTypeLimit) continue;
+              categoryCounts.set(catKey, curCount + 1);
+            }
+          }
+          seenDriverIds.add(d.driverId);
+          collectedDrivers.push(d);
+        }
+        const singleCategoryRequested = Boolean(params.vehicleTypeId || params.vehicleTypeCode);
+        if (collectedDrivers.length >= limit) {
+          break;
+        }
+        if (singleCategoryRequested && collectedDrivers.length > 0) {
+          break;
+        }
+        if (perVehicleTypeLimit) {
+          if (activeCategories.length > 0) {
+            const allCategoriesCovered = activeCategories.every((opt) =>
+              collectedDrivers.some((d) =>
+                matchesCandidateVehicleType(
+                  {
+                    driverId: d.driverId,
+                    latitude: d.latitude,
+                    longitude: d.longitude,
+                    distanceMeters: d.distanceMeters,
+                    vehicleTypeId: d.vehicleTypeId ?? null,
+                    vehicleTypeCode: d.vehicleTypeCode ?? null,
+                  },
+                  opt,
+                  false,
+                ),
+              ),
+            );
+            if (allCategoriesCovered) {
+              break;
+            }
+          } else if (collectedDrivers.length > 0) {
+            break;
+          }
+        } else if (collectedDrivers.length > 0) {
+          break;
+        }
       }
+    }
+
+    const serverTime = new Date().toISOString();
+
+    if (collectedDrivers.length === 0) {
       return {
+        drivers: [],
         searchRadiusMeters: usedRadius,
-        drivers: nearby.drivers.map((d) => ({
-          driverId: d.driverId,
-          latitude: d.latitude,
-          longitude: d.longitude,
-          distanceMeters: d.distanceMeters,
-          heading: d.heading ?? d.bearing ?? null,
-          vehicleTypeId: d.vehicleTypeId ?? null,
-          vehicleTypeCode: d.vehicleTypeCode ?? null,
-        })),
+        serverTime,
+        ...(params.includeEta
+          ? {
+              nearbyDriverEtaMin: null,
+              nearbyDriverEtaStatus: 'no_drivers' as const,
+              categoryEtas: [],
+            }
+          : {}),
       };
     }
 
-    return { drivers: [], searchRadiusMeters: usedRadius };
+    if (!params.includeEta) {
+      return {
+        searchRadiusMeters: usedRadius,
+        serverTime,
+        drivers: collectedDrivers.map(toPublicNearbySpot),
+      };
+    }
+
+    const computed = await this.computeDriverMatrixEtas(collectedDrivers, {
+      latitude: params.lat,
+      longitude: params.lng,
+    });
+
+    const grouped = new Map<
+      string,
+      {
+        vehicleTypeId: string;
+        vehicleTypeCode: string;
+        seconds: number[];
+        count: number;
+      }
+    >();
+    for (const spot of computed.nearbyDrivers) {
+      const vtId = spot.vehicleTypeId ?? '';
+      const vtCode = (spot.vehicleTypeCode ?? '').trim().toUpperCase();
+      const key = vtId || vtCode;
+      if (!key) continue;
+      let entry = grouped.get(key);
+      if (!entry) {
+        entry = { vehicleTypeId: vtId, vehicleTypeCode: vtCode, seconds: [], count: 0 };
+        grouped.set(key, entry);
+      }
+      entry.count += 1;
+      const sec = computed.etaSecondsByDriverId.get(spot.driverId);
+      if (typeof sec === 'number' && Number.isFinite(sec)) {
+        entry.seconds.push(sec);
+      }
+    }
+
+    const categoryEtas: NearbyDriverCategoryEta[] = Array.from(grouped.values()).map((entry) => ({
+      vehicleTypeId: entry.vehicleTypeId,
+      vehicleTypeCode: entry.vehicleTypeCode,
+      nearbyDriverEtaMin:
+        entry.seconds.length > 0 ? Math.max(1, Math.ceil(Math.min(...entry.seconds) / 60)) : null,
+      nearbyDriverEtaStatus:
+        entry.seconds.length > 0
+          ? 'ok'
+          : computed.matrixAvailable
+            ? 'no_drivers'
+            : 'matrix_unavailable',
+      nearbyDriversCount: entry.count,
+    }));
+
+    return {
+      searchRadiusMeters: usedRadius,
+      serverTime,
+      drivers: computed.nearbyDrivers,
+      nearbyDriverEtaMin: computed.nearbyDriverEtaMin,
+      nearbyDriverEtaStatus: computed.nearbyDriverEtaStatus,
+      categoryEtas,
+    };
   }
   async createRequest(input: {
     customerId: string;
@@ -950,7 +1515,7 @@ export class RideRequestService {
       throw new WalletRidesNotAcceptedError();
     }
     const profile = await this.userProfileRepository.findByUserId(input.customerId);
-    if (!profile?.firstName || !profile.lastName) {
+    if (!profile?.firstName?.trim()) {
       throw new IncompleteProfileError();
     }
     // The other half of onboarding, and it belongs here rather than at
@@ -1357,6 +1922,8 @@ export class RideRequestService {
       ...(outstationCard ? { outstationCard } : {}),
     };
 
+    const requestExpiryMinutes = scheduledFor ? null : await this.resolveRequestExpiryMinutes();
+
     try {
       return await this.txManager.execute(async (tx) => {
         if (lockedQuoteId && this.rideQuoteRepository) {
@@ -1400,7 +1967,9 @@ export class RideRequestService {
           // RequestExpiryJob only sweeps rows with an `expiresAt`.
           expiresAt: scheduledFor
             ? null
-            : new Date(Date.now() + rideConfig.requestExpiryMinutes * 60 * 1000),
+            : new Date(
+                Date.now() + (requestExpiryMinutes ?? rideConfig.requestExpiryMinutes) * 60 * 1000,
+              ),
           scheduledFor,
           passengerName: input.passengerName ?? null,
           passengerPhone: input.passengerPhone ?? null,
@@ -1490,7 +2059,22 @@ export class RideRequestService {
         throw new RideRequestNotCancellableError(request.status);
       }
       const cancelled = await this.requestRepo.updateStatus(requestId, 'ABANDONED', tx);
+      const pendingOffers =
+        typeof this.dispatchRepo.findPendingOffersForRequest === 'function'
+          ? await this.dispatchRepo.findPendingOffersForRequest(requestId, undefined, tx)
+          : [];
       await this.dispatchRepo.cancelAllPendingForRequest(requestId, tx);
+      for (const pending of pendingOffers) {
+        await this.eventPublisher.publish(
+          rideEvent(RIDE_EVENT_CATALOG.DISPATCH_CANCELLED, pending.driverId, {
+            dispatchId: pending.id,
+            requestId,
+            driverId: pending.driverId,
+            reason: 'CUSTOMER_CANCELLED',
+          }),
+          tx,
+        );
+      }
 
       let cancellationAssessment: {
         policyId: string | null;
@@ -1567,6 +2151,7 @@ export class RideRequestService {
     customerId: string,
     boostAmount: number,
   ): Promise<BoostResult> {
+    const requestExpiryMinutes = await this.resolveRequestExpiryMinutes();
     return this.txManager.execute(async (tx) => {
       const request = await this.requestRepo.lockForUpdate(requestId, tx);
       if (!request) throw new RideNotFoundError(requestId);
@@ -1576,7 +2161,7 @@ export class RideRequestService {
       if (!BOOSTABLE_REQUEST_STATUSES.has(request.status)) {
         throw new RideRequestNotBoostableError(request.status);
       }
-      const expiresAt = new Date(Date.now() + rideConfig.requestExpiryMinutes * 60 * 1000);
+      const expiresAt = new Date(Date.now() + requestExpiryMinutes * 60 * 1000);
       const updated = await this.requestRepo.applyBoost(
         requestId,
         new Decimal(boostAmount),
@@ -1631,7 +2216,10 @@ export class RideRequestService {
     ) {
       throw new DestinationFareChangedError(drop.expectedFare, quote.newFare);
     }
-    return this.txManager.execute(async (tx) => {
+    const plannedVersion = this.rideEtaService
+      ? (await this.rideEtaService.resolveDestinationVersion(rideId)) + 1
+      : 2;
+    const confirmed = await this.txManager.execute(async (tx) => {
       const locked = await this.rideRepo.lockForUpdate(rideId, tx);
       if (!locked) throw new RideNotFoundError(rideId);
       this.assertDestinationChangeable(locked, customerId);
@@ -1662,11 +2250,21 @@ export class RideRequestService {
           dropAddress: drop.dropAddress ?? null,
           previousFare: quote.previousFare,
           newFare: quote.newFare,
+          destinationVersion: plannedVersion,
         }),
         tx,
       );
       return quote;
     });
+    const destinationVersion =
+      this.rideEtaService && typeof this.rideEtaService.setMinimumDestinationVersion === 'function'
+        ? await this.rideEtaService.setMinimumDestinationVersion(rideId, plannedVersion)
+        : this.rideEtaService
+          ? await this.rideEtaService.bumpDestinationVersion(rideId)
+          : plannedVersion;
+    return { ...confirmed, destinationVersion } as DestinationQuote & {
+      destinationVersion: number;
+    };
   }
   private assertDestinationChangeable(ride: Ride, customerId: string): void {
     if (ride.customerId !== customerId) throw new RideCustomerMismatchError(ride.id);

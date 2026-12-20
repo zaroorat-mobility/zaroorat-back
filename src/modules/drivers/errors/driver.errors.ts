@@ -55,6 +55,12 @@ export class ImplausibleLocationError extends DriverError {
     this.reason = reason;
   }
 }
+export class StaleDriverLocationError extends DriverError {
+  constructor(message = 'This location fix is older than the one already recorded') {
+    super(message, 'STALE_LOCATION', 409);
+    this.name = 'StaleDriverLocationError';
+  }
+}
 export class DriverOnTripError extends DriverError {
   constructor(message = 'Driver cannot go offline while on an active trip') {
     super(message, 'DRIVER_ON_TRIP', 409);

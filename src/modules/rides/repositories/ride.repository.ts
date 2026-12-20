@@ -4,7 +4,52 @@ import { Prisma, type OutstationTripMode, type RideServiceType } from '../../../
 import type { TransactionClient } from '@core/database/TransactionManager';
 import { Decimal, type Ride, type RideStatus } from '../types';
 import type { NewRidePaymentMethod } from '../constants/ride.constants.js';
-import { CLIENT_RIDE_INCLUDE } from '../presenters/ride-client.presenter.js';
+import {
+  CLIENT_RIDE_INCLUDE,
+  CUSTOMER_HISTORY_RIDE_INCLUDE,
+} from '../presenters/ride-client.presenter.js';
+const TERMINAL_CANCELLED_STATUSES: RideStatus[] = [
+  'CANCELLED_BY_CUSTOMER',
+  'CANCELLED_BY_DRIVER',
+  'CANCELLED_BY_SYSTEM',
+  'NO_DRIVERS_FOUND',
+];
+
+const ACTIVE_RIDE_STATUSES: RideStatus[] = [
+  'REQUESTED',
+  'SEARCHING',
+  'ACCEPTED',
+  'DRIVER_ARRIVING',
+  'DRIVER_ARRIVED',
+  'IN_PROGRESS',
+  'DRIVER_AT_DROPOFF',
+];
+
+export type CustomerHistoryStatusFilter = 'all' | 'upcoming' | 'completed' | 'cancelled';
+
+export interface ListCustomerRidesOptions {
+  limit?: number;
+  offset?: number;
+  status?: CustomerHistoryStatusFilter;
+}
+
+export interface CustomerHistoryPage {
+  rides: Ride[];
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+export interface CustomerHistorySummary {
+  totalTrips: number;
+  completedCount: number;
+  cancelledCount: number;
+  activeCount: number;
+  totalSpent: number;
+  totalDistanceKm: number;
+}
+
 export interface CreateRideInput {
   requestId: string;
   customerId: string;
@@ -46,6 +91,19 @@ export interface CreateRideInput {
   passengerPhone?: string | null;
   pickupNotes?: string | null;
 }
+export interface LatestRideLocationPoint {
+  rideId: string;
+  driverId: string;
+  latitude: number;
+  longitude: number;
+  heading: number | null;
+  speedKmh: number | null;
+  accuracyMeters: number | null;
+  fixId: string;
+  sequence: number | null;
+  recordedAt: Date;
+}
+
 export class RideRepository {
   constructor(private readonly db: DatabaseService) {}
   async lockForUpdate(id: string, tx: TransactionClient): Promise<Ride | null> {
@@ -112,6 +170,26 @@ export class RideRepository {
 
   /// Copies intermediate stops from the request onto the ride. PostGIS
   /// `location` is written via raw SQL the same way request stops are.
+  async markStopVisited(
+    rideId: string,
+    sequence: number,
+    visitedAt = new Date(),
+    tx?: TransactionClient,
+  ): Promise<boolean> {
+    const client = tx ?? this.db.client;
+    const res = await client.rideStop.updateMany({
+      where: {
+        rideId,
+        sequence,
+      },
+      data: {
+        arrivedAt: visitedAt,
+        departedAt: visitedAt,
+      },
+    });
+    return res.count > 0;
+  }
+
   async createIntermediateStops(
     rideId: string,
     stops: readonly { lat: number; lng: number; address?: string | null; sequence?: number }[],
@@ -142,6 +220,63 @@ export class RideRepository {
       include: CLIENT_RIDE_INCLUDE,
     }) as Promise<Ride | null>;
   }
+
+  async findDriverArrivedWaitingRides(limit = 200, tx?: TransactionClient): Promise<Ride[]> {
+    const client = tx ?? this.db.client;
+    return client.ride.findMany({
+      where: {
+        status: 'DRIVER_ARRIVED',
+        arrivedAt: { not: null },
+      },
+      orderBy: { arrivedAt: 'asc' },
+      take: limit,
+      include: CLIENT_RIDE_INCLUDE,
+    }) as unknown as Promise<Ride[]>;
+  }
+
+  /// Durable fallback when live Redis driver location has expired (e.g. driver stationary at pickup).
+  async findLatestLocationPoint(
+    rideId: string,
+    driverId?: string | null,
+    tx?: TransactionClient,
+  ): Promise<LatestRideLocationPoint | null> {
+    const client = tx ?? this.db.client;
+    const row = await client.rideLocationPoint.findFirst({
+      where: {
+        rideId,
+        ...(driverId ? { driverId } : {}),
+      },
+      orderBy: { recordedAt: 'desc' },
+      select: {
+        rideId: true,
+        driverId: true,
+        latitude: true,
+        longitude: true,
+        heading: true,
+        speedKmh: true,
+        accuracyMeters: true,
+        fixId: true,
+        sequence: true,
+        recordedAt: true,
+      },
+    });
+    if (!row) return null;
+    const latitude = Number(row.latitude);
+    const longitude = Number(row.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+    return {
+      rideId: row.rideId,
+      driverId: row.driverId,
+      latitude,
+      longitude,
+      heading: row.heading != null ? Number(row.heading) : null,
+      speedKmh: row.speedKmh != null ? Number(row.speedKmh) : null,
+      accuracyMeters: row.accuracyMeters != null ? Number(row.accuracyMeters) : null,
+      fixId: row.fixId,
+      sequence: row.sequence ?? null,
+      recordedAt: row.recordedAt,
+    };
+  }
   async findActiveByCustomer(customerId: string, tx?: TransactionClient): Promise<Ride | null> {
     const client = tx ?? this.db.client;
     return client.ride.findFirst({
@@ -163,12 +298,36 @@ export class RideRepository {
         },
       },
       include: {
+        vehicleType: {
+          select: {
+            code: true,
+            category: true,
+          },
+        },
+        stops: {
+          select: {
+            sequence: true,
+            stopType: true,
+            arrivedAt: true,
+            departedAt: true,
+          },
+          orderBy: { sequence: 'asc' },
+        },
         request: {
           select: {
             pickupLat: true,
             pickupLng: true,
             dropLat: true,
             dropLng: true,
+            stops: {
+              select: {
+                sequence: true,
+                lat: true,
+                lng: true,
+                address: true,
+              },
+              orderBy: { sequence: 'asc' },
+            },
           },
         },
       },
@@ -316,9 +475,101 @@ export class RideRepository {
     const client = tx ?? this.db.client;
     return (await client.ride.findMany({
       where: { customerId },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit,
-      include: { fare: true, vehicleType: true },
+      include: CUSTOMER_HISTORY_RIDE_INCLUDE,
     })) as unknown as Ride[];
+  }
+
+  async listCustomerRidesPaginated(
+    customerId: string,
+    options: ListCustomerRidesOptions = {},
+    tx?: TransactionClient,
+  ): Promise<CustomerHistoryPage> {
+    const client = tx ?? this.db.client;
+    const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20)));
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    const status = options.status ?? 'all';
+
+    const where: Prisma.RideWhereInput =
+      status === 'completed'
+        ? { customerId, status: 'COMPLETED' }
+        : status === 'cancelled'
+          ? { customerId, status: { in: TERMINAL_CANCELLED_STATUSES } }
+          : status === 'upcoming'
+            ? { customerId, status: { in: ACTIVE_RIDE_STATUSES } }
+            : { customerId };
+
+    const rows = (await client.ride.findMany({
+      where,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      skip: offset,
+      take: limit + 1,
+      include: CUSTOMER_HISTORY_RIDE_INCLUDE,
+    })) as unknown as Ride[];
+
+    const hasMore = rows.length > limit;
+    const rides = hasMore ? rows.slice(0, limit) : rows;
+    return {
+      rides,
+      limit,
+      offset,
+      hasMore,
+      nextOffset: hasMore ? offset + limit : null,
+    };
+  }
+
+  async getCustomerHistorySummary(
+    customerId: string,
+    tx?: TransactionClient,
+  ): Promise<CustomerHistorySummary> {
+    const client = tx ?? this.db.client;
+    const cancelledSet = new Set<string>(TERMINAL_CANCELLED_STATUSES);
+    const activeSet = new Set<string>(ACTIVE_RIDE_STATUSES);
+
+    const [groupedCounts, distanceAgg, completedFareAgg, chargedCancelAgg] = await Promise.all([
+      client.ride.groupBy({
+        by: ['status'],
+        where: { customerId },
+        _count: { _all: true },
+      }),
+      client.ride.aggregate({
+        where: { customerId, actualDistanceKm: { not: null } },
+        _sum: { actualDistanceKm: true },
+      }),
+      client.rideFare.aggregate({
+        where: { ride: { customerId, status: 'COMPLETED' } },
+        _sum: { totalFare: true },
+      }),
+      client.rideCancellation.aggregate({
+        where: { ride: { customerId }, feeCharged: true },
+        _sum: { cancellationFee: true },
+      }),
+    ]);
+
+    let completedCount = 0;
+    let cancelledCount = 0;
+    let activeCount = 0;
+    for (const row of groupedCounts) {
+      const count = row._count._all;
+      if (row.status === 'COMPLETED') completedCount += count;
+      else if (cancelledSet.has(row.status)) cancelledCount += count;
+      else if (activeSet.has(row.status)) activeCount += count;
+    }
+
+    const totalDistanceKm = Math.round(Number(distanceAgg._sum.actualDistanceKm ?? 0) * 10) / 10;
+    const totalSpent = Math.round(
+      Number(completedFareAgg._sum.totalFare ?? 0) +
+        Number(chargedCancelAgg._sum.cancellationFee ?? 0),
+    );
+
+    return {
+      totalTrips: completedCount + cancelledCount + activeCount,
+      completedCount,
+      cancelledCount,
+      activeCount,
+      totalSpent,
+      totalDistanceKm,
+    };
   }
 }

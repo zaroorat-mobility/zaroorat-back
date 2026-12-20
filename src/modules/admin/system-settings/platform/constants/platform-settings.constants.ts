@@ -33,6 +33,7 @@ export const RIDE_SETTING_KEYS = Object.freeze({
   DEFAULT_CANCELLATION_FEE: 'ride.default_cancellation_fee',
   PICKUP_GEOFENCE_METERS: 'ride.pickup_geofence_meters',
   DROP_GEOFENCE_METERS: 'ride.drop_geofence_meters',
+  DRIVER_NEARBY_METERS: 'ride.driver_nearby_meters',
   ARRIVAL_MAX_ACCURACY_METERS: 'ride.arrival_max_accuracy_meters',
   ARRIVAL_REQUIRED_FIXES: 'ride.arrival_required_fixes',
   DISPATCH_MAX_ROUNDS: 'ride.dispatch_max_rounds',

@@ -76,6 +76,45 @@ export class RequestExpiryJob {
           data: { status: 'EXPIRED' },
         });
         if (count !== 1) return false;
+        const txWithDispatch = tx as unknown as {
+          rideDispatch?: {
+            findMany?: (args: {
+              where: { requestId: string; response: 'PENDING' };
+              select: { id: true; driverId: true; requestId: true };
+            }) => Promise<Array<{ id: string; driverId: string; requestId: string }>>;
+            updateMany?: (args: {
+              where: { id: { in: string[] }; response: 'PENDING' };
+              data: { response: 'CANCELLED'; respondedAt: Date };
+            }) => Promise<unknown>;
+          };
+        };
+        if (
+          txWithDispatch.rideDispatch &&
+          typeof txWithDispatch.rideDispatch.findMany === 'function' &&
+          typeof txWithDispatch.rideDispatch.updateMany === 'function'
+        ) {
+          const pendingDispatches = await txWithDispatch.rideDispatch.findMany({
+            where: { requestId, response: 'PENDING' },
+            select: { id: true, driverId: true, requestId: true },
+          });
+          if (pendingDispatches.length > 0) {
+            await txWithDispatch.rideDispatch.updateMany({
+              where: { id: { in: pendingDispatches.map((d) => d.id) }, response: 'PENDING' },
+              data: { response: 'CANCELLED', respondedAt: new Date() },
+            });
+            for (const pending of pendingDispatches) {
+              await this.eventPublisher.publish(
+                rideEvent(RIDE_EVENT_CATALOG.DISPATCH_CANCELLED, pending.driverId, {
+                  dispatchId: pending.id,
+                  requestId: pending.requestId,
+                  driverId: pending.driverId,
+                  reason: 'REQUEST_EXPIRED',
+                }),
+                tx,
+              );
+            }
+          }
+        }
         await this.eventPublisher.publish(
           rideEvent(RIDE_EVENT_CATALOG.REQUEST_EXPIRED, customerId, { requestId, customerId }),
           tx,

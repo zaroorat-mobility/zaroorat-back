@@ -53,7 +53,12 @@ export async function driverRoutes(fastify: FastifyInstance): Promise<void> {
 
   fastify.post(
     '/location',
-    { preHandler: fastify.rateLimit(rateLimits.driverLocation) },
+    {
+      preHandler: [
+        fastify.authorize({ requireOperableDriver: true }),
+        fastify.rateLimit(rateLimits.driverLocation),
+      ],
+    },
     (req, reply) => controller.location.updateLocation(req, reply),
   );
   fastify.get('/:id/location', (req, reply) => controller.location.getLocation(req, reply));

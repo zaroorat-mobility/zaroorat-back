@@ -134,3 +134,81 @@ export function isCollinearStraightLinePath(
 
   return true;
 }
+
+/**
+ * Decodes and merges contiguous step-level encoded polylines while removing
+ * duplicate boundary coordinates at step seams (~1e-6 deg tolerance).
+ */
+export function mergeEncodedPolylineSteps(
+  encodedSteps: ReadonlyArray<string | null | undefined>,
+): Coordinate[] {
+  const merged: Coordinate[] = [];
+  for (const rawStep of encodedSteps) {
+    const trimmed = typeof rawStep === 'string' ? rawStep.trim() : '';
+    if (!trimmed) continue;
+    const stepCoords = decodeEncodedPolyline(trimmed);
+    for (const pt of stepCoords) {
+      const prev = merged[merged.length - 1];
+      if (
+        prev &&
+        Math.abs(prev.latitude - pt.latitude) <= 1e-6 &&
+        Math.abs(prev.longitude - pt.longitude) <= 1e-6
+      ) {
+        continue;
+      }
+      merged.push(pt);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Chooses the highest-resolution road-following geometry between a route
+ * overview polyline and stitched navigation step polylines, falling back to a
+ * flagged synthetic path only when the provider omitted all geometry.
+ */
+export function selectBestRoutePolylinePath(params: {
+  encodedOverview?: string | null | undefined;
+  stepPolylines?: ReadonlyArray<string | null | undefined> | undefined;
+  origin: Coordinate;
+  destination: Coordinate;
+}): {
+  encodedPolyline?: string;
+  path: Coordinate[];
+  isSyntheticPath: boolean;
+} {
+  const overviewEncoded = params.encodedOverview?.trim() || undefined;
+  const overviewPath = overviewEncoded ? decodeEncodedPolyline(overviewEncoded) : [];
+  const stepPath = params.stepPolylines?.length
+    ? mergeEncodedPolylineSteps(params.stepPolylines)
+    : [];
+
+  if (stepPath.length >= 2 && stepPath.length > overviewPath.length) {
+    return {
+      encodedPolyline: encodeCoordinatesToPolyline(stepPath),
+      path: stepPath,
+      isSyntheticPath: false,
+    };
+  }
+
+  if (overviewEncoded && overviewPath.length >= 2) {
+    return {
+      encodedPolyline: overviewEncoded,
+      path: overviewPath,
+      isSyntheticPath: false,
+    };
+  }
+
+  if (stepPath.length >= 2) {
+    return {
+      encodedPolyline: encodeCoordinatesToPolyline(stepPath),
+      path: stepPath,
+      isSyntheticPath: false,
+    };
+  }
+
+  return {
+    path: buildInterpolatedPath(params.origin, params.destination),
+    isSyntheticPath: true,
+  };
+}

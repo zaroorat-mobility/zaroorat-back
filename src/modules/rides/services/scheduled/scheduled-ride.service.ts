@@ -4,6 +4,12 @@ import { EventPublisher } from '@core/events';
 import { RideCustomerMismatchError, RideError } from '../../errors/ride.errors.js';
 import { RideDispatchRepository } from '../../repositories/ride-dispatch.repository.js';
 import { rideEvent, RIDE_EVENT_CATALOG } from '../../events/catalog.js';
+import {
+  dec,
+  driverDisplayProfile,
+  presentVehicleType,
+  VEHICLE_TYPE_CLIENT_SELECT,
+} from '../../presenters/ride-client.presenter.js';
 
 export class ScheduledRideNotFoundError extends RideError {
   constructor(id: string) {
@@ -36,6 +42,21 @@ export class ScheduledRideService {
     const rows = await this.db.client.scheduledRide.findMany({
       where: { customerId, status: { in: statuses } },
       include: {
+        driver: {
+          select: {
+            id: true,
+            rating: true,
+            totalRides: true,
+            approvedAt: true,
+            createdAt: true,
+            profile: { select: { fullLegalName: true, profilePhoto: true } },
+            user: {
+              select: {
+                profile: { select: { firstName: true, lastName: true, profileImageFileId: true } },
+              },
+            },
+          },
+        },
         request: {
           select: {
             id: true,
@@ -53,7 +74,10 @@ export class ScheduledRideService {
             dropLng: true,
             quotedFare: true,
             boostAmount: true,
+            estimatedDistanceKm: true,
+            estimatedDurationMin: true,
             paymentMethod: true,
+            vehicleType: { select: VEHICLE_TYPE_CLIENT_SELECT },
             passengerName: true,
             passengerPhone: true,
             pickupNotes: true,
@@ -78,8 +102,14 @@ export class ScheduledRideService {
       rentalPackageId: row.request.rentalPackageId,
       outstationRatePlanId: row.request.outstationRatePlanId,
       driverAssigned: row.driverId != null,
+      driver: driverDisplayProfile(
+        (row as { driver?: Parameters<typeof driverDisplayProfile>[0] }).driver,
+      ),
       rideId: row.rideId,
       vehicleTypeId: row.request.vehicleTypeId,
+      vehicleType: presentVehicleType(row.request.vehicleType),
+      estimatedDistanceKm: dec(row.request.estimatedDistanceKm),
+      estimatedDurationMin: row.request.estimatedDurationMin ?? null,
       pickupAddress: row.request.pickupAddress,
       pickupLat: Number(row.request.pickupLat),
       pickupLng: Number(row.request.pickupLng),
@@ -150,6 +180,21 @@ export class ScheduledRideService {
         scheduledFor: { gte: now },
       },
       include: {
+        driver: {
+          select: {
+            id: true,
+            rating: true,
+            totalRides: true,
+            approvedAt: true,
+            createdAt: true,
+            profile: { select: { fullLegalName: true, profilePhoto: true } },
+            user: {
+              select: {
+                profile: { select: { firstName: true, lastName: true, profileImageFileId: true } },
+              },
+            },
+          },
+        },
         request: {
           select: {
             id: true,

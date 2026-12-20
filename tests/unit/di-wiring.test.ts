@@ -118,4 +118,24 @@ describe('DI wiring (CLASSIC injection resolves by parameter name)', () => {
         unresolvable.join('\n  '),
     );
   });
+
+  it('explicitly injects ETA and Redis dependencies across tracking/lifecycle services', () => {
+    const requiredInjections: Record<string, string[]> = {
+      LifecycleService: ['rideEtaService', 'redisService'],
+      RideQueryController: ['rideEtaService', 'redisService'],
+      RideStateController: ['rideEtaService', 'redisService'],
+      RideRealtimeConsumer: ['rideEtaService', 'geoService'],
+      RideEtaService: ['mapProviderService', 'redisService'],
+      LocationService: ['rideEtaService', 'redisService'],
+      LocationStreamService: ['rideEtaService'],
+    };
+
+    for (const [className, keys] of Object.entries(requiredInjections)) {
+      const injected = explicitlyInjected.get(className);
+      assert.ok(injected, `${className} must use explicit .inject(...) for required tracking deps`);
+      for (const k of keys) {
+        assert.ok(injected.has(k), `${className} missing explicit .inject() key "${k}"`);
+      }
+    }
+  });
 });

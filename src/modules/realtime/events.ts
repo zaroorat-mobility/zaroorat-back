@@ -13,6 +13,7 @@ export const SOCKET_EVENT = {
   OFFER_RECEIVED: 'ride.offer.received',
   OFFER_REJECTED: 'ride.offer.rejected',
   OFFER_EXPIRED: 'ride.offer.expired',
+  OFFER_CANCELLED: 'ride.offer.cancelled',
 
   RIDE_REQUESTED: 'ride.requested',
   /// Server → the rider's own user room. Customer boosted the offer.
@@ -26,6 +27,7 @@ export const SOCKET_EVENT = {
   DRIVER_NEARBY: 'ride.driver.nearby',
   DRIVER_ARRIVING: 'ride.driver.arriving',
   DRIVER_ARRIVED: 'ride.driver.arrived',
+  WAITING_PAID_STARTED: 'ride.waiting.paid_started',
   DRIVER_AT_DROPOFF: 'ride.driver.at_dropoff',
   RIDE_STARTED: 'ride.started',
   RIDE_COMPLETED: 'ride.completed',

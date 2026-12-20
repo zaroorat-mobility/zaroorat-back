@@ -67,7 +67,12 @@ export function registerDriversModule(container: AwilixContainer): void {
     onboardingService: asClass(OnboardingService).singleton(),
     documentsService: asClass(DocumentsService).singleton(),
     statusService: asClass(StatusService).singleton(),
-    locationService: asClass(LocationService).singleton(),
+    locationService: asClass(LocationService)
+      .singleton()
+      .inject((c) => ({
+        rideEtaService: c.resolve('rideEtaService'),
+        redisService: c.resolve('redisService'),
+      })),
     driverEligibilityService: asClass(DriverEligibilityService).singleton(),
     eligibilityService: aliasTo('driverEligibilityService'),
     driverWalletViewService: asClass(DriverWalletViewService).singleton(),

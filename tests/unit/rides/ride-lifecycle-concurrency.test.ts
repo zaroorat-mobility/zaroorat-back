@@ -1112,7 +1112,7 @@ describe('Ride lifecycle concurrency', () => {
       );
     });
 
-    it('applies the transition exactly once under two concurrent calls', async () => {
+    it('is idempotent on sequential and concurrent calls without duplicate events', async () => {
       const world = makeWorld();
       seedRide(world, 'ACCEPTED');
 
@@ -1121,8 +1121,14 @@ describe('Ride lifecycle concurrency', () => {
         world.service.markDriverArriving('ride_1', 'driver_1'),
       ]);
 
-      assert.equal(settled.filter((r) => r.status === 'fulfilled').length, 1);
+      assert.equal(settled.filter((r) => r.status === 'fulfilled').length, 2);
+      const repeated = await world.service.markDriverArriving('ride_1', 'driver_1');
+      assert.equal(repeated.status, 'DRIVER_ARRIVING');
       assert.deepEqual(world.statusEvents, ['DRIVER_ARRIVING'], 'exactly one lifecycle event');
+      assert.deepEqual(
+        world.events.filter((e) => e === 'ride.driver_arriving'),
+        ['ride.driver_arriving'],
+      );
     });
   });
 });

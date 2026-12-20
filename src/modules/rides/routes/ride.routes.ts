@@ -79,6 +79,9 @@ export async function rideRoutes(fastify: FastifyInstance): Promise<void> {
     controller.state.arriving(req, reply),
   );
   fastify.post('/:id/arrive', driverOnlyById, (req, reply) => controller.state.arrive(req, reply));
+  fastify.post('/:id/arrive-exception', driverOnlyById, (req, reply) =>
+    controller.state.arriveException(req, reply),
+  );
   fastify.post('/:id/arrived-dropoff', driverOnlyById, (req, reply) =>
     controller.state.arriveDropoff(req, reply),
   );
@@ -86,6 +89,23 @@ export async function rideRoutes(fastify: FastifyInstance): Promise<void> {
     controller.state.arriveDropoff(req, reply),
   );
   fastify.post('/:id/start', driverOnlyById, (req, reply) => controller.state.start(req, reply));
+  fastify.post(
+    '/:id/stops/:sequence/arrived',
+    {
+      ...driverOnly,
+      schema: {
+        params: {
+          type: 'object',
+          required: ['id', 'sequence'],
+          properties: {
+            id: uuidParams.properties.id,
+            sequence: { type: 'string', pattern: '^[1-9][0-9]*$' },
+          },
+        },
+      },
+    },
+    (req, reply) => controller.state.arriveStop(req, reply),
+  );
   fastify.post('/:id/complete', driverOnlyById, (req, reply) =>
     controller.state.complete(req, reply),
   );
@@ -120,6 +140,7 @@ export async function rideRoutes(fastify: FastifyInstance): Promise<void> {
   );
 
   fastify.get('/active', (req, reply) => controller.query.getActive(req, reply));
+  fastify.get('/config', (req, reply) => controller.query.getConfig(req, reply));
   fastify.get('/history', (req, reply) => controller.query.listHistory(req, reply));
   fastify.get('/cancel-reasons', (req, reply) => controller.query.listCancelReasons(req, reply));
 

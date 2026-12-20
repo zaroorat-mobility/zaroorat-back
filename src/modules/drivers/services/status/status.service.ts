@@ -21,6 +21,9 @@ import { REV5_PRICING_FLAGS, type FeatureFlagReader } from '@modules/pricing/con
 import { paymentConfig } from '@config/payment/payment.config.js';
 import type { CommissionWalletService } from '@modules/payments/services/commission-wallet/commission-wallet.service.js';
 import { DriverSubscriptionRepository } from '@modules/subscriptions/repositories/driver-subscription.repository.js';
+import type { RideDispatchRepository } from '@modules/rides/repositories/ride-dispatch.repository.js';
+import type { DispatchService } from '@modules/rides/services/dispatch/dispatch.service.js';
+import { rideEvent, RIDE_EVENT_CATALOG } from '@modules/rides/events/catalog.js';
 import type { DriverOnlineStatus } from '../../types';
 export class StatusService {
   constructor(
@@ -50,6 +53,8 @@ export class StatusService {
         tx?: TransactionClient,
       ) => Promise<{ isEnabled: boolean; commissionRatePct: number }>;
     },
+    private readonly rideDispatchRepository?: RideDispatchRepository,
+    private readonly dispatchService?: DispatchService,
   ) {}
   async setOnline(
     driverId: string,
@@ -177,11 +182,47 @@ export class StatusService {
     }
   }
   async setOffline(driverId: string, reason = 'DRIVER_REQUESTED'): Promise<DriverOnlineStatus> {
-    const status = await this.txManager.execute(async (tx) =>
-      this.setOfflineInTx(driverId, reason, tx),
-    );
+    const { status, requeuedRequestIds } = await this.txManager.execute(async (tx) => {
+      const nextStatus = await this.setOfflineInTx(driverId, reason, tx);
+      const reqIds = await this.cancelPendingOffersForOfflineDriver(driverId, tx);
+      return { status: nextStatus, requeuedRequestIds: reqIds };
+    });
     await this.geoService.forgetDriverPosition(driverId);
+    if (this.dispatchService && requeuedRequestIds.length > 0) {
+      await Promise.allSettled(
+        requeuedRequestIds.map((requestId) => this.dispatchService!.dispatchNextBatch(requestId)),
+      );
+    }
     return status;
+  }
+
+  private async cancelPendingOffersForOfflineDriver(
+    driverId: string,
+    tx: TransactionClient,
+  ): Promise<string[]> {
+    if (
+      !this.rideDispatchRepository ||
+      typeof this.rideDispatchRepository.cancelPendingOffersForDriver !== 'function'
+    ) {
+      return [];
+    }
+    const cancelled = await this.rideDispatchRepository.cancelPendingOffersForDriver(
+      driverId,
+      undefined,
+      tx,
+    );
+    for (const offer of cancelled) {
+      await this.eventPublisher.publish(
+        rideEvent(RIDE_EVENT_CATALOG.DISPATCH_CANCELLED, driverId, {
+          dispatchId: offer.id,
+          requestId: offer.requestId,
+          driverId,
+          reason: 'DRIVER_OFFLINE',
+        }),
+        tx,
+      );
+    }
+    return Array.from(new Set(cancelled.map((offer) => offer.requestId)));
   }
 
   private async setOfflineInTx(

@@ -14,6 +14,8 @@ export interface RoutingResult {
   encodedPolyline?: string;
   /** Decoded route geometry from origin to destination. */
   path?: Coordinate[];
+  /** True when geometry is a simulated straight/offline placeholder rather than live road geometry. */
+  isSyntheticPath?: boolean;
   meta?: MapResultMeta;
 }
 
@@ -93,6 +95,10 @@ export interface MapProviderOptions {
   language?: string;
   trafficMode?: 'default' | 'traffic_aware' | 'traffic_unaware';
   timeoutMs?: number;
+  /// Routing travel mode for Routes v2 (`DRIVE` default; `TWO_WHEELER` supported in India).
+  travelMode?: 'DRIVE' | 'TWO_WHEELER';
+  /// Optional ordered stopover coordinates between origin and destination.
+  intermediates?: Coordinate[];
   /// Client-generated autocomplete session token. The same token on the
   /// autocomplete keystrokes and the place-details call bills them as one session.
   sessionToken?: string;

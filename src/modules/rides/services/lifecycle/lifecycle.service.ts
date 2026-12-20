@@ -10,6 +10,10 @@ import { RideDispatchRepository } from '../../repositories/ride-dispatch.reposit
 import { RidePinVerificationService } from '../pin/ride-pin-verification.service.js';
 import { RidePinThrottle } from '../pin/ride-pin-throttle.service.js';
 import { PricingService } from '@modules/pricing';
+import type { GeoService } from '@modules/location';
+import type { RideEtaService } from '@modules/location/services/ride-eta.service.js';
+import type { RideLocationHistoryService } from '@modules/location/services/ride-location-history.service.js';
+import type { DispatchService } from '../dispatch/dispatch.service.js';
 import {
   PromotionService,
   PromoCodeInvalidError,
@@ -48,8 +52,26 @@ import {
   WalletRidesNotAcceptedError,
   DriverNotAtLocationError,
   DriverLocationNotTrustedError,
+  DestinationVersionMismatchError,
 } from '../../errors/ride.errors.js';
 import { rideEvent, RIDE_EVENT_CATALOG } from '../../events/catalog.js';
+import {
+  resolveActiveNavigationTarget,
+  resolveRideTravelMode,
+  type ActiveDriverRideLike,
+} from '@modules/drivers/services/location/location-pipeline.util.js';
+import {
+  readPickupVerificationMeta,
+  resolveNormalizedWaitingPolicy,
+  writePickupVerificationMeta,
+  type RideInput,
+  type RideRequestInput,
+} from '../../presenters/ride-client.presenter.js';
+import {
+  JOB_NAMES,
+  raceWithTimeout,
+  ridesMaintenanceQueue,
+} from '../../../../jobs/queues/index.js';
 import {
   NEW_RIDE_PAYMENT_METHODS,
   type NewRidePaymentMethod,
@@ -60,6 +82,7 @@ import {
 } from '../../constants/ride.constants.js';
 import { RideMetrics } from '../../metrics/ride.metrics.js';
 import { RedisService } from '@core/cache/RedisService.js';
+import { RedisKeys } from '@core/cache/keys.js';
 import { LedgerService } from '@modules/payments/services/ledger/ledger.service.js';
 import { CommissionWalletService } from '@modules/payments/services/commission-wallet/commission-wallet.service.js';
 import { paymentEvent, PAYMENT_EVENT_CATALOG } from '@modules/payments/events/catalog.js';
@@ -68,6 +91,8 @@ import { RideChatService } from '../chat/ride-chat.service.js';
 import { ReceiptService } from '../receipt/receipt.service.js';
 import { RideFinancialSettlementService } from '../settlement/ride-financial-settlement.service.js';
 import { FeatureFlagService } from '@modules/admin/system-settings/platform/services/feature-flag.service.js';
+import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
+import { resolveArrivalAndNearbyPolicy } from '@modules/drivers/services/location/location-pipeline.util.js';
 import { PRICING_FEATURE_FLAG_KEYS } from '@modules/admin/system-settings/platform/constants/pricing-feature-flags.constants.js';
 import type { PricingSnapshot } from '@modules/pricing';
 import type { Prisma } from '../../../../generated/prisma/index.js';
@@ -135,7 +160,148 @@ export class LifecycleService {
     private readonly receiptService?: ReceiptService,
     private readonly featureFlagService?: FeatureFlagService,
     private readonly rideFinancialSettlementService?: RideFinancialSettlementService,
+    private readonly geoService?: GeoService,
+    private readonly rideEtaService?: RideEtaService,
+    private readonly rideLocationHistoryService?: RideLocationHistoryService,
+    private readonly platformConfigResolver?: PlatformConfigResolver,
+    private readonly dispatchService?: DispatchService,
   ) {}
+
+  /// Seeds the accepting driver's last live/DB coordinate into `ride_location_points` and pre-warms
+  /// the `PICKUP` leg road route so the customer sees the vehicle on the road immediately at accept.
+  private async resolveLatestDriverFixForTracking(driverId: string): Promise<{
+    latitude: number;
+    longitude: number;
+    heading: number | null;
+    speedKmh: number | null;
+    accuracyMeters: number | null;
+    recordedAt: Date;
+  } | null> {
+    const livePos = this.geoService
+      ? await this.geoService.liveDriverPosition(driverId).catch(() => null)
+      : null;
+    const dbLoc = !livePos
+      ? await this.driverLocationRepository?.getLocation?.(driverId).catch(() => null)
+      : null;
+
+    const lat = livePos ? livePos.latitude : dbLoc ? Number(dbLoc.latitude) : NaN;
+    const lng = livePos ? livePos.longitude : dbLoc ? Number(dbLoc.longitude) : NaN;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
+      return null;
+    }
+
+    return {
+      latitude: lat,
+      longitude: lng,
+      heading: livePos
+        ? (livePos.heading ?? livePos.bearing ?? null)
+        : dbLoc?.heading != null
+          ? Number(dbLoc.heading)
+          : null,
+      speedKmh: livePos
+        ? (livePos.speedKmh ?? null)
+        : dbLoc?.speedKmh != null
+          ? Number(dbLoc.speedKmh)
+          : null,
+      accuracyMeters: livePos
+        ? (livePos.accuracyMeters ?? null)
+        : dbLoc?.accuracyMeters != null
+          ? Number(dbLoc.accuracyMeters)
+          : null,
+      recordedAt: livePos?.updatedAt ?? dbLoc?.recordedAt ?? new Date(),
+    };
+  }
+
+  private async seedInitialPickupTracking(
+    ride: { id: string; driverId: string },
+    pickup: { lat: unknown; lng: unknown },
+  ): Promise<void> {
+    const pLat = Number(pickup.lat);
+    const pLng = Number(pickup.lng);
+    if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) return;
+
+    try {
+      const fix = await this.resolveLatestDriverFixForTracking(ride.driverId);
+      if (!fix) return;
+
+      const enriched =
+        typeof this.rideRepo.findById === 'function'
+          ? await this.rideRepo.findById(ride.id).catch(() => null)
+          : null;
+      const travelMode = resolveRideTravelMode((enriched ?? ride) as ActiveDriverRideLike);
+      const destinationVersion =
+        this.rideEtaService && typeof this.rideEtaService.resolveDestinationVersion === 'function'
+          ? await this.rideEtaService.resolveDestinationVersion(ride.id).catch(() => 1)
+          : 1;
+
+      await Promise.all([
+        this.rideLocationHistoryService
+          ?.recordPoint({
+            rideId: ride.id,
+            driverId: ride.driverId,
+            latitude: fix.latitude,
+            longitude: fix.longitude,
+            heading: fix.heading,
+            speedKmh: fix.speedKmh,
+            accuracyMeters: fix.accuracyMeters,
+            fixId: `accept-${ride.id}`,
+            sequence: 0,
+            recordedAt: fix.recordedAt,
+          })
+          .catch(() => false),
+        this.rideEtaService
+          ?.refreshEta({
+            rideId: ride.id,
+            driverId: ride.driverId,
+            driverPosition: { latitude: fix.latitude, longitude: fix.longitude },
+            destination: { latitude: pLat, longitude: pLng },
+            destinationType: 'PICKUP',
+            destinationVersion,
+            travelMode,
+          })
+          .catch(() => null),
+      ]);
+    } catch (err) {
+      logger.warn({ err, rideId: ride.id }, '[rides] failed to seed initial pickup tracking');
+    }
+  }
+
+  private async seedInitialDropTracking(ride: { id: string; driverId: string }): Promise<void> {
+    if (!this.rideEtaService || typeof this.rideEtaService.refreshEta !== 'function') return;
+    try {
+      const fix = await this.resolveLatestDriverFixForTracking(ride.driverId);
+      if (!fix) return;
+
+      const enriched =
+        typeof this.rideRepo.findById === 'function'
+          ? await this.rideRepo.findById(ride.id).catch(() => null)
+          : null;
+      const candidate = (enriched ?? ride) as ActiveDriverRideLike;
+      const navTarget = resolveActiveNavigationTarget({ ...candidate, status: 'IN_PROGRESS' });
+      if (!navTarget || navTarget.legType !== 'DROP') return;
+
+      const destinationVersion =
+        typeof this.rideEtaService.resolveDestinationVersion === 'function'
+          ? await this.rideEtaService.resolveDestinationVersion(ride.id).catch(() => 1)
+          : 1;
+      const travelMode = resolveRideTravelMode(candidate);
+
+      await this.rideEtaService
+        .refreshEta({
+          rideId: ride.id,
+          driverId: ride.driverId,
+          driverPosition: { latitude: fix.latitude, longitude: fix.longitude },
+          destination: navTarget.destination,
+          ...(navTarget.waypoints.length > 0 ? { waypoints: navTarget.waypoints } : {}),
+          destinationType: 'DROP',
+          destinationVersion,
+          travelMode,
+        })
+        .catch(() => null);
+    } catch (err) {
+      logger.warn({ err, rideId: ride.id }, '[rides] failed to seed initial dropoff tracking');
+    }
+  }
   validateTransition(fromState: string, toState: string): void {
     const allowed = ALLOWED_TRANSITIONS[fromState] ?? [];
     if (!allowed.includes(toState)) {
@@ -143,14 +309,17 @@ export class LifecycleService {
     }
   }
 
-  /// Ensures the driver's latest GPS fix is within `requiredMeters` of the target.
+  /// Ensures the driver's latest GPS fix is within `requiredMeters` of the target
+  /// and separately meets precision (`maxAccuracyMeters`) and age (`maxFixAgeMs`).
   private async assertDriverNear(
     driverId: string,
     target: 'pickup' | 'drop',
     lat: number | null | undefined,
     lng: number | null | undefined,
     requiredMeters: number,
-  ): Promise<void> {
+    maxAccuracyMeters: number = rideConfig.arrivalMaxAccuracyMeters,
+    maxFixAgeMs: number = rideConfig.manualArrivalFixMaxAgeMs,
+  ): Promise<{ distanceMeters: number; accuracyMeters: number | null; recordedAt: Date } | null> {
     if (
       lat == null ||
       lng == null ||
@@ -158,42 +327,68 @@ export class LifecycleService {
       !Number.isFinite(Number(lng))
     ) {
       // No coordinates on the request — cannot enforce; allow through.
-      return;
+      return null;
     }
-    const location = await this.driverLocationRepository.getLocation(driverId);
-    if (!location || location.latitude == null || location.longitude == null) {
+    const [dbLocation, livePos] = await Promise.all([
+      this.driverLocationRepository.getLocation(driverId),
+      this.geoService && typeof this.geoService.liveDriverPosition === 'function'
+        ? this.geoService.liveDriverPosition(driverId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const useLivePos =
+      livePos != null &&
+      Number.isFinite(livePos.latitude) &&
+      Number.isFinite(livePos.longitude) &&
+      (!dbLocation ||
+        dbLocation.recordedAt == null ||
+        livePos.updatedAt.getTime() > dbLocation.recordedAt.getTime());
+    const chosenLat = useLivePos
+      ? livePos.latitude
+      : dbLocation?.latitude != null
+        ? Number(dbLocation.latitude)
+        : null;
+    const chosenLng = useLivePos
+      ? livePos.longitude
+      : dbLocation?.longitude != null
+        ? Number(dbLocation.longitude)
+        : null;
+    const chosenRecordedAt = useLivePos ? livePos.updatedAt : dbLocation?.recordedAt;
+    if (chosenLat == null || chosenLng == null || !chosenRecordedAt) {
       throw new DriverNotAtLocationError(target, requiredMeters + 1, requiredMeters);
     }
     // A fix near the target says nothing about now if it is old, or if its own
-    // uncertainty is wider than the radius being checked.
-    const ageMs = Date.now() - location.recordedAt.getTime();
-    if (ageMs > rideConfig.manualArrivalFixMaxAgeMs) {
+    // uncertainty exceeds the configured precision ceiling.
+    const ageMs = Date.now() - chosenRecordedAt.getTime();
+    if (ageMs > maxFixAgeMs) {
       throw new DriverLocationNotTrustedError(target, 'stale', {
         ageSeconds: Math.round(ageMs / 1000),
         requiredMeters,
       });
     }
-    const accuracyMeters = location.accuracyMeters != null ? Number(location.accuracyMeters) : null;
-    if (accuracyMeters != null && accuracyMeters > requiredMeters) {
-      throw new DriverLocationNotTrustedError(target, 'imprecise', {
-        accuracyMeters,
+    if (!useLivePos && (dbLocation as { isMockLocation?: boolean }).isMockLocation === true) {
+      throw new DriverLocationNotTrustedError(target, 'mock', {
         requiredMeters,
       });
     }
-    const distanceMeters = haversineMeters(
-      Number(location.latitude),
-      Number(location.longitude),
-      Number(lat),
-      Number(lng),
-    );
+    const rawAccuracy = useLivePos ? livePos.accuracyMeters : dbLocation?.accuracyMeters;
+    const accuracyMeters = rawAccuracy != null ? Number(rawAccuracy) : null;
+    if (accuracyMeters != null && accuracyMeters > maxAccuracyMeters) {
+      throw new DriverLocationNotTrustedError(target, 'imprecise', {
+        accuracyMeters,
+        requiredMeters: maxAccuracyMeters,
+      });
+    }
+    const distanceMeters = haversineMeters(chosenLat, chosenLng, Number(lat), Number(lng));
     if (distanceMeters > requiredMeters) {
       throw new DriverNotAtLocationError(target, distanceMeters, requiredMeters);
     }
+    return { distanceMeters, accuracyMeters, recordedAt: chosenRecordedAt };
   }
   private async assertDriverNearDropOrRoundTrip(
     driverId: string,
     request: RideRequest | null,
   ): Promise<void> {
+    const policy = await resolveArrivalAndNearbyPolicy(this.platformConfigResolver);
     const dropLat = request?.dropLat != null ? Number(request.dropLat) : null;
     const dropLng = request?.dropLng != null ? Number(request.dropLng) : null;
     try {
@@ -202,7 +397,9 @@ export class LifecycleService {
         'drop',
         dropLat,
         dropLng,
-        rideConfig.dropGeofenceMeters,
+        policy.dropGeofenceMeters,
+        policy.arrivalMaxAccuracyMeters,
+        policy.manualArrivalFixMaxAgeMs,
       );
     } catch (dropErr) {
       if (
@@ -217,7 +414,9 @@ export class LifecycleService {
             'drop',
             Number(request.pickupLat),
             Number(request.pickupLng),
-            rideConfig.dropGeofenceMeters,
+            policy.dropGeofenceMeters,
+            policy.arrivalMaxAccuracyMeters,
+            policy.manualArrivalFixMaxAgeMs,
           );
           return;
         } catch {
@@ -456,6 +655,18 @@ export class LifecycleService {
     const result = await this.txManager.execute(async (tx) => {
       const request = await this.requestRepo.lockForUpdate(data.requestId, tx);
       if (!request) throw new RideNotFoundError(data.requestId);
+      const existingDriverRide = await this.rideRepo.findActiveByDriver(data.driverId, tx);
+      if (existingDriverRide) {
+        if (existingDriverRide.requestId === data.requestId) {
+          return {
+            ride: existingDriverRide as unknown as Ride,
+            pickup: null,
+            alreadyAccepted: true,
+            requeuedRequestIds: [] as string[],
+          };
+        }
+        throw new DriverNotAvailableError('Driver already has an active ride in progress');
+      }
       await this.assertOfferActionable(data.requestId, data.driverId, tx);
       // A driver must not accept a request they booked themselves. Nothing
       // upstream stops it: `ensureDefaultRole` grants the `customer` role to
@@ -470,10 +681,6 @@ export class LifecycleService {
       const acceptingDriver = await this.driverRepository.findById(data.driverId, tx);
       if (!acceptingDriver) throw new DriverNotAvailableError('Driver record not found');
       if (acceptingDriver.userId === request.customerId) throw new SelfRideNotAllowedError();
-      const existingDriverRide = await this.rideRepo.findActiveByDriver(data.driverId, tx);
-      if (existingDriverRide) {
-        throw new DriverNotAvailableError('Driver already has an active ride in progress');
-      }
       // A driver who went offline after the offer landed is no longer a driver
       // dispatch would have picked; re-checked here because an offer's window
       // outlives the decision that created it.
@@ -664,7 +871,40 @@ export class LifecycleService {
           // If route plan creation fails, continue without blocking acceptance
         }
       }
+      const losingOffers =
+        typeof this.dispatchRepo.findPendingOffersForRequest === 'function'
+          ? await this.dispatchRepo.findPendingOffersForRequest(request.id, data.driverId, tx)
+          : [];
       await this.dispatchRepo.resolveOffers(request.id, data.driverId, tx);
+      for (const losing of losingOffers) {
+        await this.eventPublisher.publish(
+          rideEvent(RIDE_EVENT_CATALOG.DISPATCH_CANCELLED, losing.driverId, {
+            dispatchId: losing.id,
+            requestId: request.id,
+            driverId: losing.driverId,
+            reason: 'MATCHED_OTHER',
+          }),
+          tx,
+        );
+      }
+      const otherCancelledOffers =
+        typeof this.dispatchRepo.cancelPendingOffersForDriver === 'function'
+          ? await this.dispatchRepo.cancelPendingOffersForDriver(data.driverId, request.id, tx)
+          : [];
+      for (const other of otherCancelledOffers) {
+        await this.eventPublisher.publish(
+          rideEvent(RIDE_EVENT_CATALOG.DISPATCH_CANCELLED, data.driverId, {
+            dispatchId: other.id,
+            requestId: other.requestId,
+            driverId: data.driverId,
+            reason: 'DRIVER_ACCEPTED_OTHER_RIDE',
+          }),
+          tx,
+        );
+      }
+      const requeuedRequestIds = Array.from(
+        new Set(otherCancelledOffers.map((other) => other.requestId)),
+      );
       await this.driverStatusRepository.updateStatus(data.driverId, 'ON_TRIP', {}, tx);
       await this.statusEventRepo.record(
         {
@@ -689,9 +929,22 @@ export class LifecycleService {
         acceptingDriver.userId,
         tx,
       );
-      return { ride };
+      return {
+        ride,
+        pickup: { lat: request.pickupLat, lng: request.pickupLng },
+        alreadyAccepted: false,
+        requeuedRequestIds,
+      };
     });
-    return result;
+    if (!result.alreadyAccepted && result.pickup) {
+      await this.seedInitialPickupTracking(result.ride, result.pickup);
+    }
+    if (!result.alreadyAccepted && this.dispatchService && result.requeuedRequestIds.length > 0) {
+      await Promise.allSettled(
+        result.requeuedRequestIds.map((reqId) => this.dispatchService!.dispatchNextBatch(reqId)),
+      );
+    }
+    return { ride: result.ride };
   }
   /// `DRIVER_ARRIVING` was in the `RideStatus` enum and in the transition table
   /// from the start, but nothing could ever reach it: a ride went straight from
@@ -699,12 +952,12 @@ export class LifecycleService {
   /// customer app had no way to be told about. This is the transition into it.
   async markDriverArriving(rideId: string, driverId: string): Promise<Ride> {
     return this.txManager.execute(async (tx) => {
-      const ride = await this.lockAndValidate(
-        rideId,
-        { kind: 'driver', driverId },
-        'DRIVER_ARRIVING',
-        tx,
-      );
+      // Single row lock per tx: idempotent when already DRIVER_ARRIVING for this driver.
+      const ride = await this.rideRepo.lockForUpdate(rideId, tx);
+      if (!ride) throw new RideNotFoundError(rideId);
+      if (ride.driverId !== driverId) throw new RideDriverMismatchError(rideId);
+      if (ride.status === 'DRIVER_ARRIVING') return ride;
+      this.validateTransition(ride.status, 'DRIVER_ARRIVING');
       if (!(await this.rideRepo.updateStatusIf(rideId, ride.status, 'DRIVER_ARRIVING', {}, tx))) {
         throw new InvalidRideStateTransitionError(ride.status, 'DRIVER_ARRIVING');
       }
@@ -726,27 +979,73 @@ export class LifecycleService {
       return { ...ride, status: 'DRIVER_ARRIVING' as RideStatus };
     });
   }
-  async markDriverArrived(rideId: string, driverId: string): Promise<Ride> {
-    return this.txManager.execute(async (tx) => {
-      // A retried "I've arrived" (lost response, double tap) after the first one
-      // succeeded answers with the arrived ride rather than a transition error,
-      // and records nothing twice.
+  private async transitionToDriverArrived(
+    rideId: string,
+    driverId: string,
+    opts?: {
+      exception?: {
+        reasonCode: string;
+        note?: string | undefined;
+      };
+    },
+  ): Promise<Ride> {
+    const result = await this.txManager.execute<{
+      arrived: Ride;
+      idempotent: boolean;
+      arrivalMeasurement: {
+        distanceMeters: number;
+        accuracyMeters: number | null;
+        recordedAt: Date;
+      } | null;
+      waitingPolicyFromReq?: ReturnType<typeof resolveNormalizedWaitingPolicy>;
+    }>(async (tx) => {
+      // A retried arrival (lost response, double tap) after the first succeeded
+      // answers with the arrived ride rather than a transition error, recording nothing twice.
       const current = await this.rideRepo.lockForUpdate(rideId, tx);
-      if (current?.status === 'DRIVER_ARRIVED' && current.driverId === driverId) return current;
+      if (current?.status === 'DRIVER_ARRIVED' && current.driverId === driverId) {
+        return {
+          arrived: current,
+          idempotent: true,
+          arrivalMeasurement: null,
+          waitingPolicyFromReq: null,
+        };
+      }
       const ride = await this.lockAndValidate(
         rideId,
         { kind: 'driver', driverId },
         'DRIVER_ARRIVED',
         tx,
       );
+      const policy = await resolveArrivalAndNearbyPolicy(this.platformConfigResolver);
       const request = await this.requestRepo.findById(ride.requestId, tx);
-      await this.assertDriverNear(
-        driverId,
-        'pickup',
-        request?.pickupLat != null ? Number(request.pickupLat) : null,
-        request?.pickupLng != null ? Number(request.pickupLng) : null,
-        rideConfig.pickupGeofenceMeters,
-      );
+      const pickupLat = request?.pickupLat != null ? Number(request.pickupLat) : null;
+      const pickupLng = request?.pickupLng != null ? Number(request.pickupLng) : null;
+      let arrivalMeasurement: {
+        distanceMeters: number;
+        accuracyMeters: number | null;
+        recordedAt: Date;
+      } | null = null;
+      if (opts?.exception) {
+        await this.assertDriverNear(
+          driverId,
+          'pickup',
+          pickupLat,
+          pickupLng,
+          Math.max(policy.pickupGeofenceMeters * 3, 350),
+          Math.max(policy.arrivalMaxAccuracyMeters * 4, 150),
+          policy.manualArrivalFixMaxAgeMs,
+        );
+      } else {
+        arrivalMeasurement = await this.assertDriverNear(
+          driverId,
+          'pickup',
+          pickupLat,
+          pickupLng,
+          policy.pickupGeofenceMeters,
+          policy.arrivalMaxAccuracyMeters,
+          policy.manualArrivalFixMaxAgeMs,
+        );
+      }
       const arrivedAt = new Date();
       if (
         !(await this.rideRepo.updateStatusIf(
@@ -759,6 +1058,12 @@ export class LifecycleService {
       ) {
         throw new InvalidRideStateTransitionError(ride.status, 'DRIVER_ARRIVED');
       }
+      const note = opts?.exception?.note?.trim();
+      const eventReason = opts?.exception
+        ? note
+          ? `EXCEPTION:${opts.exception.reasonCode}:${note}`
+          : `EXCEPTION:${opts.exception.reasonCode}`
+        : undefined;
       await this.statusEventRepo.record(
         {
           rideId,
@@ -766,15 +1071,175 @@ export class LifecycleService {
           toStatus: 'DRIVER_ARRIVED',
           actorType: 'DRIVER',
           actorId: driverId,
+          ...(eventReason ? { reason: eventReason } : {}),
         },
         tx,
       );
       await this.eventPublisher.publish(
-        rideEvent(RIDE_EVENT_CATALOG.DRIVER_ARRIVED, ride.customerId, { rideId, driverId }),
+        rideEvent(RIDE_EVENT_CATALOG.DRIVER_ARRIVED, ride.customerId, {
+          rideId,
+          driverId,
+          ...(opts?.exception ? { arrivalExceptionReason: opts.exception.reasonCode } : {}),
+        }),
         tx,
       );
-      return { ...ride, status: 'DRIVER_ARRIVED' as RideStatus, arrivedAt };
+      return {
+        arrived: { ...ride, status: 'DRIVER_ARRIVED' as RideStatus, arrivedAt },
+        idempotent: false,
+        arrivalMeasurement,
+        waitingPolicyFromReq: resolveNormalizedWaitingPolicy(
+          request as unknown as RideRequestInput | null,
+          { ...ride, arrivedAt } as unknown as RideInput,
+        ),
+      };
     });
+    const { arrived, idempotent, arrivalMeasurement, waitingPolicyFromReq } = result;
+    await this.invalidateEtaCache(rideId, 'DRIVER_ARRIVED');
+    if (!idempotent) {
+      await writePickupVerificationMeta(
+        this.redisService,
+        rideId,
+        opts?.exception
+          ? {
+              arrivalMethod: 'EXCEPTION',
+              arrivalLocationChecked: false,
+              arrivalDistanceMeters: null,
+              exceptionReasonCode: opts.exception.reasonCode,
+              arrivalCheckedAt: arrived.arrivedAt?.toISOString() ?? new Date().toISOString(),
+            }
+          : {
+              arrivalMethod: 'STANDARD_ARRIVAL',
+              arrivalLocationChecked: arrivalMeasurement !== null,
+              arrivalDistanceMeters:
+                arrivalMeasurement != null ? Math.round(arrivalMeasurement.distanceMeters) : null,
+              arrivalCheckedAt: arrived.arrivedAt?.toISOString() ?? new Date().toISOString(),
+            },
+      );
+      void this.schedulePaidWaitingCheck(arrived, waitingPolicyFromReq);
+    }
+    return arrived;
+  }
+
+  /// Non-blocking BullMQ one-shot schedule at `arrivedAt + freeWaitingMin * 60_000`
+  /// so the customer is notified immediately when paid waiting begins. Skips opening
+  /// idle BullMQ connections in unit tests unless Redis is actively ready; minute-level
+  /// maintenance cron catches any missed arrivals as fallback.
+  private async schedulePaidWaitingCheck(
+    arrived: Ride,
+    policyFromReq?: ReturnType<typeof resolveNormalizedWaitingPolicy> | null,
+  ): Promise<void> {
+    try {
+      if (this.redisService?.provider?.client?.status !== 'ready' || !arrived.arrivedAt) {
+        return;
+      }
+      let policy = policyFromReq ?? null;
+      if (!policy && typeof this.rideRepo?.findById === 'function') {
+        const fullRide = await this.rideRepo.findById(arrived.id);
+        if (fullRide) {
+          const rInput = fullRide as unknown as RideInput;
+          policy = resolveNormalizedWaitingPolicy(rInput.request ?? null, rInput);
+        }
+      }
+      if (!policy?.enabled || policy.perMinute <= 0) {
+        return;
+      }
+      const fireAtMs = arrived.arrivedAt.getTime() + policy.freeMinutes * 60_000;
+      const delay = Math.max(0, fireAtMs - Date.now());
+      await raceWithTimeout(
+        ridesMaintenanceQueue().add(
+          JOB_NAMES.WAITING_PAID_NOTIFICATION,
+          { rideId: arrived.id },
+          {
+            delay,
+            jobId: `waiting-paid-${arrived.id}`,
+            removeOnComplete: true,
+            removeOnFail: { age: 3600 },
+          },
+        ),
+        500,
+      );
+    } catch (err) {
+      logger.warn(
+        { err, rideId: arrived.id },
+        '[rides] failed to schedule delayed paid-waiting notification check',
+      );
+    }
+  }
+
+  /// Non-blocking pickup zone check captured only after PIN verification commits `IN_PROGRESS`.
+  /// Never blocks or delays starting a legitimate ride; used solely to prevent claiming
+  /// `Perfect Pickup` if the driver moved outside the pickup geofence before starting.
+  private async recordStartPickupCheck(
+    rideId: string,
+    driverId: string,
+    requestId: string,
+  ): Promise<void> {
+    try {
+      if (
+        typeof this.driverLocationRepository?.getLocation !== 'function' ||
+        typeof this.requestRepo?.findById !== 'function'
+      ) {
+        return;
+      }
+      const [existingMeta, request, location, policy] = await Promise.all([
+        readPickupVerificationMeta(this.redisService, rideId),
+        this.requestRepo.findById(requestId).catch(() => null),
+        this.driverLocationRepository.getLocation(driverId).catch(() => null),
+        resolveArrivalAndNearbyPolicy(this.platformConfigResolver).catch(() => null),
+      ]);
+      const pLat = request?.pickupLat != null ? Number(request.pickupLat) : null;
+      const pLng = request?.pickupLng != null ? Number(request.pickupLng) : null;
+      if (
+        !policy ||
+        pLat == null ||
+        pLng == null ||
+        !Number.isFinite(pLat) ||
+        !Number.isFinite(pLng) ||
+        !location ||
+        location.latitude == null ||
+        location.longitude == null ||
+        location.isMockLocation
+      ) {
+        return;
+      }
+      const recordedMs = location.recordedAt instanceof Date ? location.recordedAt.getTime() : NaN;
+      if (
+        !Number.isFinite(recordedMs) ||
+        Date.now() - recordedMs > policy.manualArrivalFixMaxAgeMs
+      ) {
+        return;
+      }
+      const acc = location.accuracyMeters != null ? Number(location.accuracyMeters) : null;
+      if (acc != null && (!Number.isFinite(acc) || acc > policy.arrivalMaxAccuracyMeters)) {
+        return;
+      }
+      const distMeters = haversineMeters(
+        Number(location.latitude),
+        Number(location.longitude),
+        pLat,
+        pLng,
+      );
+      await writePickupVerificationMeta(this.redisService, rideId, {
+        ...(existingMeta ?? {}),
+        startInsidePickupZone: distMeters <= policy.pickupGeofenceMeters,
+        startDistanceMeters: Math.round(distMeters),
+        startCheckedAt: new Date().toISOString(),
+      });
+    } catch {
+      // Non-fatal diagnostic check; never interfere with started ride response.
+    }
+  }
+
+  async markDriverArrived(rideId: string, driverId: string): Promise<Ride> {
+    return this.transitionToDriverArrived(rideId, driverId);
+  }
+
+  async markDriverArrivedException(
+    rideId: string,
+    driverId: string,
+    exception: { reasonCode: string; note?: string | undefined },
+  ): Promise<Ride> {
+    return this.transitionToDriverArrived(rideId, driverId, { exception });
   }
   /// The rider proves who they are with their standing Ride PIN, which the
   /// driver types in. Replaces the per-ride OTP, and fixes two things about it
@@ -810,8 +1275,15 @@ export class LifecycleService {
     await this.ridePinThrottle.assertAllowed(attempt);
 
     let started: Ride;
+    let idempotentReplay = false;
     try {
       started = await this.txManager.execute(async (tx) => {
+        const current = await this.rideRepo.lockForUpdate(rideId, tx);
+        if (current?.status === 'IN_PROGRESS' && current.driverId === driverId) {
+          await this.ridePinVerificationService.verify(current.customerId, pin, tx);
+          idempotentReplay = true;
+          return current;
+        }
         const ride = await this.lockAndValidate(
           rideId,
           { kind: 'driver', driverId },
@@ -859,19 +1331,79 @@ export class LifecycleService {
       if (err instanceof RidePinInvalidError) await this.ridePinThrottle.recordFailure(attempt);
       throw err;
     }
-    // Forgives this ride's failed attempts now that the right PIN has been
-    // given. The customer and driver budgets deliberately survive — see
-    // `RidePinThrottle.clear`.
-    await this.ridePinThrottle.clear(rideId);
-    // Outside the transaction: Redis does not roll back with it, and a counter
-    // zeroed for a start that never committed would only ever discard distance
-    // from before the trip. Anything accumulated from here to `completeRide` is
-    // this trip.
-    await this.resetTripMeter(driverId);
+    if (!idempotentReplay) {
+      // Forgives this ride's failed attempts now that the right PIN has been
+      // given. The customer and driver budgets deliberately survive — see
+      // `RidePinThrottle.clear`.
+      await this.ridePinThrottle.clear(rideId);
+      // Outside the transaction: Redis does not roll back with it, and a counter
+      // zeroed for a start that never committed would only ever discard distance
+      // from before the trip. Anything accumulated from here to `completeRide` is
+      // this trip.
+      await Promise.all([
+        this.resetTripMeter(driverId),
+        this.invalidateEtaCache(rideId, 'IN_PROGRESS'),
+        this.clearNearbyState(rideId),
+        this.recordStartPickupCheck(rideId, driverId, started.requestId),
+      ]);
+      await this.seedInitialDropTracking({ id: rideId, driverId });
+    }
     return started;
   }
+
+  async markIntermediateStopVisited(
+    rideId: string,
+    driverId: string,
+    sequence: number,
+  ): Promise<boolean> {
+    const ride = await this.rideRepo.findById(rideId);
+    if (!ride) throw new RideNotFoundError(rideId);
+    if (ride.driverId !== driverId) throw new RideDriverMismatchError(rideId);
+    if (ride.status !== 'IN_PROGRESS') {
+      throw new InvalidRideStateTransitionError(ride.status, 'IN_PROGRESS');
+    }
+    const currentDestVersion =
+      this.rideEtaService && typeof this.rideEtaService.resolveDestinationVersion === 'function'
+        ? await this.rideEtaService.resolveDestinationVersion(rideId).catch(() => 1)
+        : 1;
+    const nextDestVersion = currentDestVersion + 1;
+    const visitedAt = new Date();
+    const runVisit = async (tx?: TransactionClient): Promise<boolean> => {
+      const updated = await this.rideRepo.markStopVisited(rideId, sequence, visitedAt, tx);
+      if (updated && this.eventPublisher && typeof this.eventPublisher.publish === 'function') {
+        await this.eventPublisher.publish(
+          rideEvent(RIDE_EVENT_CATALOG.DESTINATION_CHANGED, rideId, {
+            rideId,
+            customerId: ride.customerId,
+            driverId,
+            destinationVersion: nextDestVersion,
+            reason: 'STOP_VISITED',
+            stopSequence: sequence,
+          }),
+          tx as TransactionClient,
+        );
+      }
+      return updated;
+    };
+    const updated =
+      this.txManager && typeof this.txManager.execute === 'function'
+        ? await this.txManager.execute((tx) => runVisit(tx))
+        : await runVisit(undefined);
+    if (updated) {
+      if (
+        this.rideEtaService &&
+        typeof this.rideEtaService.setMinimumDestinationVersion === 'function'
+      ) {
+        await this.rideEtaService.setMinimumDestinationVersion(rideId, nextDestVersion);
+      } else {
+        await this.invalidateEtaCache(rideId, 'STOP_VISITED');
+      }
+    }
+    return updated;
+  }
+
   async markDriverArrivedAtDropoff(rideId: string, driverId: string): Promise<Ride> {
-    return this.txManager.execute(async (tx) => {
+    const arrivedDrop = await this.txManager.execute(async (tx) => {
       // Same as pickup arrival: a repeat answers with the ride, records nothing twice.
       const current = await this.rideRepo.lockForUpdate(rideId, tx);
       if (current?.status === 'DRIVER_AT_DROPOFF' && current.driverId === driverId) return current;
@@ -911,6 +1443,38 @@ export class LifecycleService {
       );
       return { ...ride, status: 'DRIVER_AT_DROPOFF' as RideStatus, dropoffArrivedAt };
     });
+    await this.invalidateEtaCache(rideId, 'DRIVER_AT_DROPOFF');
+    return arrivedDrop;
+  }
+
+  private async invalidateEtaCache(rideId: string, reason: string): Promise<void> {
+    if (!this.rideEtaService) return;
+    try {
+      if (typeof this.rideEtaService.invalidateRide === 'function') {
+        await this.rideEtaService.invalidateRide(rideId, reason);
+      } else {
+        await this.rideEtaService.forget(rideId);
+      }
+    } catch (err) {
+      logger.warn({ err, rideId, reason }, '[rides] failed to invalidate ride ETA cache');
+    }
+  }
+
+  private async forgetEtaCache(rideId: string): Promise<void> {
+    if (!this.rideEtaService) return;
+    try {
+      await this.rideEtaService.forget(rideId);
+    } catch (err) {
+      logger.warn({ err, rideId }, '[rides] failed to forget ride ETA state');
+    }
+  }
+
+  private async clearNearbyState(rideId: string): Promise<void> {
+    try {
+      await this.redisService.provider.client.del(RedisKeys.driverNearbyActive(rideId));
+    } catch {
+      // Non-fatal cleanup when Redis is unavailable.
+    }
   }
 
   /// Never allowed to fail a lifecycle transition. A meter that would not clear
@@ -970,7 +1534,22 @@ export class LifecycleService {
         | 'OTHER';
       endReasonText?: string;
     },
+    options?: {
+      destinationVersion?: number;
+      idempotencyKey?: string;
+      payloadDigest?: string;
+    },
   ): Promise<Ride> {
+    if (
+      options?.destinationVersion != null &&
+      this.rideEtaService &&
+      typeof this.rideEtaService.resolveDestinationVersion === 'function'
+    ) {
+      const currentDestVersion = await this.rideEtaService.resolveDestinationVersion(rideId);
+      if (currentDestVersion != null && currentDestVersion !== options.destinationVersion) {
+        throw new DestinationVersionMismatchError();
+      }
+    }
     const completed = await this.txManager.execute(async (tx) => {
       const ride = await this.lockAndValidate(
         rideId,
@@ -979,8 +1558,9 @@ export class LifecycleService {
         tx,
       );
       const request = await this.requestRepo.findById(ride.requestId, tx);
-      // Early-end reasons skip the drop geofence; otherwise the driver must be nearby.
-      if (!endReason?.endReasonCode && ride.status !== 'DRIVER_AT_DROPOFF') {
+      // Early-end reasons skip the drop geofence; otherwise normal completion (including
+      // from DRIVER_AT_DROPOFF) authoritatively validates the driver's live drop location.
+      if (!endReason?.endReasonCode) {
         await this.assertDriverNearDropOrRoundTrip(driverId, request);
       }
       const completedAt = new Date();
@@ -1034,6 +1614,29 @@ export class LifecycleService {
       const outstationTripMode = request?.tripMode ?? null;
       const departureAt = request?.scheduledFor ?? ride.startedAt ?? request?.createdAt ?? null;
       const returnAt = request?.returnAt ?? null;
+      const rawSnapCity = (rawPricingSnapshot as { cityCode?: unknown } | null | undefined)
+        ?.cityCode;
+      let snapshotCityCode =
+        typeof rawSnapCity === 'string' && rawSnapCity.trim() && rawSnapCity.trim() !== 'GLOBAL'
+          ? rawSnapCity.trim().toUpperCase()
+          : undefined;
+      if (!snapshotCityCode && request?.quoteId) {
+        const quoteCityRow = await tx.rideQuote.findUnique({
+          where: { id: request.quoteId },
+          select: { cityCode: true },
+        });
+        if (quoteCityRow?.cityCode && quoteCityRow.cityCode !== 'GLOBAL') {
+          snapshotCityCode = quoteCityRow.cityCode.trim().toUpperCase();
+        }
+      }
+      const snapshotPickupLat =
+        request?.pickupLat != null && Number.isFinite(Number(request.pickupLat))
+          ? Number(request.pickupLat)
+          : undefined;
+      const snapshotPickupLng =
+        request?.pickupLng != null && Number.isFinite(Number(request.pickupLng))
+          ? Number(request.pickupLng)
+          : undefined;
 
       let discountAmount = 0;
       let resolvedPromo: Awaited<ReturnType<PromotionService['validateAndResolve']>> | null = null;
@@ -1054,25 +1657,13 @@ export class LifecycleService {
           departureAt,
           returnAt,
           pricingRuleId,
+          ...(snapshotCityCode ? { cityCode: snapshotCityCode } : {}),
+          ...(snapshotPickupLat != null ? { pickupLat: snapshotPickupLat } : {}),
+          ...(snapshotPickupLng != null ? { pickupLng: snapshotPickupLng } : {}),
           ...(activePricingSnapshot ? { pricingSnapshot: activePricingSnapshot } : {}),
           surgeMultiplier,
           waitingMinutes,
         });
-        const rawSnapCity = (rawPricingSnapshot as { cityCode?: unknown } | null | undefined)
-          ?.cityCode;
-        let snapshotCityCode =
-          typeof rawSnapCity === 'string' && rawSnapCity.trim() && rawSnapCity.trim() !== 'GLOBAL'
-            ? rawSnapCity.trim().toUpperCase()
-            : undefined;
-        if (!snapshotCityCode && request.quoteId) {
-          const quoteCityRow = await tx.rideQuote.findUnique({
-            where: { id: request.quoteId },
-            select: { cityCode: true },
-          });
-          if (quoteCityRow?.cityCode && quoteCityRow.cityCode !== 'GLOBAL') {
-            snapshotCityCode = quoteCityRow.cityCode.trim().toUpperCase();
-          }
-        }
         try {
           resolvedPromo = await this.promotionService.validateAndResolve(
             request.promoCode,
@@ -1122,7 +1713,7 @@ export class LifecycleService {
         quotedFare != null &&
         Number.isFinite(quotedFare) &&
         quotedFare > 0
-          ? (quotedFare + boostAmount) * (1 + pricingConfig.maxFareIncreaseOverQuotePct / 100)
+          ? quotedFare * (1 + pricingConfig.maxFareIncreaseOverQuotePct / 100)
           : null;
 
       const itemizedFare = await this.pricingService.calculateFinalFare({
@@ -1136,6 +1727,9 @@ export class LifecycleService {
         departureAt,
         returnAt,
         pricingRuleId,
+        ...(snapshotCityCode ? { cityCode: snapshotCityCode } : {}),
+        ...(snapshotPickupLat != null ? { pickupLat: snapshotPickupLat } : {}),
+        ...(snapshotPickupLng != null ? { pickupLng: snapshotPickupLng } : {}),
         ...(activePricingSnapshot ? { pricingSnapshot: activePricingSnapshot } : {}),
         surgeMultiplier,
         waitingMinutes,
@@ -1319,8 +1913,8 @@ export class LifecycleService {
         if (!rev5Outcome.skipLegacyTripLedger) {
           await this.ledgerService.recordTripPayment(
             {
-              totalFare: new Decimal(itemizedFare.totalFare),
-              driverEarning: new Decimal(itemizedFare.driverEarning),
+              totalFare: new Decimal(totalWithBoost),
+              driverEarning: new Decimal(driverEarningWithBoost),
               platformCommission: new Decimal(itemizedFare.platformCommission),
               // FR-006. Tax and the platform fee are now distinct destinations
               // rather than amounts swallowed by the commission line.
@@ -1332,6 +1926,30 @@ export class LifecycleService {
               paymentMethod: ride.paymentMethod,
               driverPaymentModel: ride.driverPaymentModel,
             },
+            tx,
+          );
+        } else if (itemizedFare.platformFee > 0) {
+          const feeAmount = new Decimal(itemizedFare.platformFee);
+          await this.ledgerService.postTransactionGroup(
+            [
+              {
+                account: 'DRIVER_PAYABLE',
+                accountRefId: ride.driverId,
+                direction: 'DEBIT',
+                amount: feeAmount,
+                referenceType: 'RIDE',
+                referenceId: rideId,
+                description: `Platform fee owed on ride ${rideId}`,
+              },
+              {
+                account: 'PLATFORM_FEE',
+                direction: 'CREDIT',
+                amount: feeAmount,
+                referenceType: 'RIDE',
+                referenceId: rideId,
+                description: `Platform fee on ride ${rideId}`,
+              },
+            ],
             tx,
           );
         }
@@ -1360,12 +1978,54 @@ export class LifecycleService {
         },
         tx,
       );
+      if (options?.idempotencyKey && options?.payloadDigest) {
+        const idempotencyModel = (
+          tx as unknown as {
+            idempotencyKey?: {
+              upsert?: (args: {
+                where: { scope_key: { scope: string; key: string } };
+                create: {
+                  scope: string;
+                  key: string;
+                  requestHash: string;
+                  status: string;
+                  expiresAt: Date;
+                };
+                update: {
+                  requestHash: string;
+                  status: string;
+                  expiresAt: Date;
+                };
+              }) => Promise<unknown>;
+            };
+          }
+        ).idempotencyKey;
+        if (idempotencyModel?.upsert) {
+          const pgKey = `complete:${driverId}:${rideId}:${options.idempotencyKey}`;
+          const expiresAt = new Date(Date.now() + 24 * 3600 * 1000);
+          await idempotencyModel.upsert({
+            where: { scope_key: { scope: 'ride:complete', key: pgKey } },
+            create: {
+              scope: 'ride:complete',
+              key: pgKey,
+              requestHash: options.payloadDigest,
+              status: 'DONE',
+              expiresAt,
+            },
+            update: {
+              requestHash: options.payloadDigest,
+              status: 'DONE',
+              expiresAt,
+            },
+          });
+        }
+      }
       this.rideMetrics.rideCompleted({ rideId });
       await this.eventPublisher.publish(
         rideEvent(RIDE_EVENT_CATALOG.COMPLETED, ride.customerId, {
           rideId,
           driverId,
-          totalFare: itemizedFare.totalFare,
+          totalFare: totalWithBoost,
         }),
         tx,
       );
@@ -1380,7 +2040,11 @@ export class LifecycleService {
     // After the commit, for the same reason `startRide` resets after its own:
     // a meter cleared for a completion that rolled back would lose a trip's
     // distance that is still being driven.
-    await this.resetTripMeter(driverId);
+    await Promise.all([
+      this.resetTripMeter(driverId),
+      this.forgetEtaCache(rideId),
+      this.clearNearbyState(rideId),
+    ]);
     return completed;
   }
   /// `adminActor` is set when an operator cancels from the admin surface: their audit row
@@ -1406,7 +2070,7 @@ export class LifecycleService {
         : cancelledBy === 'DRIVER'
           ? 'CANCELLED_BY_DRIVER'
           : 'CANCELLED_BY_SYSTEM';
-    return this.txManager.execute(async (tx) => {
+    const cancelled = await this.txManager.execute(async (tx) => {
       const actor =
         cancelledBy === 'DRIVER'
           ? ({ kind: 'driver', driverId: requireActor(actorId, 'DRIVER') } as const)
@@ -1470,5 +2134,7 @@ export class LifecycleService {
       );
       return { ...ride, status: toStatus, cancelledAt };
     });
+    await Promise.all([this.forgetEtaCache(rideId), this.clearNearbyState(rideId)]);
+    return cancelled;
   }
 }

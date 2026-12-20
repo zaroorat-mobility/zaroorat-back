@@ -68,6 +68,13 @@ export class MapsController {
       const data = await this.mapProviderService.getDirections(
         { latitude: body.originLat, longitude: body.originLng },
         { latitude: body.destinationLat, longitude: body.destinationLng },
+        undefined,
+        body.intermediates?.length || body.travelMode
+          ? {
+              ...(body.intermediates?.length ? { intermediates: body.intermediates } : {}),
+              ...(body.travelMode ? { travelMode: body.travelMode } : {}),
+            }
+          : undefined,
       );
       reply.send({ data });
     } catch (err) {

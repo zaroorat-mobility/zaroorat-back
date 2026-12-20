@@ -68,6 +68,8 @@ const fareRuleFieldsSchema = z
     perMinuteRate: z.number().finite().min(0).max(1_000),
     freeWaitingMinutes: z.number().int().min(0).max(120).default(3),
     waitingChargePerMinute: z.number().finite().min(0).max(1_000).default(0),
+    waitingEnabled: z.boolean().default(true),
+    maxWaitingCharge: nullableRate(0, 50_000),
     bookingFee: z.number().finite().min(0).max(5_000).default(0),
     platformFeePct: z.number().finite().min(0).max(100).default(0),
     /// FR-009 / Phase 1.2: `null` explicitly clears a per-rule override (inherit default);
@@ -104,6 +106,12 @@ export const updateFareRuleBodySchema = fareRuleFieldsSchema
   .partial()
   .extend({
     cityCode: z.string().trim().min(1).max(20).optional(),
+    freeWaitingMinutes: z.number().int().min(0).max(120).optional(),
+    waitingChargePerMinute: z.number().finite().min(0).max(1_000).optional(),
+    waitingEnabled: z.boolean().optional(),
+    bookingFee: z.number().finite().min(0).max(5_000).optional(),
+    platformFeePct: z.number().finite().min(0).max(100).optional(),
+    status: z.enum(['active', 'inactive']).optional(),
     effectiveFrom: effectiveDateStringSchema.optional(),
     expectedVersion: z.coerce.number().int().min(1).optional(),
   })
@@ -131,6 +139,8 @@ export const previewFareRuleBodySchema = z.object({
   perMinuteRate: z.coerce.number().min(0).max(1_000),
   freeWaitingMinutes: z.coerce.number().int().min(0).max(120).default(3),
   waitingChargePerMinute: z.coerce.number().min(0).max(1_000).default(0),
+  waitingEnabled: z.boolean().default(true),
+  maxWaitingCharge: nullableRate(0, 50_000),
   bookingFee: z.coerce.number().min(0).max(5_000).default(0),
   platformFeePct: z.number().finite().min(0).max(100).default(0),
   platformFeeFlat: nullableRate(0, 5_000),

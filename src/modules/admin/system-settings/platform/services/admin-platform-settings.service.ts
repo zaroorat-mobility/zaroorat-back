@@ -238,6 +238,11 @@ export class AdminPlatformSettingsService {
         rideConfig.dropGeofenceMeters,
         Number.parseInt,
       ),
+      driverNearbyMeters: withSource(
+        s.get(RIDE_SETTING_KEYS.DRIVER_NEARBY_METERS)?.value,
+        rideConfig.driverNearbyMeters,
+        Number.parseInt,
+      ),
       arrivalMaxAccuracyMeters: withSource(
         s.get(RIDE_SETTING_KEYS.ARRIVAL_MAX_ACCURACY_METERS)?.value,
         rideConfig.arrivalMaxAccuracyMeters,
@@ -309,6 +314,10 @@ export class AdminPlatformSettingsService {
         {
           key: RIDE_SETTING_KEYS.DROP_GEOFENCE_METERS,
           value: body.dropGeofenceMeters?.toString(),
+        },
+        {
+          key: RIDE_SETTING_KEYS.DRIVER_NEARBY_METERS,
+          value: body.driverNearbyMeters?.toString(),
         },
         {
           key: RIDE_SETTING_KEYS.ARRIVAL_MAX_ACCURACY_METERS,
@@ -856,6 +865,13 @@ export class AdminPlatformSettingsService {
       });
     });
     await this.systemSettingsCache.invalidateCategory(category);
+    if (category === RIDE_SETTINGS_CATEGORY) {
+      if (this.platformConfigResolver.invalidateRideConfigCacheAsync) {
+        await this.platformConfigResolver.invalidateRideConfigCacheAsync();
+      } else {
+        this.platformConfigResolver.invalidateRideConfigCache?.();
+      }
+    }
     await this.invalidatePublicAppConfig(auditInfo.actorId);
   }
 

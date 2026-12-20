@@ -23,6 +23,30 @@ export function isTestRuntimeEnv(): boolean {
 }
 
 /**
+ * Resolves the Google Routes API v2 `travelMode` (`TWO_WHEELER` for bikes/scooters,
+ * `DRIVE` otherwise) consistently across quotes, ETA polling, and active legs.
+ */
+export function resolveVehicleTravelMode(
+  vehicleTypeCode?: string | null,
+  category?: string | null,
+): 'DRIVE' | 'TWO_WHEELER' {
+  const combined = `${String(vehicleTypeCode || '')
+    .toUpperCase()
+    .replace(/[\s_-]+/g, '')}|${String(category || '')
+    .toUpperCase()
+    .replace(/[\s_-]+/g, '')}`;
+  if (
+    combined.includes('BIKE') ||
+    combined.includes('MOTO') ||
+    combined.includes('SCOOTER') ||
+    combined.includes('TWOWHEELER')
+  ) {
+    return 'TWO_WHEELER';
+  }
+  return 'DRIVE';
+}
+
+/**
  * Queries Google Routes API v2 (`routes.googleapis.com/directions/v2:computeRoutes`),
  * which works on newer Google Cloud projects where legacy `directions/json` is disabled.
  */
@@ -56,7 +80,7 @@ export async function fetchGoogleRoutesV2(
         },
         travelMode: 'DRIVE',
         routingPreference: 'TRAFFIC_AWARE',
-        polylineQuality: 'OVERVIEW',
+        polylineQuality: 'HIGH_QUALITY',
         polylineEncoding: 'ENCODED_POLYLINE',
       }),
     });

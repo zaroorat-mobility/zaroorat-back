@@ -1,5 +1,6 @@
 import { DatabaseService } from '@core/database';
 import type { TransactionClient } from '@core/database/TransactionManager';
+import { Prisma } from '../../../generated/prisma';
 import { Decimal, type DriverLocation } from '../types';
 export interface UpdateDriverLocationInput {
   driverId: string;
@@ -11,6 +12,16 @@ export interface UpdateDriverLocationInput {
   accuracyMeters?: number;
   isMockLocation?: boolean;
   rideId?: string;
+  recordedAt?: Date | string;
+  fixId?: string;
+  trackingSessionId?: string;
+  sequence?: number;
+  legType?: 'PICKUP' | 'DROP';
+  destinationVersion?: number;
+  navRemainingMeters?: number;
+  navRemainingSeconds?: number;
+  arrivalMode?: 'manual' | 'auto';
+  source?: 'socket' | 'rest';
 }
 export class DriverLocationRepository {
   constructor(private readonly db: DatabaseService) {}
@@ -48,7 +59,7 @@ export class DriverLocationRepository {
         ${input.speedKmh != null ? new Decimal(input.speedKmh) : null},
         ${input.accuracyMeters != null ? new Decimal(input.accuracyMeters) : null},
         ${input.isMockLocation ?? false},
-        ${input.rideId ?? null}::uuid,
+        ${typeof input.rideId === 'string' && input.rideId.trim().length > 0 ? Prisma.sql`${input.rideId.trim()}::uuid` : Prisma.sql`NULL`},
         ${recordedAt}
       )
       ON CONFLICT ("driver_id") DO UPDATE SET

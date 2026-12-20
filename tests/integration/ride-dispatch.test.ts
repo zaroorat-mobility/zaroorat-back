@@ -901,10 +901,16 @@ describe('ride dispatch, offers and assignment (integration)', () => {
 
       assert.equal(response.statusCode, 200, response.payload);
       assert.equal(response.json().data.status, 'DRIVER_ARRIVING');
+
+      // Re-tapping Go to pickup or retrying after Close Map succeeds idempotently.
+      const repeat = await arriving(driver, rideId);
+      assert.equal(repeat.statusCode, 200, repeat.payload);
+      assert.equal(repeat.json().data.status, 'DRIVER_ARRIVING');
+
       const ride = await db().client.ride.findUniqueOrThrow({ where: { id: rideId } });
       assert.equal(ride.status, 'DRIVER_ARRIVING');
       const events = await db().client.rideStatusEvent.findMany({ where: { rideId } });
-      assert.ok(events.some((event) => event.toStatus === 'DRIVER_ARRIVING'));
+      assert.equal(events.filter((event) => event.toStatus === 'DRIVER_ARRIVING').length, 1);
     });
 
     it('carries on to DRIVER_ARRIVED and then into the trip', async () => {

@@ -128,6 +128,15 @@ export const updateLocationSchema = z.object({
   accuracyMeters: z.number().nonnegative().optional(),
   isMockLocation: z.boolean().optional(),
   rideId: z.string().uuid().optional(),
+  recordedAt: z.string().datetime().optional(),
+  fixId: z.string().uuid().optional(),
+  trackingSessionId: z.string().trim().min(1).max(80).optional(),
+  sequence: z.number().int().nonnegative().optional(),
+  legType: z.enum(['PICKUP', 'DROP']).optional(),
+  destinationVersion: z.number().int().min(1).optional(),
+  navRemainingMeters: z.number().nonnegative().max(2_000_000).optional(),
+  navRemainingSeconds: z.number().nonnegative().max(172_800).optional(),
+  arrivalMode: z.enum(['manual', 'auto']).optional(),
 });
 export type UpdateLocationBody = z.infer<typeof updateLocationSchema>;
 export const heartbeatSchema = z.object({

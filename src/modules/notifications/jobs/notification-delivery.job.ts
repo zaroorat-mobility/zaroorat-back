@@ -229,6 +229,7 @@ export class NotificationDeliveryJob {
       storedData,
       deliveryClass,
       channelId: presentation.channelId,
+      ...(presentation.sound ? { sound: presentation.sound } : {}),
       classTtlMs: presentation.ttlMs,
       collapseKey,
     };
@@ -283,6 +284,7 @@ export class NotificationDeliveryJob {
       storedData: Record<string, string>;
       deliveryClass: NotificationDeliveryClass;
       channelId: string;
+      sound?: string;
       classTtlMs: number;
       collapseKey: string | null;
     },
@@ -360,6 +362,7 @@ export class NotificationDeliveryJob {
         body: message.body,
         data: { ...message.storedData, notificationId, deliveryId: delivery.id },
         channelId: message.channelId,
+        ...(message.sound ? { sound: message.sound } : {}),
         ttlMs,
         ...(expiresAt ? { expiresAt } : {}),
         ...(message.collapseKey ? { collapseKey: message.collapseKey } : {}),

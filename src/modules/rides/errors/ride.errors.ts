@@ -24,6 +24,12 @@ export class InvalidRideStateTransitionError extends RideError {
     this.name = 'InvalidRideStateTransitionError';
   }
 }
+export class DuplicateRideIdempotencyKeyError extends RideError {
+  constructor(message = 'An operation with this Idempotency-Key has different payload parameters') {
+    super(message, 'DUPLICATE_IDEMPOTENCY_KEY', 409);
+    this.name = 'DuplicateRideIdempotencyKeyError';
+  }
+}
 export class ActiveRideExistsError extends RideError {
   constructor(message = 'Customer already has an active ride in progress') {
     super(message, 'ACTIVE_RIDE_EXISTS', 409);
@@ -456,18 +462,31 @@ export class DriverNotAtLocationError extends RideError {
 export class DriverLocationNotTrustedError extends RideError {
   constructor(
     target: 'pickup' | 'drop',
-    reason: 'stale' | 'imprecise',
+    reason: 'stale' | 'imprecise' | 'mock',
     detail: { ageSeconds?: number; accuracyMeters?: number; requiredMeters: number },
   ) {
     super(
       reason === 'stale'
         ? `Your last location is ${detail.ageSeconds}s old. Wait for a fresh GPS fix at the ${target} and try again`
-        : `Your GPS is only accurate to ${Math.round(detail.accuracyMeters ?? 0)}m; it must be within ${detail.requiredMeters}m to confirm the ${target}`,
+        : reason === 'mock'
+          ? `Mock GPS locations cannot be used to confirm the ${target}`
+          : `Your GPS is only accurate to ${Math.round(detail.accuracyMeters ?? 0)}m; it must be within ${detail.requiredMeters}m to confirm the ${target}`,
       'DRIVER_LOCATION_NOT_TRUSTED',
       422,
       { target, reason, ...detail },
     );
     this.name = 'DriverLocationNotTrustedError';
+  }
+}
+
+export class DestinationVersionMismatchError extends RideError {
+  constructor() {
+    super(
+      'Destination changed before completion. Please review the updated destination and retry.',
+      'DESTINATION_VERSION_MISMATCH',
+      409,
+    );
+    this.name = 'DestinationVersionMismatchError';
   }
 }
 

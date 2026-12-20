@@ -48,6 +48,7 @@ export const updateRideSettingsSchema = z.object({
   defaultCancellationFee: z.number().min(0).max(10000).optional(),
   pickupGeofenceMeters: z.number().int().min(10).max(500).optional(),
   dropGeofenceMeters: z.number().int().min(10).max(500).optional(),
+  driverNearbyMeters: z.number().int().min(50).max(2000).optional(),
   arrivalMaxAccuracyMeters: z.number().int().min(5).max(200).optional(),
   arrivalRequiredFixes: z.number().int().min(1).max(10).optional(),
   dispatchMaxRounds: z.number().int().min(1).max(20).optional(),
