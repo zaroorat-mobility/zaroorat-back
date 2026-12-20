@@ -172,7 +172,7 @@ describe('driver location plausibility — stale baseline (integration)', () => 
     const customer = await loginAs(app, '+919876741004');
     const before = await db().client.driverLocation.count();
     const response = await postLocation(customer, PUNE);
-    assert.equal(response.statusCode, 404, response.payload);
+    assert.equal(response.statusCode, 403, response.payload);
     assert.equal(await db().client.driverLocation.count(), before);
   });
 

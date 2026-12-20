@@ -283,8 +283,11 @@ describe('realtime revocation lifecycle (integration)', () => {
       await stillOpen(idle);
       await drainOutbox();
       await endedByServer(idle);
-      // L: revocation adds nothing to the wire but the disconnect itself.
-      assert.deepEqual(heard, []);
+      // L: revocation adds no privileged data to the wire (only optional auth.access.changed hint).
+      assert.deepEqual(
+        heard.filter((e) => e !== 'auth.access.changed'),
+        [],
+      );
       // I: the old credentials cannot reopen it.
       await assert.rejects(() => connect(target.accessToken), isUnauthenticated);
     });
@@ -311,7 +314,11 @@ describe('realtime revocation lifecycle (integration)', () => {
       await drainOutbox();
       await endedByServer(idle);
       await financeHint();
-      assert.deepEqual(heard, [], 'no finance or ops hint after the demotion');
+      assert.deepEqual(
+        heard.filter((e) => e !== 'auth.access.changed'),
+        [],
+        'no finance or ops hint after the demotion',
+      );
       await assert.rejects(() => connect(target.accessToken), isUnauthenticated);
     });
 
@@ -425,7 +432,11 @@ describe('realtime revocation lifecycle (integration)', () => {
       );
       await drainOutbox();
       await financeHint();
-      assert.deepEqual(heard, [], 'no financial hint once finance:read is gone');
+      assert.deepEqual(
+        heard.filter((e) => e !== 'auth.access.changed'),
+        [],
+        'no financial hint once finance:read is gone',
+      );
 
       // Permissions are not in the token: the session is still valid, the room is not.
       await stillOpen(socket);
@@ -462,7 +473,11 @@ describe('realtime revocation lifecycle (integration)', () => {
       );
       await drainOutbox();
       await opsHint();
-      assert.deepEqual(supportHeard, [], 'no ops hint once operations:read is gone');
+      assert.deepEqual(
+        supportHeard.filter((e) => e !== 'auth.access.changed'),
+        [],
+        'no ops hint once operations:read is gone',
+      );
       assert.deepEqual(adminHeard, ['dashboard.driver.status_changed'], 'admin is unaffected');
       await financeHint();
       assert.deepEqual(adminHeard.at(-1), 'dashboard.financials.changed');
@@ -482,7 +497,10 @@ describe('realtime revocation lifecycle (integration)', () => {
       await setRolePermissions(actor, slug, () => ['audit:read']);
       await drainOutbox();
       await opsHint();
-      assert.deepEqual(heard, []);
+      assert.deepEqual(
+        heard.filter((e) => e !== 'auth.access.changed'),
+        [],
+      );
       assert.equal(
         (await command(socket, 'dashboard.subscribe')).error?.code,
         'ROOM_ACCESS_DENIED',

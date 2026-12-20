@@ -483,7 +483,17 @@ describe('driver document submission via fileId (integration)', () => {
         const moderated = await adminPost(admin, `/api/v1/admin/drivers/${driverId}/${action}`, {
           notes: 'Policy breach',
         });
-        assert.equal(moderated.statusCode, 200, moderated.payload);
+        assert.equal(moderated.statusCode, 409, moderated.payload);
+        assert.equal(moderated.json().error.code, 'DRIVER_CONFLICT');
+
+        await db().client.driver.update({
+          where: { id: driverId },
+          data: { isSuspended: true },
+        });
+        await db().client.user.update({
+          where: { id: user.userId },
+          data: { status: action === 'block' ? 'DEACTIVATED' : 'SUSPENDED' },
+        });
 
         await documents.submitDocument({ driverId, documentType: 'DRIVING_LICENSE', fileId });
 

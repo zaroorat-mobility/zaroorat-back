@@ -200,6 +200,8 @@ describe('Customer route geometry & dynamic ETA streaming', () => {
     const etaSnapshot = {
       rideId: 'ride-789',
       destinationType: 'DROP' as const,
+      legType: 'DROP' as const,
+      encodedPolyline: samplePolyline,
       remainingDistanceMeters: 3200,
       remainingDurationSeconds: 420,
       providerName: 'google',
@@ -218,6 +220,8 @@ describe('Customer route geometry & dynamic ETA streaming', () => {
 
     assert.deepEqual(clientView.eta, {
       destinationType: 'DROP',
+      legType: 'DROP',
+      encodedPolyline: samplePolyline,
       remainingDistanceMeters: 3200,
       remainingDurationSeconds: 420,
       providerName: 'google',

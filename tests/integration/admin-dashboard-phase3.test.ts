@@ -439,6 +439,10 @@ describe('Admin Dashboard Phase 3 — Analytics, Live Drivers, Activity & Health
     const dId = await makeDriver(dUser.userId);
     const vTypeId = await vehicleTypeIdByCode('AUTO');
     const vId = await makeVehicle(vTypeId);
+    await db().client.vehicle.update({
+      where: { id: vId },
+      data: { createdAt: new Date(Date.now() - 7200 * 1000) }, // 2 hrs ago
+    });
 
     // 1. New Driver registration event (past)
     await db().client.driver.update({

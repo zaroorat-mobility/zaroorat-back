@@ -1498,7 +1498,7 @@ describe('admin audit remediation (integration)', () => {
       // topology.* objects that do not exist under public.
       // Append-only by design: the audit trail (20261002130100) and the money
       // ledgers (20261021120000_razorpay_payment_safeguards).
-      const appendOnly = `'admin_activity_logs', 'audit_field_changes', 'payment_ledger_entries', 'driver_commission_wallet_transactions'`;
+      const appendOnly = `'admin_activity_logs', 'audit_field_changes', 'payment_ledger_entries', 'driver_commission_wallet_transactions', 'payment_intent_events'`;
       const missing = await db().client.$queryRawUnsafe<
         Array<{ table_name: string; privilege: string }>
       >(

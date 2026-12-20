@@ -159,7 +159,7 @@ describe('driver online activation and geo safety (integration)', () => {
     assert.equal(response.statusCode, 200, response.payload);
   });
 
-  it('stores location for an unverified driver but never publishes it to the live geo index', async () => {
+  it('refuses location from an unverified driver and never publishes it to the live geo index', async () => {
     const user = await loginAs(app, '+919876680004');
     const me = await app.inject({
       method: 'POST',
@@ -169,10 +169,10 @@ describe('driver online activation and geo safety (integration)', () => {
     const driverId = me.json().data.id as string;
 
     const posted = await postLocation(user, CENTRE);
-    assert.equal(posted.statusCode, 200, posted.payload);
+    assert.equal(posted.statusCode, 403, posted.payload);
 
     const stored = await db().client.driverLocation.findUnique({ where: { driverId } });
-    assert.ok(stored, 'durable row is written unconditionally');
+    assert.equal(stored, null, 'non-operable driver location is rejected');
 
     const geo = container.resolve<GeoService>('geoService');
     const result = await geo.findNearbyDrivers({ origin: CENTRE, radiusMeters: 1000 });
@@ -202,7 +202,7 @@ describe('driver online activation and geo safety (integration)', () => {
     const driverId = await makeDriver(customer.userId, { verified: true, suspended: true });
 
     const posted = await postLocation(customer, CENTRE);
-    assert.equal(posted.statusCode, 200, posted.payload);
+    assert.equal(posted.statusCode, 403, posted.payload);
 
     const geo = container.resolve<GeoService>('geoService');
     const result = await geo.findNearbyDrivers({ origin: CENTRE, radiusMeters: 1000 });

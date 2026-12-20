@@ -90,10 +90,8 @@ function refineServiceTypeAndDrop(
     }
     return;
   }
-  if (body.dropLat === undefined) {
+  if (body.dropLat === undefined && body.dropLng === undefined) {
     ctx.addIssue({ code: 'custom', path: ['dropLat'], message: 'Required' });
-  }
-  if (body.dropLng === undefined) {
     ctx.addIssue({ code: 'custom', path: ['dropLng'], message: 'Required' });
   }
   const normalizedTripMode = body.tripMode?.toUpperCase();

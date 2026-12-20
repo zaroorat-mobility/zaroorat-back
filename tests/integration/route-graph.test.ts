@@ -30,6 +30,14 @@ const SANCTIONED_PUBLIC: ReadonlyMap<string, string> = new Map([
       'a rider or customer number is refused with 401 INVALID_CREDENTIALS.',
   ],
   [
+    'GET /api/v1/auth/admin/password-setup/verify',
+    'Pre-authentication: verifies a newly provisioned admin invite token before the user has a password. Rate limited by rateLimits.adminLogin.',
+  ],
+  [
+    'POST /api/v1/auth/admin/password-setup/complete',
+    'Pre-authentication: sets the initial password using a one-time invite token. Rate limited by rateLimits.adminLogin.',
+  ],
+  [
     'POST /api/v1/payments/webhooks/razorpay',
     'A payment gateway holds no bearer token. Authenticated by HMAC over the raw body.',
   ],
@@ -61,6 +69,15 @@ const SANCTIONED_PUBLIC: ReadonlyMap<string, string> = new Map([
     'GET /api/v1/promotions/home',
     'Home-screen banners shown before login. Not user-specific; per-user offers are the ' +
       'authenticated /promotions/available.',
+  ],
+  [
+    'GET /api/v1/promotions/banners',
+    'Same handler as GET /api/v1/promotions/home — public promotional banners shown before login.',
+  ],
+  [
+    'GET /api/v1/promotions/banners/images/:fileId',
+    'Banner images for public promotions. Serves only an active banner image ' +
+      '(PromotionService.getBannerImageReadUrl); any other file id returns 404.',
   ],
   ['GET /api/v1/vehicle-types', 'Public vehicle catalog for the pre-login fare picker.'],
   ['GET /api/v1/vehicle-types/', 'Same catalog route with a trailing slash.'],

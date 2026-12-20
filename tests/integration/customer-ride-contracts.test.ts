@@ -244,12 +244,22 @@ describe('customer ride and request normalized contracts (integration)', () => {
     const arriveRide = arriveRes.json().data;
     assert.equal(arriveRide.status, 'DRIVER_ARRIVED');
 
+    // Strip query-only live tracking telemetry (attached by RideQueryController GET snapshots).
+    const stripQueryOnly = (view: Record<string, unknown>) => {
+      const rest = { ...view };
+      delete rest.lastKnownDriverLocation;
+      delete rest.isDriverNearby;
+      delete rest.driverNearbyMeters;
+      delete rest.destinationVersion;
+      return rest;
+    };
+
     const getRes2 = await app.inject({
       method: 'GET',
       url: `/api/v1/rides/${rideId}`,
       headers: world.driver.authHeader,
     });
-    assert.deepEqual(arriveRide, getRes2.json().data);
+    assert.deepEqual(stripQueryOnly(arriveRide), stripQueryOnly(getRes2.json().data));
 
     // Driver starts ride
     const startRes = await app.inject({
@@ -270,7 +280,7 @@ describe('customer ride and request normalized contracts (integration)', () => {
       url: `/api/v1/rides/${rideId}`,
       headers: world.driver.authHeader,
     });
-    assert.deepEqual(startRide, getRes3.json().data);
+    assert.deepEqual(stripQueryOnly(startRide), stripQueryOnly(getRes3.json().data));
 
     // Place driver at drop location before completing
     await seedDriverLocation(world.driverId, TRIP.dropLat, TRIP.dropLng);
@@ -294,7 +304,7 @@ describe('customer ride and request normalized contracts (integration)', () => {
       url: `/api/v1/rides/${rideId}`,
       headers: world.driver.authHeader,
     });
-    assert.deepEqual(completeRide, getRes4.json().data);
+    assert.deepEqual(stripQueryOnly(completeRide), stripQueryOnly(getRes4.json().data));
 
     // Each side compares against its own view: the customer's carries none of the
     // driver-only fields.
@@ -356,6 +366,14 @@ describe('customer ride and request normalized contracts (integration)', () => {
       url: `/api/v1/rides/${rideId}`,
       headers: world.customer.authHeader,
     });
-    assert.deepEqual(cancelledRide, getRes.json().data);
+    const stripQueryOnly = (view: Record<string, unknown>) => {
+      const rest = { ...view };
+      delete rest.lastKnownDriverLocation;
+      delete rest.isDriverNearby;
+      delete rest.driverNearbyMeters;
+      delete rest.destinationVersion;
+      return rest;
+    };
+    assert.deepEqual(stripQueryOnly(cancelledRide), stripQueryOnly(getRes.json().data));
   });
 });

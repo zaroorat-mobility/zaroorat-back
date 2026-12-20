@@ -22,7 +22,7 @@ export class IntentController {
       idempotencyKey,
       { intentId },
       async () => {
-        const path = callerIsStaff(req) ? 'STAFF_CONFIRM' : 'VERIFY';
+        const path = callerIsStaff(req) ? 'STAFF_CONFIRM' : 'RECONCILIATION';
         const intent = await this.paymentService.intent.confirmIntent(intentId, path);
         return {
           id: intent.id,
