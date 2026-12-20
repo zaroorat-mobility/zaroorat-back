@@ -296,12 +296,21 @@ export class RideStateController {
     };
     await this.rideService.lifecycle.markDriverArrivedAtDropoff(id, driverId);
     const enriched = await this.rideRepo.findById(id);
-    const destinationVersion = enriched
-      ? await this.resolveDestinationVersionForRide(enriched.id)
-      : null;
+    const [destinationVersion, pickupVerificationMeta] = enriched
+      ? await Promise.all([
+          this.resolveDestinationVersionForRide(enriched.id),
+          readPickupVerificationMeta(this.redisService, enriched.id),
+        ])
+      : [null, null];
     reply.send({
       data: enriched
-        ? await this.presentRide(enriched, 'driver', undefined, undefined, destinationVersion)
+        ? await this.presentRide(
+            enriched,
+            'driver',
+            undefined,
+            pickupVerificationMeta,
+            destinationVersion,
+          )
         : null,
     });
   }
@@ -431,12 +440,21 @@ export class RideStateController {
     }
 
     const enriched = await this.rideRepo.findById(id);
-    const destinationVersion = enriched
-      ? await this.resolveDestinationVersionForRide(enriched.id)
-      : null;
+    const [destinationVersion, pickupVerificationMeta] = enriched
+      ? await Promise.all([
+          this.resolveDestinationVersionForRide(enriched.id),
+          readPickupVerificationMeta(this.redisService, enriched.id),
+        ])
+      : [null, null];
     reply.send({
       data: enriched
-        ? await this.presentRide(enriched, 'driver', undefined, undefined, destinationVersion)
+        ? await this.presentRide(
+            enriched,
+            'driver',
+            undefined,
+            pickupVerificationMeta,
+            destinationVersion,
+          )
         : null,
     });
   }
