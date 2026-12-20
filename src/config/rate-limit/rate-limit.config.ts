@@ -1,4 +1,14 @@
 import type { RateLimitOptions } from '../../plugins/rate-limit/rate-limit.plugin.js';
+import { numericEnv } from '../env/numeric.js';
+
+// Charge only new incident reports. Replays are free. Six slots cover two waves
+// of an initial report plus two deliberate follow-ups with the 3s mobile hold.
+// A rolling minute avoids a double burst around a fixed-window boundary.
+export const rideSosRateLimit = Object.freeze({
+  limit: numericEnv('RL_RIDE_SOS_LIMIT', 6, { min: 1, integer: true }),
+  windowSeconds: numericEnv('RL_RIDE_SOS_WINDOW', 60, { min: 1, integer: true }),
+});
+
 export const rateLimits = Object.freeze({
   otpVerify: Object.freeze<RateLimitOptions>({
     scope: 'rl:otp-verify',

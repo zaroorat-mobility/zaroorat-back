@@ -5,6 +5,7 @@ import type { FastifyInstance } from 'fastify';
 
 import { bootApp, db, loginAs, resetState } from './helpers/harness.js';
 import { grantRole } from './helpers/fixtures.js';
+import { acceptRide, bookRideRequest, rideWorld } from './helpers/ride-flow.js';
 import { hashPassword } from '../../src/modules/auth/utils/password.js';
 
 const ADMIN_PHONE = '+919876547701';
@@ -114,6 +115,52 @@ describe('admin operations safety center & incidents (integration)', () => {
       headers: regularUser.authHeader,
     });
     assert.equal(res.statusCode, 403);
+  });
+
+  it('commits concurrent retries once and makes distinct reports visible to staff', async () => {
+    const headers = await loginAdmin();
+    const world = await rideWorld(app, { customer: '+919876547703', driver: '+919876547704' });
+    const rideId = await acceptRide(
+      app,
+      world,
+      await bookRideRequest(app, world, { distanceKm: 5 }),
+    );
+    function report(key: string, authHeader = world.customer.authHeader) {
+      return app.inject({
+        method: 'POST',
+        url: `/api/v1/rides/${rideId}/sos`,
+        headers: { ...authHeader, 'idempotency-key': key },
+        payload: {},
+      });
+    }
+
+    const [one, retry] = await Promise.all([report('one'), report('one')]);
+    assert.deepEqual([one.statusCode, retry.statusCode].sort(), [200, 201]);
+    const incident = one.json().data;
+    assert.equal(incident.incidentId, retry.json().data.incidentId);
+    assert.equal(incident.notificationDeliveryConfirmed, false);
+    assert.equal((await report('followup')).statusCode, 201);
+    assert.equal((await report('one', world.driver.authHeader)).statusCode, 201);
+
+    const client = db().client;
+    assert.equal(await client.safetyIncident.count({ where: { rideId, type: 'SOS' } }), 3);
+    assert.equal(
+      await client.outboxEvent.count({
+        where: { aggregateId: rideId, eventType: 'ride.sos.triggered' },
+      }),
+      3,
+    );
+
+    const prefix = `/api/v1/admin/operations/incidents/${incident.incidentId}`;
+    assert.equal((await app.inject({ method: 'GET', url: prefix, headers })).statusCode, 200);
+    const ack = await app.inject({
+      method: 'POST',
+      url: `${prefix}/acknowledge`,
+      headers,
+      payload: {},
+    });
+    assert.equal(ack.statusCode, 200, ack.payload);
+    assert.equal((await report('one')).json().data.status, 'ACKNOWLEDGED');
   });
 
   it('lists safety incidents with filtering by status and severity', async () => {

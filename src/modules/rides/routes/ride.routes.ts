@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { container } from '@core/di';
+import { incrementCounter } from '@core/metrics';
 import { rateLimits } from '@config';
 import { RideController } from '../controllers/ride.controller.js';
 import { handleRideError } from '../schemas/error-response.js';
@@ -130,7 +131,15 @@ export async function rideRoutes(fastify: FastifyInstance): Promise<void> {
   );
   fastify.post(
     '/:id/sos',
-    { ...byId, preHandler: fastify.rateLimit(rateLimits.rideWrite) },
+    {
+      ...byId,
+      onResponse: async (_request, reply) => {
+        incrementCounter('ride_sos_http_total', { status: String(reply.statusCode) });
+        if (reply.statusCode === 401 || reply.statusCode === 403) {
+          incrementCounter('ride_sos_processing_total', { result: 'authorization_rejected' });
+        }
+      },
+    },
     (req, reply) => controller.safety.sos(req, reply),
   );
   fastify.post(

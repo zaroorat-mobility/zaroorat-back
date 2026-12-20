@@ -430,6 +430,27 @@ export class SosNotAllowedError extends RideError {
     this.name = 'SosNotAllowedError';
   }
 }
+export class SosRateLimitedError extends RideError {
+  constructor(public readonly retryAfterSeconds: number) {
+    super(
+      'SOS reporting is temporarily rate limited. Call 112 for immediate help.',
+      'SOS_RATE_LIMITED',
+      429,
+      {
+        retryAfterSec: retryAfterSeconds,
+      },
+    );
+  }
+}
+export class SosProcessingUnavailableError extends RideError {
+  constructor() {
+    super(
+      'SOS recording could not be confirmed. Call 112 for immediate help.',
+      'SOS_UNAVAILABLE',
+      503,
+    );
+  }
+}
 export class RideNotShareableError extends RideError {
   constructor(status: string) {
     super(`A ride in status ${status} cannot be shared`, 'RIDE_NOT_SHAREABLE', 409);
