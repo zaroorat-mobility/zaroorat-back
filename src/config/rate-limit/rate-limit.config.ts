@@ -14,8 +14,8 @@ export const rateLimits = Object.freeze({
   }),
   tokenRefresh: Object.freeze<RateLimitOptions>({
     scope: 'rl:token-refresh',
-    limit: Number(process.env.RL_REFRESH_LIMIT ?? 30),
-    windowSeconds: Number(process.env.RL_REFRESH_WINDOW ?? 900),
+    limit: Number(process.env.RL_REFRESH_LIMIT ?? 120),
+    windowSeconds: Number(process.env.RL_REFRESH_WINDOW ?? 300),
     keyBy: 'ip',
   }),
   fileUpload: Object.freeze<RateLimitOptions>({
@@ -81,7 +81,7 @@ export const rateLimits = Object.freeze({
   }),
   adminLogin: Object.freeze<RateLimitOptions>({
     scope: 'rl:admin-login',
-    limit: Number(process.env.RL_ADMIN_LOGIN_LIMIT ?? 10),
+    limit: Number(process.env.RL_ADMIN_LOGIN_LIMIT ?? 20),
     windowSeconds: Number(process.env.RL_ADMIN_LOGIN_WINDOW ?? 900),
     keyBy: 'ip',
   }),
