@@ -9,6 +9,7 @@ import type { FileStorageService } from '@modules/files/services/file-storage.se
 import { RedisKeys } from '@core/cache/keys.js';
 import { cashConfirmationRequired } from '@config';
 import { projectCollectionState } from '@modules/payments/services/collection/collection-state.js';
+import { evaluateWaitingChargeBreakdown } from '@modules/pricing/services/pricing.service.js';
 import { Decimal } from '../types/index.js';
 import { logger } from '@shared/logger/index.js';
 /**
@@ -122,9 +123,11 @@ type DriverInput = {
   user?: { profile?: (NameProfile & { profileImageFileId?: string | null }) | null } | null;
 };
 
+type CustomerProfileInput = NameProfile & { gender?: string | null };
+
 type CustomerInput = {
   id?: string;
-  profile?: NameProfile | null;
+  profile?: CustomerProfileInput | null;
   customerRatingAggregate?: {
     avgRating?: unknown;
     totalRatings?: number | null | undefined;
@@ -187,11 +190,13 @@ type OutstationPlanInput = {
   nightHaltAllowance?: unknown;
   freeWaitingMin?: number | null;
   waitingPerMin?: unknown;
+  waitingEnabled?: boolean | null;
+  maxWaitingCharge?: unknown;
   tollIncluded?: boolean | null;
   statePermitNote?: string | null;
 };
 
-type RideRequestInput = {
+export type RideRequestInput = {
   id?: string;
   customerId?: string;
   status?: string | null;
@@ -223,7 +228,12 @@ type RideRequestInput = {
   expiresAt?: Date | string | null;
   vehicleType?: VehicleTypeInput | null;
   stops?: RideRequestStopInput[] | null;
-  pricingRule?: { freeWaitingMin?: number | null; waitingPerMin?: unknown } | null;
+  pricingRule?: {
+    freeWaitingMin?: number | null;
+    waitingPerMin?: unknown;
+    waitingEnabled?: boolean | null;
+    maxWaitingCharge?: unknown;
+  } | null;
   pricingSnapshot?: unknown;
 };
 
@@ -268,7 +278,7 @@ type CancellationInput = {
   createdAt?: Date | string | null;
 };
 
-type RideInput = {
+export type RideInput = {
   id: string;
   rideCode?: string | null;
   requestId?: string | null;
@@ -293,6 +303,7 @@ type RideInput = {
   cancelledAt?: Date | string | null;
   actualDistanceKm?: unknown;
   actualDurationMin?: number | null;
+  waitTimeMin?: number | null;
   driverPaymentModel?: string | null;
   commissionAmount?: unknown;
   serviceType?: string | null;
@@ -391,6 +402,8 @@ export const OUTSTATION_PLAN_CLIENT_SELECT = {
   nightHaltAllowance: true,
   freeWaitingMin: true,
   waitingPerMin: true,
+  waitingEnabled: true,
+  maxWaitingCharge: true,
   tollIncluded: true,
   statePermitNote: true,
 } as const;
@@ -534,16 +547,25 @@ export function driverDisplayProfile(
   };
 }
 
+function profileGender(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function customerDisplayProfile(customer: CustomerInput | null | undefined): {
   id?: string;
-  profile: { firstName: string | null; lastName: string | null };
+  profile: { firstName: string | null; lastName: string | null; gender: string | null };
   rating: number | null;
   totalRatings: number;
 } | null {
   if (!customer) return null;
   return {
     ...(customer.id !== undefined ? { id: customer.id } : {}),
-    profile: nameFromUserProfile(customer.profile),
+    profile: {
+      ...nameFromUserProfile(customer.profile),
+      gender: profileGender(customer.profile?.gender),
+    },
     ...riderRating(customer.customerRatingAggregate),
   };
 }
@@ -617,7 +639,7 @@ export const CLIENT_RIDE_INCLUDE = {
   customer: {
     select: {
       id: true,
-      profile: { select: { firstName: true, lastName: true } },
+      profile: { select: { firstName: true, lastName: true, gender: true } },
       customerRatingAggregate: { select: { avgRating: true, totalRatings: true } },
     },
   },
@@ -651,7 +673,14 @@ export const CLIENT_RIDE_INCLUDE = {
         select: { sequence: true, lat: true, lng: true, address: true },
         orderBy: { sequence: 'asc' as const },
       },
-      pricingRule: { select: { freeWaitingMin: true, waitingPerMin: true } },
+      pricingRule: {
+        select: {
+          freeWaitingMin: true,
+          waitingPerMin: true,
+          waitingEnabled: true,
+          maxWaitingCharge: true,
+        },
+      },
       pricingSnapshot: true,
     },
   },
@@ -877,33 +906,65 @@ export function toDriverFareDto(f: FareInput | null | undefined): Record<string,
 type WaitingCardShape = {
   freeWaitingMin?: unknown;
   perWaitingMinute?: unknown;
+  waitingPerMin?: unknown;
+  waitingEnabled?: unknown;
+  maxWaitingCharge?: unknown;
 };
 
-function readWaitingPolicyFromCard(
-  rawCard: unknown,
-): { freeMinutes: number; perMinute: number } | null {
+export type NormalizedWaitingPolicy = {
+  enabled: boolean;
+  freeMinutes: number;
+  perMinute: number;
+  maxCharge: number | null;
+};
+
+export type RideWaitingStatus =
+  'NOT_STARTED' | 'FREE_WAITING' | 'PAID_WAITING' | 'NO_CHARGE' | 'STOPPED' | 'POLICY_UNAVAILABLE';
+
+export type RideWaitingSummaryView = {
+  status: RideWaitingStatus;
+  arrivedAt: Date | string | null;
+  elapsedSec: number;
+  waitingMinutes: number;
+  billableWaitingMin: number;
+  freeRemainingSec: number;
+  isPaidWaiting: boolean;
+  waitingCharge: number | null;
+  maxChargeReached: boolean;
+  baseFare: number | null;
+  estimatedTotalFare: number | null;
+  policy: NormalizedWaitingPolicy | null;
+};
+
+function readWaitingPolicyFromCard(rawCard: unknown): NormalizedWaitingPolicy | null {
   if (!rawCard || typeof rawCard !== 'object') return null;
   const card = rawCard as WaitingCardShape;
   const freeRaw = dec(card.freeWaitingMin);
-  const perMinRaw = dec(card.perWaitingMinute);
-  if (freeRaw == null && perMinRaw == null) return null;
+  const perMinRaw = dec(card.perWaitingMinute ?? card.waitingPerMin);
+  const maxRaw = dec(card.maxWaitingCharge);
+  const hasExplicitEnabled = typeof card.waitingEnabled === 'boolean';
+  if (freeRaw == null && perMinRaw == null && !hasExplicitEnabled && maxRaw == null) {
+    return null;
+  }
+  const enabled = card.waitingEnabled !== false;
   return {
+    enabled,
     freeMinutes: freeRaw != null ? Math.max(0, Math.floor(freeRaw)) : 0,
-    perMinute: perMinRaw != null ? Math.max(0, perMinRaw) : 0,
+    perMinute: enabled && perMinRaw != null ? Math.max(0, perMinRaw) : 0,
+    maxCharge: maxRaw != null && Number.isFinite(maxRaw) && maxRaw >= 0 ? maxRaw : null,
   };
 }
 
-function resolveRideWaitingPolicy(
+/**
+ * Resolves immutable ride waiting terms in precedence order:
+ * 1. Booked `pricingSnapshot` (immune to later admin tariff edits),
+ * 2. Linked `pricingRule`,
+ * 3. `outstationRatePlan`.
+ */
+export function resolveNormalizedWaitingPolicy(
   req: RideRequestInput | null | undefined,
   ride: RideInput,
-): { freeMinutes: number; perMinute: number } | null {
-  if (req?.pricingRule) {
-    return {
-      freeMinutes: req.pricingRule.freeWaitingMin ?? 0,
-      perMinute: dec(req.pricingRule.waitingPerMin) ?? 0,
-    };
-  }
-
+): NormalizedWaitingPolicy | null {
   const snap =
     req?.pricingSnapshot && typeof req.pricingSnapshot === 'object'
       ? (req.pricingSnapshot as {
@@ -927,18 +988,282 @@ function resolveRideWaitingPolicy(
     if (cardPolicy) return cardPolicy;
   }
 
+  if (req?.pricingRule) {
+    const enabled = req.pricingRule.waitingEnabled !== false;
+    const rawRate = Math.max(0, dec(req.pricingRule.waitingPerMin) ?? 0);
+    const rawMax = dec(req.pricingRule.maxWaitingCharge);
+    return {
+      enabled,
+      freeMinutes: Math.max(0, Math.floor(req.pricingRule.freeWaitingMin ?? 0)),
+      perMinute: enabled ? rawRate : 0,
+      maxCharge: rawMax != null && Number.isFinite(rawMax) && rawMax >= 0 ? rawMax : null,
+    };
+  }
+
   const outstationPlan = req?.outstationRatePlan ?? ride.outstationRatePlan ?? null;
   if (
     outstationPlan &&
-    (outstationPlan.freeWaitingMin != null || outstationPlan.waitingPerMin != null)
+    (outstationPlan.freeWaitingMin != null ||
+      outstationPlan.waitingPerMin != null ||
+      outstationPlan.waitingEnabled === false ||
+      outstationPlan.maxWaitingCharge != null)
   ) {
+    const enabled = outstationPlan.waitingEnabled !== false;
+    const rawRate = Math.max(0, dec(outstationPlan.waitingPerMin) ?? 0);
+    const rawMax = dec(outstationPlan.maxWaitingCharge);
     return {
-      freeMinutes: Math.max(0, outstationPlan.freeWaitingMin ?? 0),
-      perMinute: Math.max(0, dec(outstationPlan.waitingPerMin) ?? 0),
+      enabled,
+      freeMinutes: Math.max(0, Math.floor(outstationPlan.freeWaitingMin ?? 0)),
+      perMinute: enabled ? rawRate : 0,
+      maxCharge: rawMax != null && Number.isFinite(rawMax) && rawMax >= 0 ? rawMax : null,
     };
   }
 
   return null;
+}
+
+export function resolveRideWaitingPolicy(
+  req: RideRequestInput | null | undefined,
+  ride: RideInput,
+): { freeMinutes: number; perMinute: number } | null {
+  const normalized = resolveNormalizedWaitingPolicy(req, ride);
+  if (!normalized) return null;
+  return {
+    freeMinutes: normalized.freeMinutes,
+    perMinute: normalized.perMinute,
+  };
+}
+
+function toValidDate(raw: Date | string | null | undefined): Date | null {
+  if (raw == null) return null;
+  const parsed = raw instanceof Date ? raw : new Date(raw);
+  return Number.isFinite(parsed.getTime()) ? parsed : null;
+}
+
+/**
+ * Authoritative live & settled pickup waiting summary derived from `arrivedAt`,
+ * `startedAt`, `waitTimeMin`, `fare`, and the booked waiting policy.
+ */
+export function resolveAuthoritativeWaitingSummary(
+  req: RideRequestInput | null | undefined,
+  ride: RideInput,
+  nowMs = Date.now(),
+): RideWaitingSummaryView {
+  const policy = resolveNormalizedWaitingPolicy(req, ride);
+  const arrivedAtDate = toValidDate(ride.arrivedAt);
+  const startedAtDate = toValidDate(ride.startedAt);
+  const completedAtDate = toValidDate(ride.completedAt);
+  const cancelledAtDate = toValidDate(ride.cancelledAt);
+  const statusUpper = String(ride.status ?? '').toUpperCase();
+  const fareObj = ride.fare && typeof ride.fare === 'object' ? (ride.fare as FareInput) : null;
+
+  const quotedFare = dec(req?.quotedFare);
+  const boostAmount = dec(req?.boostAmount) ?? 0;
+  const totalOffered =
+    quotedFare != null ? Math.round((quotedFare + boostAmount) * 100) / 100 : null;
+  const fareTotal = fareObj ? dec(fareObj.totalFare) : null;
+  const persistedWaitCharge = fareObj ? dec(fareObj.waitingCharge ?? fareObj.waitingFare) : null;
+  const baseFare =
+    fareTotal != null
+      ? Math.max(0, Math.round((fareTotal - (persistedWaitCharge ?? 0)) * 100) / 100)
+      : totalOffered;
+
+  const hasStartedOrCompleted =
+    startedAtDate != null ||
+    completedAtDate != null ||
+    statusUpper === 'IN_PROGRESS' ||
+    statusUpper === 'DRIVER_AT_DROPOFF' ||
+    statusUpper === 'COMPLETED';
+
+  if (hasStartedOrCompleted) {
+    const endDate = startedAtDate ?? completedAtDate;
+    const frozenMinutes =
+      typeof ride.waitTimeMin === 'number' && Number.isFinite(ride.waitTimeMin)
+        ? Math.max(0, Math.floor(ride.waitTimeMin))
+        : arrivedAtDate && endDate && endDate.getTime() >= arrivedAtDate.getTime()
+          ? Math.max(0, Math.floor((endDate.getTime() - arrivedAtDate.getTime()) / 60_000))
+          : 0;
+    const elapsedSec =
+      arrivedAtDate && endDate && endDate.getTime() >= arrivedAtDate.getTime()
+        ? Math.floor((endDate.getTime() - arrivedAtDate.getTime()) / 1000)
+        : frozenMinutes * 60;
+    const breakdown = policy
+      ? evaluateWaitingChargeBreakdown({
+          waitingMinutes: frozenMinutes,
+          freeWaitingMin: policy.freeMinutes,
+          perWaitingMinute: policy.perMinute,
+          waitingEnabled: policy.enabled,
+          maxWaitingCharge: policy.maxCharge,
+        })
+      : null;
+    const waitingCharge =
+      persistedWaitCharge != null
+        ? persistedWaitCharge
+        : breakdown
+          ? breakdown.waitingCharge
+          : null;
+    const maxChargeReached = breakdown
+      ? breakdown.maxChargeReached
+      : Boolean(
+          policy?.maxCharge != null &&
+          policy.maxCharge > 0 &&
+          waitingCharge != null &&
+          waitingCharge >= policy.maxCharge,
+        );
+    const estimatedTotalFare =
+      fareTotal != null
+        ? fareTotal
+        : baseFare != null && waitingCharge != null
+          ? Math.round((baseFare + waitingCharge) * 100) / 100
+          : baseFare;
+    return {
+      status: 'STOPPED',
+      arrivedAt: ride.arrivedAt ?? null,
+      elapsedSec,
+      waitingMinutes: frozenMinutes,
+      billableWaitingMin:
+        breakdown?.billableWaitingMin ??
+        (policy ? Math.max(0, frozenMinutes - policy.freeMinutes) : 0),
+      freeRemainingSec: 0,
+      isPaidWaiting: false,
+      waitingCharge,
+      maxChargeReached,
+      baseFare,
+      estimatedTotalFare,
+      policy,
+    };
+  }
+
+  const isCancelled =
+    statusUpper.startsWith('CANCELLED') ||
+    statusUpper === 'NO_DRIVERS_FOUND' ||
+    cancelledAtDate != null;
+
+  if (isCancelled) {
+    const endMs = cancelledAtDate ? cancelledAtDate.getTime() : nowMs;
+    const elapsedSec =
+      arrivedAtDate && endMs >= arrivedAtDate.getTime()
+        ? Math.floor((endMs - arrivedAtDate.getTime()) / 1000)
+        : 0;
+    const waitingMinutes = Math.floor(elapsedSec / 60);
+    const breakdown =
+      policy && arrivedAtDate
+        ? evaluateWaitingChargeBreakdown({
+            waitingMinutes,
+            freeWaitingMin: policy.freeMinutes,
+            perWaitingMinute: policy.perMinute,
+            waitingEnabled: policy.enabled,
+            maxWaitingCharge: policy.maxCharge,
+          })
+        : null;
+    const waitingCharge =
+      persistedWaitCharge != null
+        ? persistedWaitCharge
+        : breakdown
+          ? breakdown.waitingCharge
+          : policy
+            ? 0
+            : null;
+    return {
+      status: arrivedAtDate ? 'STOPPED' : 'NOT_STARTED',
+      arrivedAt: ride.arrivedAt ?? null,
+      elapsedSec,
+      waitingMinutes,
+      billableWaitingMin: breakdown?.billableWaitingMin ?? 0,
+      freeRemainingSec: 0,
+      isPaidWaiting: false,
+      waitingCharge,
+      maxChargeReached: breakdown?.maxChargeReached ?? false,
+      baseFare,
+      estimatedTotalFare:
+        fareTotal ??
+        (baseFare != null && waitingCharge != null
+          ? Math.round((baseFare + waitingCharge) * 100) / 100
+          : baseFare),
+      policy,
+    };
+  }
+
+  const isWaitingAtPickup = statusUpper === 'DRIVER_ARRIVED' || arrivedAtDate != null;
+  if (isWaitingAtPickup) {
+    const elapsedSec = arrivedAtDate
+      ? Math.max(0, Math.floor((nowMs - arrivedAtDate.getTime()) / 1000))
+      : 0;
+    const waitingMinutes = Math.floor(elapsedSec / 60);
+    if (!policy) {
+      return {
+        status: 'POLICY_UNAVAILABLE',
+        arrivedAt: ride.arrivedAt ?? null,
+        elapsedSec,
+        waitingMinutes,
+        billableWaitingMin: 0,
+        freeRemainingSec: 0,
+        isPaidWaiting: false,
+        waitingCharge: null,
+        maxChargeReached: false,
+        baseFare,
+        estimatedTotalFare: baseFare,
+        policy: null,
+      };
+    }
+    if (!policy.enabled || policy.perMinute <= 0) {
+      return {
+        status: 'NO_CHARGE',
+        arrivedAt: ride.arrivedAt ?? null,
+        elapsedSec,
+        waitingMinutes,
+        billableWaitingMin: 0,
+        freeRemainingSec: 0,
+        isPaidWaiting: false,
+        waitingCharge: 0,
+        maxChargeReached: false,
+        baseFare,
+        estimatedTotalFare: baseFare,
+        policy,
+      };
+    }
+    const breakdown = evaluateWaitingChargeBreakdown({
+      waitingMinutes,
+      freeWaitingMin: policy.freeMinutes,
+      perWaitingMinute: policy.perMinute,
+      waitingEnabled: true,
+      maxWaitingCharge: policy.maxCharge,
+    });
+    const freeTotalSec = policy.freeMinutes * 60;
+    const freeRemainingSec = arrivedAtDate ? Math.max(0, freeTotalSec - elapsedSec) : freeTotalSec;
+    const isPaidWaiting = arrivedAtDate != null && elapsedSec >= freeTotalSec;
+    return {
+      status: isPaidWaiting ? 'PAID_WAITING' : 'FREE_WAITING',
+      arrivedAt: ride.arrivedAt ?? null,
+      elapsedSec,
+      waitingMinutes,
+      billableWaitingMin: breakdown.billableWaitingMin,
+      freeRemainingSec,
+      isPaidWaiting,
+      waitingCharge: breakdown.waitingCharge,
+      maxChargeReached: breakdown.maxChargeReached,
+      baseFare,
+      estimatedTotalFare:
+        baseFare != null ? Math.round((baseFare + breakdown.waitingCharge) * 100) / 100 : null,
+      policy,
+    };
+  }
+
+  return {
+    status: 'NOT_STARTED',
+    arrivedAt: ride.arrivedAt ?? null,
+    elapsedSec: 0,
+    waitingMinutes: 0,
+    billableWaitingMin: 0,
+    freeRemainingSec:
+      policy && policy.enabled && policy.perMinute > 0 ? policy.freeMinutes * 60 : 0,
+    isPaidWaiting: false,
+    waitingCharge: policy ? 0 : null,
+    maxChargeReached: false,
+    baseFare,
+    estimatedTotalFare: baseFare,
+    policy,
+  };
 }
 
 export function resolveRidePickupVerification(
@@ -1365,6 +1690,16 @@ export function toClientRideView(
     remainingStops,
     // The booked rule's waiting terms (with Rental/Outstation/snapshot fallbacks), so the apps show what completion will bill.
     waitingPolicy: resolveRideWaitingPolicy(req, ride),
+    ...(() => {
+      const waitingSummary = resolveAuthoritativeWaitingSummary(req, ride);
+      return {
+        waitTimeMin:
+          waitingSummary.status === 'STOPPED'
+            ? (ride.waitTimeMin ?? waitingSummary.waitingMinutes)
+            : null,
+        waiting: waitingSummary,
+      };
+    })(),
     pickupVerification: resolveRidePickupVerification(ride, media?.pickupVerificationMeta),
     timeline: ride.statusEvents
       ? ride.statusEvents.map((e) => ({
@@ -1640,6 +1975,7 @@ export function toClientOfferView(
     {
       firstName: string | null;
       lastName: string | null;
+      gender?: string | null;
       avgRating?: unknown;
       totalRatings?: number | null | undefined;
     }
@@ -1655,6 +1991,7 @@ export function toClientOfferView(
         profile: {
           firstName: profile?.firstName ?? null,
           lastName: profile?.lastName ?? null,
+          gender: profileGender(profile?.gender),
         },
         ...riderRating(profile),
       }

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { RideEtaService } from '../../../src/modules/location/services/ride-eta.service.js';
+import { LifecycleService } from '../../../src/modules/rides/services/lifecycle/lifecycle.service.js';
+import { RIDE_EVENT_CATALOG } from '../../../src/modules/rides/events/catalog.js';
 import { toClientRideView } from '../../../src/modules/rides/presenters/ride-client.presenter.js';
 import { RideQueryController } from '../../../src/modules/rides/controllers/ride-query.controller.js';
 import { LocationStreamService } from '../../../src/modules/realtime/location-stream.service.js';
@@ -585,5 +587,111 @@ describe('Pickup vs Drop-off leg separation & ETA invalidation contracts', () =>
     assert.equal((openRental.activeRoute as { activeTarget: unknown }).activeTarget, null);
     assert.equal((openRental.activeRoute as { available: boolean }).available, false);
     assert.equal(openRental.routePath, null);
+  });
+
+  it('keeps destinationVersion in lockstep on setMinimumDestinationVersion, prefers fresher Redis position in assertDriverNear, and emits DESTINATION_CHANGED on stop visit', async () => {
+    const { redis } = makeFakeRedis();
+    const etaService = new RideEtaService({ getDirections: async () => null } as never, redis);
+    assert.equal(await etaService.setMinimumDestinationVersion('ride-sync', 3), 3);
+    assert.equal(await etaService.resolveDestinationVersion('ride-sync'), 3);
+    assert.equal(await etaService.setMinimumDestinationVersion('ride-sync', 2), 3);
+
+    const published: Array<{ type: string; data: unknown }> = [];
+    const now = Date.now();
+    const rideRepo = {
+      async findById() {
+        return { id: 'ride-sync', customerId: 'cust-1', driverId: 'drv-1', status: 'IN_PROGRESS' };
+      },
+      async lockForUpdate() {
+        return {
+          id: 'ride-sync',
+          requestId: 'req-1',
+          customerId: 'cust-1',
+          driverId: 'drv-1',
+          status: 'ACCEPTED',
+        };
+      },
+      async updateStatusIf() {
+        return true;
+      },
+      async markStopVisited() {
+        return true;
+      },
+    };
+    const requestRepo = {
+      async findById() {
+        return { id: 'req-1', pickupLat: 12.9716, pickupLng: 77.5946 };
+      },
+    };
+    const lifecycle = new LifecycleService(
+      rideRepo as never,
+      requestRepo as never,
+      { async record() {} } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      // PG row is still outside radius from 4s ago, while Redis ephemeral fix 500ms ago is inside geofence
+      {
+        async getLocation() {
+          return {
+            latitude: 12.98,
+            longitude: 77.6,
+            accuracyMeters: 10,
+            recordedAt: new Date(now - 4_000),
+          };
+        },
+      } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {
+        async execute<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+          return fn({});
+        },
+      } as never,
+      {
+        async publish(event: { type: string; data: unknown }) {
+          published.push(event);
+        },
+      } as never,
+      { driverArrived() {} } as never,
+      redis,
+      {} as never,
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      {
+        async liveDriverPosition() {
+          return {
+            driverId: 'drv-1',
+            h3Cell: 'cell',
+            latitude: 12.97162,
+            longitude: 77.59462,
+            accuracyMeters: 8,
+            updatedAt: new Date(now - 500),
+          };
+        },
+      } as never,
+      etaService,
+    );
+
+    const arrived = await lifecycle.markDriverArrived('ride-sync', 'drv-1');
+    assert.equal(arrived.status, 'DRIVER_ARRIVED');
+
+    const visited = await lifecycle.markIntermediateStopVisited('ride-sync', 'drv-1', 1);
+    assert.equal(visited, true);
+    const stopEvent = published.find((e) => e.type === RIDE_EVENT_CATALOG.DESTINATION_CHANGED);
+    assert.ok(stopEvent);
+    assert.equal((stopEvent.data as { destinationVersion?: number }).destinationVersion, 4);
+    assert.equal(await etaService.resolveDestinationVersion('ride-sync'), 4);
   });
 });

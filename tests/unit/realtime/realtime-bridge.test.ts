@@ -214,5 +214,68 @@ describe('Outbox to socket bridge', () => {
       await world.publish('ride.accepted', { rideId: 'ride_1' });
       assert.deepEqual(world.emissions, []);
     });
+
+    it('carries resolved destinationVersion inside initialLocation on assignment events', async () => {
+      const emissions: Emission[] = [];
+      const bus = new EventBus();
+      const consumer = new RideRealtimeConsumer(
+        bus,
+        {
+          async findById() {
+            return {
+              id: 'ride_dv',
+              customerId: 'user_cust',
+              driverId: 'drv_1',
+              status: 'ACCEPTED',
+              pickupLat: 12.9716,
+              pickupLng: 77.5946,
+            };
+          },
+        } as never,
+        {
+          emitToRoom(rooms: string | string[], envelope: SocketEnvelope) {
+            emissions.push({ rooms: Array.isArray(rooms) ? rooms : [rooms], envelope });
+          },
+          async closeRideRoom() {},
+        } as never,
+        undefined,
+        undefined,
+        {
+          async liveDriverPosition() {
+            return {
+              latitude: 12.972,
+              longitude: 77.595,
+              heading: 90,
+              updatedAt: new Date(),
+            };
+          },
+        } as never,
+        undefined,
+        {
+          async resolveDestinationVersion() {
+            return 4;
+          },
+          async getEtaForLeg() {
+            return null;
+          },
+        } as never,
+      );
+      const unsub = consumer.register();
+      await bus.emit({
+        eventId: randomUUID(),
+        type: 'ride.accepted',
+        version: 1,
+        envelopeVersion: 1,
+        occurredAt: new Date().toISOString(),
+        producer: 'rides',
+        subject: { userId: null },
+        correlation: { requestId: null, sessionId: null },
+        data: { rideId: 'ride_dv', driverId: 'drv_1' },
+      });
+      unsub();
+      const initLoc = emissions[0]?.envelope.data.driverLocation as
+        { destinationVersion?: number } | undefined;
+      assert.equal(initLoc?.destinationVersion, 4);
+    });
   });
 });

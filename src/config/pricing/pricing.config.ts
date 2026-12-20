@@ -11,6 +11,8 @@ export interface PricingRateCard {
   /// environment variable — and nothing read it. Two names for one number is how
   /// an operator sets the grace period in the wrong one.
   freeWaitingMin: number;
+  waitingEnabled?: boolean;
+  maxWaitingCharge?: number | null;
   bookingFee: number;
   platformFeePct: number;
   platformFeeFlat: number;
@@ -37,6 +39,13 @@ export interface PricingConfig {
   quoteTtlSeconds: number;
 }
 
+function optionalNonNegEnv(name: string): number | null {
+  const raw = process.env[name];
+  if (raw == null || raw.trim() === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 const defaultRateCard: PricingRateCard = Object.freeze({
   baseFare: numericEnv('RIDE_BASE_FARE', 50, { min: 0 }),
   perKm: numericEnv('RIDE_RATE_PER_KM', 12, { min: 0 }),
@@ -45,6 +54,8 @@ const defaultRateCard: PricingRateCard = Object.freeze({
   // Mirrors `PricingRule.freeWaitingMin`, whose column default is also 3.
   // `RIDE_FREE_WAIT_MIN` fed the removed duplicate and now has no reader.
   freeWaitingMin: numericEnv('RIDE_FREE_WAITING_MIN', 3, { min: 0 }),
+  waitingEnabled: process.env.RIDE_WAITING_ENABLED !== 'false',
+  maxWaitingCharge: optionalNonNegEnv('RIDE_MAX_WAITING_CHARGE'),
   bookingFee: numericEnv('RIDE_BOOKING_FEE', 0, { min: 0 }),
   platformFeePct: numericEnv('RIDE_PLATFORM_FEE_PCT', 0, { min: 0, max: 100 }),
   platformFeeFlat: numericEnv('RIDE_PLATFORM_FEE', 0, { min: 0 }),

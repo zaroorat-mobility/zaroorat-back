@@ -19,6 +19,12 @@ import {
   buildEtaUpdatedPayload,
   resolveActiveNavigationTarget,
 } from '@modules/drivers/services/location/location-pipeline.util.js';
+import {
+  resolveAuthoritativeWaitingSummary,
+  resolveRideWaitingPolicy,
+  type RideInput,
+  type RideRequestInput,
+} from '../presenters/ride-client.presenter.js';
 
 /// Ride-scoped domain events, and the client event each becomes. Every one of
 /// these carries a `rideId`, so the bridge can resolve the participants from the
@@ -31,6 +37,7 @@ const RIDE_EVENTS: Record<string, { socketEvent: SocketEventName; terminal?: boo
   [RIDE_EVENT_CATALOG.DRIVER_NEARBY]: { socketEvent: SOCKET_EVENT.DRIVER_NEARBY },
   [RIDE_EVENT_CATALOG.DRIVER_ARRIVING]: { socketEvent: SOCKET_EVENT.DRIVER_ARRIVING },
   [RIDE_EVENT_CATALOG.DRIVER_ARRIVED]: { socketEvent: SOCKET_EVENT.DRIVER_ARRIVED },
+  [RIDE_EVENT_CATALOG.WAITING_PAID_STARTED]: { socketEvent: SOCKET_EVENT.WAITING_PAID_STARTED },
   [RIDE_EVENT_CATALOG.STARTED]: { socketEvent: SOCKET_EVENT.RIDE_STARTED },
   [RIDE_EVENT_CATALOG.DRIVER_AT_DROPOFF]: { socketEvent: SOCKET_EVENT.DRIVER_AT_DROPOFF },
   [RIDE_EVENT_CATALOG.DESTINATION_CHANGED]: { socketEvent: SOCKET_EVENT.DESTINATION_CHANGED },
@@ -203,6 +210,10 @@ export class RideRealtimeConsumer {
       ride.driverId
     ) {
       try {
+        const destVer =
+          this.rideEtaService && typeof this.rideEtaService.resolveDestinationVersion === 'function'
+            ? await this.rideEtaService.resolveDestinationVersion(rideId).catch(() => 1)
+            : 1;
         const livePos = this.geoService
           ? await this.geoService.liveDriverPosition(ride.driverId).catch(() => null)
           : null;
@@ -226,15 +237,11 @@ export class RideRealtimeConsumer {
                 ? Number(dbLoc.heading)
                 : null,
             legType: 'PICKUP',
-            destinationVersion: 1,
+            destinationVersion: destVer,
             recordedAt: (livePos?.updatedAt ?? dbLoc?.recordedAt ?? new Date()).toISOString(),
           };
         }
         const navTarget = resolveActiveNavigationTarget(ride as never);
-        const destVer =
-          this.rideEtaService && typeof this.rideEtaService.resolveDestinationVersion === 'function'
-            ? await this.rideEtaService.resolveDestinationVersion(rideId).catch(() => 1)
-            : 1;
         const eta = this.rideEtaService
           ? typeof this.rideEtaService.getEtaForLeg === 'function'
             ? await this.rideEtaService
@@ -278,6 +285,24 @@ export class RideRealtimeConsumer {
       }
     }
 
+    const includeWaitingMeta =
+      type === RIDE_EVENT_CATALOG.DRIVER_ARRIVED ||
+      type === RIDE_EVENT_CATALOG.STARTED ||
+      type === RIDE_EVENT_CATALOG.WAITING_PAID_STARTED;
+    const waitingMeta = includeWaitingMeta
+      ? (() => {
+          const rideViewInput = ride as unknown as RideInput;
+          const reqViewInput = (rideViewInput.request ?? null) as RideRequestInput | null;
+          return {
+            arrivedAt: rideViewInput.arrivedAt ?? envelope.data.arrivedAt ?? null,
+            startedAt: rideViewInput.startedAt ?? null,
+            waitTimeMin: rideViewInput.waitTimeMin ?? null,
+            waitingPolicy: resolveRideWaitingPolicy(reqViewInput, rideViewInput),
+            waiting: resolveAuthoritativeWaitingSummary(reqViewInput, rideViewInput),
+          };
+        })()
+      : null;
+
     this.realtimeGateway.emitToRoom(
       rooms,
       this.envelopeFor(envelope, mapping.socketEvent, {
@@ -285,6 +310,7 @@ export class RideRealtimeConsumer {
         status: ride.status,
         driverId: ride.driverId,
         customerId: ride.customerId,
+        ...(waitingMeta ? waitingMeta : {}),
         ...(ride.paymentStatus !== undefined ? { paymentStatus: ride.paymentStatus } : {}),
         ...(envelope.data.method !== undefined
           ? { method: envelope.data.method }

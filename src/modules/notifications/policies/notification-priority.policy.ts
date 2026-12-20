@@ -36,6 +36,11 @@ const EVENT_PRIORITY_MAP: Record<string, PriorityMapping> = {
     prismaPriority: 'HIGH',
     deliveryClass: 'TRANSACTIONAL',
   },
+  'ride.waiting.paid_started': {
+    bullMqPriority: 1,
+    prismaPriority: 'HIGH',
+    deliveryClass: 'TRANSACTIONAL',
+  },
   'ride.cancelled': { bullMqPriority: 1, prismaPriority: 'HIGH', deliveryClass: 'TRANSACTIONAL' },
   'sos.alert': { bullMqPriority: 1, prismaPriority: 'CRITICAL', deliveryClass: 'CRITICAL' },
 

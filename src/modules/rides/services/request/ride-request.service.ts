@@ -126,7 +126,12 @@ export interface QuoteOption {
   nearbyDriverEtaStatus?: 'ok' | 'no_drivers' | 'matrix_unavailable';
   nearbyDriversCount?: number;
   fareBreakdown: CustomerFareBreakdown;
-  waitingPolicy: { freeMinutes: number; perMinute: number };
+  waitingPolicy: {
+    freeMinutes: number;
+    perMinute: number;
+    enabled?: boolean;
+    maxCharge?: number | null;
+  };
   surge: { multiplier: number; windowId: string | null; label: string | null };
   promoApplied: boolean;
   promoDiscountAmount: number;
@@ -792,14 +797,14 @@ export class RideRequestService {
             ? outstationCard.minDailyKm * outstationCard.roundTripPerKmRate
             : outstationCard.minOneWayKm * outstationCard.oneWayPerKmRate
           : rateCard.minimumFare;
-      const optionWaitingPolicy = rentalCard
-        ? { freeMinutes: rentalCard.freeWaitingMin, perMinute: rentalCard.perWaitingMinute }
-        : outstationCard
-          ? {
-              freeMinutes: outstationCard.freeWaitingMin,
-              perMinute: outstationCard.perWaitingMinute,
-            }
-          : { freeMinutes: rateCard.freeWaitingMin, perMinute: rateCard.perWaitingMinute };
+      const activeWaitingCard = rentalCard ?? outstationCard ?? rateCard;
+      const optionWaitingEnabled = activeWaitingCard.waitingEnabled !== false;
+      const optionWaitingPolicy = {
+        freeMinutes: activeWaitingCard.freeWaitingMin,
+        perMinute: optionWaitingEnabled ? activeWaitingCard.perWaitingMinute : 0,
+        enabled: optionWaitingEnabled,
+        maxCharge: activeWaitingCard.maxWaitingCharge ?? null,
+      };
       options.push({
         vehicleTypeId: vehicleType.id,
         vehicleTypeCode: view.code,
@@ -2251,9 +2256,12 @@ export class RideRequestService {
       );
       return quote;
     });
-    const destinationVersion = this.rideEtaService
-      ? await this.rideEtaService.bumpDestinationVersion(rideId)
-      : plannedVersion;
+    const destinationVersion =
+      this.rideEtaService && typeof this.rideEtaService.setMinimumDestinationVersion === 'function'
+        ? await this.rideEtaService.setMinimumDestinationVersion(rideId, plannedVersion)
+        : this.rideEtaService
+          ? await this.rideEtaService.bumpDestinationVersion(rideId)
+          : plannedVersion;
     return { ...confirmed, destinationVersion } as DestinationQuote & {
       destinationVersion: number;
     };

@@ -163,7 +163,7 @@ export class RideStateController {
         : await Promise.all([
             this.db.client.userProfile.findMany({
               where: { userId: { in: customerIds } },
-              select: { userId: true, firstName: true, lastName: true },
+              select: { userId: true, firstName: true, lastName: true, gender: true },
             }),
             this.db.client.customerRatingAggregate.findMany({
               where: { userId: { in: customerIds } },
@@ -177,6 +177,7 @@ export class RideStateController {
         {
           firstName: p.firstName,
           lastName: p.lastName,
+          gender: p.gender ?? null,
           avgRating: ratingByUser.get(p.userId)?.avgRating,
           totalRatings: ratingByUser.get(p.userId)?.totalRatings,
         },

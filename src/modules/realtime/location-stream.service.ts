@@ -298,9 +298,10 @@ export class LocationStreamService {
       }
     }
 
+    let arrivalTransitioned = false;
     if (this.arrivalDetectionService) {
       try {
-        await this.arrivalDetectionService.evaluateFix(
+        const evalResult = await this.arrivalDetectionService.evaluateFix(
           {
             driverId,
             latitude: frame.latitude,
@@ -312,8 +313,34 @@ export class LocationStreamService {
           },
           now,
         );
+        arrivalTransitioned = Boolean(evalResult?.transitioned);
       } catch (_err) {
         // Handled silently
+      }
+    }
+
+    let effectiveRide = activeRide;
+    let effectiveLegType = legType;
+    let effectiveNavTarget = navTarget;
+    if (arrivalTransitioned) {
+      try {
+        const postRaw = (await this.rideRepository.findActiveByDriver(driverId)) as
+          (ActiveDriverRideLike & { mapProvider?: string | null }) | null;
+        effectiveRide =
+          postRaw &&
+          LIVE_TRACKING_RIDE_STATUSES.has(postRaw.status) &&
+          (postRaw.driverId == null || postRaw.driverId === driverId)
+            ? postRaw
+            : null;
+        effectiveLegType = effectiveRide
+          ? resolveTrackingLegForRideStatus(effectiveRide.status)
+          : null;
+        effectiveNavTarget = effectiveRide ? resolveActiveNavigationTarget(effectiveRide) : null;
+        if (!effectiveNavTarget) {
+          etaEnvelope = undefined;
+        }
+      } catch {
+        // Keep previously resolved activeRide metadata if re-fetch fails.
       }
     }
 
@@ -359,13 +386,13 @@ export class LocationStreamService {
     return {
       persisted: shouldPersist,
       duplicate: false,
-      targetRideId: activeRide?.id ?? null,
+      targetRideId: effectiveRide?.id ?? null,
       ...(etaEnvelope ? { etaEnvelope } : {}),
       envelope: socketEnvelope(
         fixId,
         SOCKET_EVENT.DRIVER_LOCATION,
         buildDriverLocationPayload({
-          rideId: activeRide?.id ?? null,
+          rideId: effectiveRide?.id ?? null,
           driverId,
           fixId,
           trackingSessionId: frame.trackingSessionId ?? null,
@@ -376,18 +403,18 @@ export class LocationStreamService {
           bearing: frame.bearing ?? null,
           speedKmh: frame.speedKmh ?? null,
           accuracyMeters: frame.accuracyMeters ?? null,
-          legType,
+          legType: effectiveLegType,
           destinationVersion,
           navRemainingMeters:
-            navTarget &&
+            effectiveNavTarget &&
             destinationVersion != null &&
-            extractValidNavProgress(frame, navTarget.legType, destinationVersion)
+            extractValidNavProgress(frame, effectiveNavTarget.legType, destinationVersion)
               ? (frame.navRemainingMeters ?? null)
               : null,
           navRemainingSeconds:
-            navTarget &&
+            effectiveNavTarget &&
             destinationVersion != null &&
-            extractValidNavProgress(frame, navTarget.legType, destinationVersion)
+            extractValidNavProgress(frame, effectiveNavTarget.legType, destinationVersion)
               ? (frame.navRemainingSeconds ?? null)
               : null,
           ...(nearbyState

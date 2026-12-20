@@ -12,6 +12,7 @@ import {
   markDriverOnline,
 } from './helpers/fixtures.js';
 import { container } from '../../src/core/di.js';
+import { RIDE_BOOST_AMOUNTS } from '../../src/modules/rides/constants/ride.constants.js';
 import type { RequestExpiryJob } from '../../src/modules/rides/jobs/request-expiry.job.js';
 import type { RideDispatchRepository } from '../../src/modules/rides/repositories/ride-dispatch.repository.js';
 import type { DispatchTimeoutJob } from '../../src/modules/rides/jobs/dispatch-timeout.job.js';
@@ -222,5 +223,68 @@ describe('request boost, expiry, and counter semantics (integration)', () => {
     });
     assert.equal(byIdRes.statusCode, 200);
     assert.equal(byIdRes.json().data.status, 'EXPIRED');
+  });
+
+  it('accepts boostAmount 10 on create and boost, and aligns ride_requests_boost_amount_check with RIDE_BOOST_AMOUNTS', async () => {
+    const world = await rideWorld(app, {
+      customer: '+919876540209',
+      driver: '+919876540210',
+    });
+
+    // 1. Initial booking directly with +10 from base ("Set your offer" -> Find Auto)
+    const createWithTen = await app.inject({
+      method: 'POST',
+      url: '/api/v1/rides/requests',
+      headers: world.customer.authHeader,
+      payload: { vehicleTypeId: world.vehicleTypeId, ...TRIP, boostAmount: 10 },
+    });
+    assert.equal(createWithTen.statusCode, 200, createWithTen.payload);
+    const createdTenData = createWithTen.json().data;
+    assert.equal(createdTenData.boostAmount, 10);
+    assert.equal(createdTenData.totalOffered, createdTenData.quotedFare + 10);
+
+    const cancelTen = await app.inject({
+      method: 'POST',
+      url: `/api/v1/rides/requests/${createdTenData.id}/cancel`,
+      headers: world.customer.authHeader,
+    });
+    assert.equal(cancelTen.statusCode, 200, cancelTen.payload);
+
+    // 2. Booking at Base (0) then boosting across every allowed RIDE_BOOST_AMOUNTS step (starting at +10)
+    const createBase = await app.inject({
+      method: 'POST',
+      url: '/api/v1/rides/requests',
+      headers: world.customer.authHeader,
+      payload: { vehicleTypeId: world.vehicleTypeId, ...TRIP, boostAmount: 0 },
+    });
+    assert.equal(createBase.statusCode, 200, createBase.payload);
+    const requestId = createBase.json().data.id as string;
+
+    for (const amount of RIDE_BOOST_AMOUNTS) {
+      const boostRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/rides/requests/${requestId}/boost`,
+        headers: world.customer.authHeader,
+        payload: { boostAmount: amount },
+      });
+      assert.equal(
+        boostRes.statusCode,
+        200,
+        `Expected boostAmount=${amount} to succeed: ${boostRes.payload}`,
+      );
+      assert.equal(boostRes.json().data.boostAmount, amount);
+    }
+
+    // 3. DB CHECK constraint still rejects disallowed values like -10 and 15
+    for (const disallowed of [-10, 15]) {
+      await assert.rejects(
+        db().client.$executeRaw`
+          UPDATE "ride_requests"
+          SET "boost_amount" = ${disallowed}
+          WHERE "id" = ${requestId}::uuid
+        `,
+        /ride_requests_boost_amount_check|23514/,
+      );
+    }
   });
 });

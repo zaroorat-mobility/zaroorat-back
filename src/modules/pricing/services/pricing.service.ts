@@ -84,7 +84,90 @@ export type RateCardSource = Pick<
   | 'taxRatePct'
   | 'commissionRatePct'
   | 'minimumFare'
-> & { freeWaitingMin: number | null };
+> & {
+  freeWaitingMin: number | null;
+  waitingEnabled?: unknown;
+  maxWaitingCharge?: unknown;
+};
+
+export interface WaitingChargeBreakdown {
+  enabled: boolean;
+  freeWaitingMin: number;
+  perWaitingMinute: number;
+  maxWaitingCharge: number | null;
+  waitingMinutes: number;
+  billableWaitingMin: number;
+  waitingCharge: number;
+  maxChargeReached: boolean;
+}
+
+export function evaluateWaitingChargeBreakdown(input: {
+  waitingMinutes: number;
+  freeWaitingMin: number;
+  perWaitingMinute: number;
+  waitingEnabled?: boolean | undefined;
+  maxWaitingCharge?: number | null | undefined;
+}): WaitingChargeBreakdown {
+  const safeWaitingMin = Math.max(
+    0,
+    Math.floor(Number.isFinite(input.waitingMinutes) ? input.waitingMinutes : 0),
+  );
+  const safeFreeMin = Math.max(
+    0,
+    Math.floor(Number.isFinite(input.freeWaitingMin) ? input.freeWaitingMin : 0),
+  );
+  const safeRate = Number.isFinite(input.perWaitingMinute)
+    ? Math.max(0, input.perWaitingMinute)
+    : 0;
+  const enabled = input.waitingEnabled !== false;
+  const maxWaitingCharge =
+    input.maxWaitingCharge != null &&
+    Number.isFinite(input.maxWaitingCharge) &&
+    input.maxWaitingCharge >= 0
+      ? toPaise(D(input.maxWaitingCharge)).toNumber()
+      : null;
+
+  if (!enabled || !(safeRate > 0)) {
+    return {
+      enabled,
+      freeWaitingMin: safeFreeMin,
+      perWaitingMinute: enabled ? safeRate : 0,
+      maxWaitingCharge,
+      waitingMinutes: safeWaitingMin,
+      billableWaitingMin: 0,
+      waitingCharge: 0,
+      maxChargeReached: false,
+    };
+  }
+
+  const billableWaitingMin = Math.max(0, safeWaitingMin - safeFreeMin);
+  const rawCharge = toPaise(D(billableWaitingMin).times(safeRate));
+  if (maxWaitingCharge !== null) {
+    const capDecimal = toPaise(D(maxWaitingCharge));
+    const capped = Prisma.Decimal.min(rawCharge, capDecimal);
+    return {
+      enabled: true,
+      freeWaitingMin: safeFreeMin,
+      perWaitingMinute: safeRate,
+      maxWaitingCharge,
+      waitingMinutes: safeWaitingMin,
+      billableWaitingMin,
+      waitingCharge: capped.toNumber(),
+      maxChargeReached: billableWaitingMin > 0 && capDecimal.gt(ZERO) && rawCharge.gte(capDecimal),
+    };
+  }
+
+  return {
+    enabled: true,
+    freeWaitingMin: safeFreeMin,
+    perWaitingMinute: safeRate,
+    maxWaitingCharge: null,
+    waitingMinutes: safeWaitingMin,
+    billableWaitingMin,
+    waitingCharge: rawCharge.toNumber(),
+    maxChargeReached: false,
+  };
+}
 
 export class PricingService {
   constructor(
@@ -118,6 +201,8 @@ export class PricingService {
       nightHaltAllowance: decimal(plan.nightHaltAllowance) ?? 0,
       freeWaitingMin: plan.freeWaitingMin ?? 15,
       perWaitingMinute: decimal(plan.waitingPerMin) ?? 0,
+      waitingEnabled: plan.waitingEnabled !== false,
+      maxWaitingCharge: decimal(plan.maxWaitingCharge) ?? null,
       bookingFee: decimal(plan.bookingFee) ?? 0,
       platformFeePct: decimal(plan.platformFeePct) ?? fallback.platformFeePct,
       platformFeeFlat: decimal(plan.platformFeeFlat) ?? fallback.platformFeeFlat,
@@ -180,6 +265,8 @@ export class PricingService {
       nightHaltAllowance: oc.nightHaltAllowance,
       freeWaitingMin: oc.freeWaitingMin,
       perWaitingMinute: oc.perWaitingMinute,
+      waitingEnabled: oc.waitingEnabled !== false,
+      maxWaitingCharge: decimal(oc.maxWaitingCharge) ?? null,
       bookingFee: oc.bookingFee,
       platformFeePct: oc.platformFeePct,
       platformFeeFlat: oc.platformFeeFlat,
@@ -359,8 +446,14 @@ export class PricingService {
       : ZERO;
     const timeFare = toPaise(driverAllowance.plus(nightHaltAllowance));
 
-    const billableWaitingMin = Math.max(0, (params.waitingMinutes ?? 0) - card.freeWaitingMin);
-    const waitingCharge = toPaise(D(billableWaitingMin).times(card.perWaitingMinute));
+    const outstationWaitingBreakdown = evaluateWaitingChargeBreakdown({
+      waitingMinutes: params.waitingMinutes ?? 0,
+      freeWaitingMin: card.freeWaitingMin,
+      perWaitingMinute: card.perWaitingMinute,
+      waitingEnabled: card.waitingEnabled,
+      maxWaitingCharge: card.maxWaitingCharge,
+    });
+    const waitingCharge = toPaise(D(outstationWaitingBreakdown.waitingCharge));
     const bookingFee = toPaise(D(card.bookingFee));
 
     const surgeableSubtotal = toPaise(baseFare.plus(distanceFare));
@@ -436,6 +529,8 @@ export class PricingService {
       extraMinuteRate: decimal(fare.extraMinuteRate) ?? fallback.perMinute,
       freeWaitingMin: fare.freeWaitingMin ?? fallback.freeWaitingMin,
       perWaitingMinute: decimal(fare.waitingPerMin) ?? fallback.perWaitingMinute,
+      waitingEnabled: fare.waitingEnabled !== false,
+      maxWaitingCharge: decimal(fare.maxWaitingCharge) ?? fallback.maxWaitingCharge ?? null,
       bookingFee: decimal(fare.bookingFee) ?? fallback.bookingFee,
       platformFeePct: decimal(fare.platformFeePct) ?? fallback.platformFeePct,
       platformFeeFlat: decimal(fare.platformFeeFlat) ?? fallback.platformFeeFlat,
@@ -483,6 +578,8 @@ export class PricingService {
       extraMinuteRate: rc.extraMinuteRate,
       freeWaitingMin: rc.freeWaitingMin,
       perWaitingMinute: rc.perWaitingMinute,
+      waitingEnabled: rc.waitingEnabled !== false,
+      maxWaitingCharge: decimal(rc.maxWaitingCharge) ?? null,
       bookingFee: rc.bookingFee,
       platformFeePct: rc.platformFeePct,
       platformFeeFlat: rc.platformFeeFlat,
@@ -555,11 +652,14 @@ export class PricingService {
     const packageBaseFare = toPaise(D(rentalCard.packageBaseFare));
     const distanceFare = toPaise(extraKmDecimal.times(rentalCard.extraKmRate));
     const timeFare = toPaise(D(extraMinutes).times(rentalCard.extraMinuteRate));
-    const billableWaitingMin = Math.max(
-      0,
-      (params.waitingMinutes ?? 0) - rentalCard.freeWaitingMin,
-    );
-    const waitingCharge = toPaise(D(billableWaitingMin).times(rentalCard.perWaitingMinute));
+    const rentalWaitingBreakdown = evaluateWaitingChargeBreakdown({
+      waitingMinutes: params.waitingMinutes ?? 0,
+      freeWaitingMin: rentalCard.freeWaitingMin,
+      perWaitingMinute: rentalCard.perWaitingMinute,
+      waitingEnabled: rentalCard.waitingEnabled,
+      maxWaitingCharge: rentalCard.maxWaitingCharge,
+    });
+    const waitingCharge = toPaise(D(rentalWaitingBreakdown.waitingCharge));
     const bookingFee = toPaise(D(rentalCard.bookingFee));
 
     const surgeableSubtotal = toPaise(packageBaseFare.plus(distanceFare).plus(timeFare));
@@ -651,6 +751,8 @@ export class PricingService {
       // it maps into had no field for it, so the grace period an operator set was
       // dropped between the rule and the price.
       freeWaitingMin: rule.freeWaitingMin ?? fallback.freeWaitingMin,
+      waitingEnabled: rule.waitingEnabled !== false,
+      maxWaitingCharge: decimal(rule.maxWaitingCharge) ?? fallback.maxWaitingCharge ?? null,
       bookingFee: decimal(rule.bookingFee) ?? fallback.bookingFee,
       platformFeePct: decimal(rule.platformFeePct) ?? fallback.platformFeePct,
       /// FR-009. The environment default applies only where the rule is silent.
@@ -751,6 +853,8 @@ export class PricingService {
       perMinute: rc.perMinute,
       perWaitingMinute: rc.perWaitingMinute,
       freeWaitingMin: rc.freeWaitingMin,
+      waitingEnabled: rc.waitingEnabled !== false,
+      maxWaitingCharge: decimal(rc.maxWaitingCharge) ?? null,
       bookingFee: rc.bookingFee,
       platformFeePct: rc.platformFeePct,
       platformFeeFlat: rc.platformFeeFlat,
@@ -840,8 +944,14 @@ export class PricingService {
 
     const distanceFare = toPaise(D(billableDistanceKm).times(card.perKm));
     const timeFare = toPaise(D(billableDurationMin).times(card.perMinute));
-    const billableWaitingMin = Math.max(0, (params.waitingMinutes ?? 0) - card.freeWaitingMin);
-    const waitingCharge = toPaise(D(billableWaitingMin).times(card.perWaitingMinute));
+    const dailyWaitingBreakdown = evaluateWaitingChargeBreakdown({
+      waitingMinutes: params.waitingMinutes ?? 0,
+      freeWaitingMin: card.freeWaitingMin,
+      perWaitingMinute: card.perWaitingMinute,
+      waitingEnabled: card.waitingEnabled,
+      maxWaitingCharge: card.maxWaitingCharge,
+    });
+    const waitingCharge = toPaise(D(dailyWaitingBreakdown.waitingCharge));
     const bookingFee = toPaise(D(card.bookingFee));
 
     /// Phase 2.2 (D-08): Surge applies strictly to ride movement charges

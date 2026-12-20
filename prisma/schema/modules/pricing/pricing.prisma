@@ -16,6 +16,8 @@ model PricingRule {
   perMinuteRate     Decimal          @map("per_minute_rate") @db.Decimal(10, 2)
   freeWaitingMin    Int              @default(3) @map("free_waiting_min") @db.SmallInt
   waitingPerMin     Decimal          @default(0) @map("waiting_per_min") @db.Decimal(10, 2)
+  waitingEnabled    Boolean          @default(true) @map("waiting_enabled")
+  maxWaitingCharge  Decimal?         @map("max_waiting_charge") @db.Decimal(10, 2)
   bookingFee        Decimal          @default(0) @map("booking_fee") @db.Decimal(10, 2)
   platformFeePct    Decimal          @default(0) @map("platform_fee_pct") @db.Decimal(5, 2)
   /// FR-009. Null means "this rule says nothing about a flat fee" — the
@@ -552,6 +554,8 @@ model RentalPackageFare {
   extraMinuteRate   Decimal  @map("extra_minute_rate") @db.Decimal(10, 2)
   freeWaitingMin    Int      @default(5) @map("free_waiting_min") @db.SmallInt
   waitingPerMin     Decimal  @default(0) @map("waiting_per_min") @db.Decimal(10, 2)
+  waitingEnabled    Boolean  @default(true) @map("waiting_enabled")
+  maxWaitingCharge  Decimal? @map("max_waiting_charge") @db.Decimal(10, 2)
   bookingFee        Decimal  @default(0) @map("booking_fee") @db.Decimal(10, 2)
   platformFeePct    Decimal  @default(0) @map("platform_fee_pct") @db.Decimal(5, 2)
   platformFeeFlat   Decimal? @map("platform_fee_flat") @db.Decimal(10, 2)
@@ -597,6 +601,8 @@ model OutstationRatePlan {
   nightHaltAllowance    Decimal  @default(250) @map("night_halt_allowance") @db.Decimal(10, 2)
   freeWaitingMin        Int      @default(15) @map("free_waiting_min") @db.SmallInt
   waitingPerMin         Decimal  @default(2) @map("waiting_per_min") @db.Decimal(10, 2)
+  waitingEnabled        Boolean  @default(true) @map("waiting_enabled")
+  maxWaitingCharge      Decimal? @map("max_waiting_charge") @db.Decimal(10, 2)
   bookingFee            Decimal  @default(0) @map("booking_fee") @db.Decimal(10, 2)
   platformFeePct        Decimal  @default(0) @map("platform_fee_pct") @db.Decimal(5, 2)
   platformFeeFlat       Decimal? @map("platform_fee_flat") @db.Decimal(10, 2)

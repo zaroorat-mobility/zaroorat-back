@@ -175,6 +175,30 @@ export class RideEtaService {
     return resolved;
   }
 
+  /// Advances cached & Redis destinationVersion to at least `minimumVersion`
+  /// so outbox events carrying a pre-committed `plannedVersion` stay in lockstep
+  /// with ETA cache invalidation across instances.
+  async setMinimumDestinationVersion(rideId: string, minimumVersion: number): Promise<number> {
+    const target = Number.isInteger(minimumVersion) && minimumVersion >= 1 ? minimumVersion : 1;
+    const current = await this.resolveDestinationVersion(rideId);
+    const resolved = Math.max(current, target);
+    if (this.redisService?.provider?.client) {
+      try {
+        await this.redisService.provider.client.set(
+          `ride:dest_version:${rideId}`,
+          String(resolved),
+          'EX',
+          DESTINATION_VERSION_TTL_SECONDS,
+        );
+      } catch {
+        // Fallback to local map when Redis is unavailable.
+      }
+    }
+    this.destinationVersions.set(rideId, resolved);
+    await this.invalidateRide(rideId);
+    return resolved;
+  }
+
   async resolveEtaEpoch(rideId: string): Promise<number> {
     const local = this.etaEpochs.get(rideId) ?? 0;
     const client = this.redisService?.provider?.client;

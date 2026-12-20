@@ -40,5 +40,6 @@ export const RedisKeys = {
   rideEtaEpoch: (rideId: string): string => `ride:eta:epoch:${rideId}`,
   rideEtaSnapshot: (rideId: string): string => `ride:eta:snapshot:${rideId}`,
   ridePickupVerification: (rideId: string): string => `ride:pickup-verification:${rideId}`,
+  rideWaitingPaidNotified: (rideId: string): string => `ride:waiting:paid-notified:${rideId}`,
 } as const;
 export type RedisKeys = typeof RedisKeys;

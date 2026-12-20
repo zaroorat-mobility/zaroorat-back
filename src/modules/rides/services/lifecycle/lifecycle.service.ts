@@ -62,8 +62,16 @@ import {
 } from '@modules/drivers/services/location/location-pipeline.util.js';
 import {
   readPickupVerificationMeta,
+  resolveNormalizedWaitingPolicy,
   writePickupVerificationMeta,
+  type RideInput,
+  type RideRequestInput,
 } from '../../presenters/ride-client.presenter.js';
+import {
+  JOB_NAMES,
+  raceWithTimeout,
+  ridesMaintenanceQueue,
+} from '../../../../jobs/queues/index.js';
 import {
   NEW_RIDE_PAYMENT_METHODS,
   type NewRidePaymentMethod,
@@ -321,41 +329,60 @@ export class LifecycleService {
       // No coordinates on the request — cannot enforce; allow through.
       return null;
     }
-    const location = await this.driverLocationRepository.getLocation(driverId);
-    if (!location || location.latitude == null || location.longitude == null) {
+    const [dbLocation, livePos] = await Promise.all([
+      this.driverLocationRepository.getLocation(driverId),
+      this.geoService && typeof this.geoService.liveDriverPosition === 'function'
+        ? this.geoService.liveDriverPosition(driverId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const useLivePos =
+      livePos != null &&
+      Number.isFinite(livePos.latitude) &&
+      Number.isFinite(livePos.longitude) &&
+      (!dbLocation ||
+        dbLocation.recordedAt == null ||
+        livePos.updatedAt.getTime() > dbLocation.recordedAt.getTime());
+    const chosenLat = useLivePos
+      ? livePos.latitude
+      : dbLocation?.latitude != null
+        ? Number(dbLocation.latitude)
+        : null;
+    const chosenLng = useLivePos
+      ? livePos.longitude
+      : dbLocation?.longitude != null
+        ? Number(dbLocation.longitude)
+        : null;
+    const chosenRecordedAt = useLivePos ? livePos.updatedAt : dbLocation?.recordedAt;
+    if (chosenLat == null || chosenLng == null || !chosenRecordedAt) {
       throw new DriverNotAtLocationError(target, requiredMeters + 1, requiredMeters);
     }
     // A fix near the target says nothing about now if it is old, or if its own
     // uncertainty exceeds the configured precision ceiling.
-    const ageMs = Date.now() - location.recordedAt.getTime();
+    const ageMs = Date.now() - chosenRecordedAt.getTime();
     if (ageMs > maxFixAgeMs) {
       throw new DriverLocationNotTrustedError(target, 'stale', {
         ageSeconds: Math.round(ageMs / 1000),
         requiredMeters,
       });
     }
-    if ((location as { isMockLocation?: boolean }).isMockLocation === true) {
+    if (!useLivePos && (dbLocation as { isMockLocation?: boolean }).isMockLocation === true) {
       throw new DriverLocationNotTrustedError(target, 'mock', {
         requiredMeters,
       });
     }
-    const accuracyMeters = location.accuracyMeters != null ? Number(location.accuracyMeters) : null;
+    const rawAccuracy = useLivePos ? livePos.accuracyMeters : dbLocation?.accuracyMeters;
+    const accuracyMeters = rawAccuracy != null ? Number(rawAccuracy) : null;
     if (accuracyMeters != null && accuracyMeters > maxAccuracyMeters) {
       throw new DriverLocationNotTrustedError(target, 'imprecise', {
         accuracyMeters,
         requiredMeters: maxAccuracyMeters,
       });
     }
-    const distanceMeters = haversineMeters(
-      Number(location.latitude),
-      Number(location.longitude),
-      Number(lat),
-      Number(lng),
-    );
+    const distanceMeters = haversineMeters(chosenLat, chosenLng, Number(lat), Number(lng));
     if (distanceMeters > requiredMeters) {
       throw new DriverNotAtLocationError(target, distanceMeters, requiredMeters);
     }
-    return { distanceMeters, accuracyMeters, recordedAt: location.recordedAt };
+    return { distanceMeters, accuracyMeters, recordedAt: chosenRecordedAt };
   }
   private async assertDriverNearDropOrRoundTrip(
     driverId: string,
@@ -970,12 +997,18 @@ export class LifecycleService {
         accuracyMeters: number | null;
         recordedAt: Date;
       } | null;
+      waitingPolicyFromReq?: ReturnType<typeof resolveNormalizedWaitingPolicy>;
     }>(async (tx) => {
       // A retried arrival (lost response, double tap) after the first succeeded
       // answers with the arrived ride rather than a transition error, recording nothing twice.
       const current = await this.rideRepo.lockForUpdate(rideId, tx);
       if (current?.status === 'DRIVER_ARRIVED' && current.driverId === driverId) {
-        return { arrived: current, idempotent: true, arrivalMeasurement: null };
+        return {
+          arrived: current,
+          idempotent: true,
+          arrivalMeasurement: null,
+          waitingPolicyFromReq: null,
+        };
       }
       const ride = await this.lockAndValidate(
         rideId,
@@ -1054,9 +1087,13 @@ export class LifecycleService {
         arrived: { ...ride, status: 'DRIVER_ARRIVED' as RideStatus, arrivedAt },
         idempotent: false,
         arrivalMeasurement,
+        waitingPolicyFromReq: resolveNormalizedWaitingPolicy(
+          request as unknown as RideRequestInput | null,
+          { ...ride, arrivedAt } as unknown as RideInput,
+        ),
       };
     });
-    const { arrived, idempotent, arrivalMeasurement } = result;
+    const { arrived, idempotent, arrivalMeasurement, waitingPolicyFromReq } = result;
     await this.invalidateEtaCache(rideId, 'DRIVER_ARRIVED');
     if (!idempotent) {
       await writePickupVerificationMeta(
@@ -1078,8 +1115,55 @@ export class LifecycleService {
               arrivalCheckedAt: arrived.arrivedAt?.toISOString() ?? new Date().toISOString(),
             },
       );
+      void this.schedulePaidWaitingCheck(arrived, waitingPolicyFromReq);
     }
     return arrived;
+  }
+
+  /// Non-blocking BullMQ one-shot schedule at `arrivedAt + freeWaitingMin * 60_000`
+  /// so the customer is notified immediately when paid waiting begins. Skips opening
+  /// idle BullMQ connections in unit tests unless Redis is actively ready; minute-level
+  /// maintenance cron catches any missed arrivals as fallback.
+  private async schedulePaidWaitingCheck(
+    arrived: Ride,
+    policyFromReq?: ReturnType<typeof resolveNormalizedWaitingPolicy> | null,
+  ): Promise<void> {
+    try {
+      if (this.redisService?.provider?.client?.status !== 'ready' || !arrived.arrivedAt) {
+        return;
+      }
+      let policy = policyFromReq ?? null;
+      if (!policy && typeof this.rideRepo?.findById === 'function') {
+        const fullRide = await this.rideRepo.findById(arrived.id);
+        if (fullRide) {
+          const rInput = fullRide as unknown as RideInput;
+          policy = resolveNormalizedWaitingPolicy(rInput.request ?? null, rInput);
+        }
+      }
+      if (!policy?.enabled || policy.perMinute <= 0) {
+        return;
+      }
+      const fireAtMs = arrived.arrivedAt.getTime() + policy.freeMinutes * 60_000;
+      const delay = Math.max(0, fireAtMs - Date.now());
+      await raceWithTimeout(
+        ridesMaintenanceQueue().add(
+          JOB_NAMES.WAITING_PAID_NOTIFICATION,
+          { rideId: arrived.id },
+          {
+            delay,
+            jobId: `waiting-paid-${arrived.id}`,
+            removeOnComplete: true,
+            removeOnFail: { age: 3600 },
+          },
+        ),
+        500,
+      );
+    } catch (err) {
+      logger.warn(
+        { err, rideId: arrived.id },
+        '[rides] failed to schedule delayed paid-waiting notification check',
+      );
+    }
   }
 
   /// Non-blocking pickup zone check captured only after PIN verification commits `IN_PROGRESS`.
@@ -1278,9 +1362,42 @@ export class LifecycleService {
     if (ride.status !== 'IN_PROGRESS') {
       throw new InvalidRideStateTransitionError(ride.status, 'IN_PROGRESS');
     }
-    const updated = await this.rideRepo.markStopVisited(rideId, sequence, new Date());
+    const currentDestVersion =
+      this.rideEtaService && typeof this.rideEtaService.resolveDestinationVersion === 'function'
+        ? await this.rideEtaService.resolveDestinationVersion(rideId).catch(() => 1)
+        : 1;
+    const nextDestVersion = currentDestVersion + 1;
+    const visitedAt = new Date();
+    const runVisit = async (tx?: TransactionClient): Promise<boolean> => {
+      const updated = await this.rideRepo.markStopVisited(rideId, sequence, visitedAt, tx);
+      if (updated && this.eventPublisher && typeof this.eventPublisher.publish === 'function') {
+        await this.eventPublisher.publish(
+          rideEvent(RIDE_EVENT_CATALOG.DESTINATION_CHANGED, rideId, {
+            rideId,
+            customerId: ride.customerId,
+            driverId,
+            destinationVersion: nextDestVersion,
+            reason: 'STOP_VISITED',
+            stopSequence: sequence,
+          }),
+          tx as TransactionClient,
+        );
+      }
+      return updated;
+    };
+    const updated =
+      this.txManager && typeof this.txManager.execute === 'function'
+        ? await this.txManager.execute((tx) => runVisit(tx))
+        : await runVisit(undefined);
     if (updated) {
-      await this.invalidateEtaCache(rideId, 'STOP_VISITED');
+      if (
+        this.rideEtaService &&
+        typeof this.rideEtaService.setMinimumDestinationVersion === 'function'
+      ) {
+        await this.rideEtaService.setMinimumDestinationVersion(rideId, nextDestVersion);
+      } else {
+        await this.invalidateEtaCache(rideId, 'STOP_VISITED');
+      }
     }
     return updated;
   }
@@ -1497,6 +1614,29 @@ export class LifecycleService {
       const outstationTripMode = request?.tripMode ?? null;
       const departureAt = request?.scheduledFor ?? ride.startedAt ?? request?.createdAt ?? null;
       const returnAt = request?.returnAt ?? null;
+      const rawSnapCity = (rawPricingSnapshot as { cityCode?: unknown } | null | undefined)
+        ?.cityCode;
+      let snapshotCityCode =
+        typeof rawSnapCity === 'string' && rawSnapCity.trim() && rawSnapCity.trim() !== 'GLOBAL'
+          ? rawSnapCity.trim().toUpperCase()
+          : undefined;
+      if (!snapshotCityCode && request?.quoteId) {
+        const quoteCityRow = await tx.rideQuote.findUnique({
+          where: { id: request.quoteId },
+          select: { cityCode: true },
+        });
+        if (quoteCityRow?.cityCode && quoteCityRow.cityCode !== 'GLOBAL') {
+          snapshotCityCode = quoteCityRow.cityCode.trim().toUpperCase();
+        }
+      }
+      const snapshotPickupLat =
+        request?.pickupLat != null && Number.isFinite(Number(request.pickupLat))
+          ? Number(request.pickupLat)
+          : undefined;
+      const snapshotPickupLng =
+        request?.pickupLng != null && Number.isFinite(Number(request.pickupLng))
+          ? Number(request.pickupLng)
+          : undefined;
 
       let discountAmount = 0;
       let resolvedPromo: Awaited<ReturnType<PromotionService['validateAndResolve']>> | null = null;
@@ -1517,25 +1657,13 @@ export class LifecycleService {
           departureAt,
           returnAt,
           pricingRuleId,
+          ...(snapshotCityCode ? { cityCode: snapshotCityCode } : {}),
+          ...(snapshotPickupLat != null ? { pickupLat: snapshotPickupLat } : {}),
+          ...(snapshotPickupLng != null ? { pickupLng: snapshotPickupLng } : {}),
           ...(activePricingSnapshot ? { pricingSnapshot: activePricingSnapshot } : {}),
           surgeMultiplier,
           waitingMinutes,
         });
-        const rawSnapCity = (rawPricingSnapshot as { cityCode?: unknown } | null | undefined)
-          ?.cityCode;
-        let snapshotCityCode =
-          typeof rawSnapCity === 'string' && rawSnapCity.trim() && rawSnapCity.trim() !== 'GLOBAL'
-            ? rawSnapCity.trim().toUpperCase()
-            : undefined;
-        if (!snapshotCityCode && request.quoteId) {
-          const quoteCityRow = await tx.rideQuote.findUnique({
-            where: { id: request.quoteId },
-            select: { cityCode: true },
-          });
-          if (quoteCityRow?.cityCode && quoteCityRow.cityCode !== 'GLOBAL') {
-            snapshotCityCode = quoteCityRow.cityCode.trim().toUpperCase();
-          }
-        }
         try {
           resolvedPromo = await this.promotionService.validateAndResolve(
             request.promoCode,
@@ -1599,6 +1727,9 @@ export class LifecycleService {
         departureAt,
         returnAt,
         pricingRuleId,
+        ...(snapshotCityCode ? { cityCode: snapshotCityCode } : {}),
+        ...(snapshotPickupLat != null ? { pickupLat: snapshotPickupLat } : {}),
+        ...(snapshotPickupLng != null ? { pickupLng: snapshotPickupLng } : {}),
         ...(activePricingSnapshot ? { pricingSnapshot: activePricingSnapshot } : {}),
         surgeMultiplier,
         waitingMinutes,

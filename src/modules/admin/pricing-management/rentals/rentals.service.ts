@@ -52,6 +52,8 @@ export interface RentalFareDto {
   extraMinuteRate: number;
   freeWaitingMinutes: number;
   waitingChargePerMinute: number;
+  waitingEnabled: boolean;
+  maxWaitingCharge: number | null;
   bookingFee: number;
   platformFeePct: number;
   platformFeeFlat: number | null;
@@ -113,6 +115,8 @@ export class AdminRentalService {
       extraMinuteRate: decNum(row.extraMinuteRate),
       freeWaitingMinutes: row.freeWaitingMin,
       waitingChargePerMinute: decNum(row.waitingPerMin),
+      waitingEnabled: row.waitingEnabled !== false,
+      maxWaitingCharge: nullableDecNum(row.maxWaitingCharge),
       bookingFee: decNum(row.bookingFee),
       platformFeePct: decNum(row.platformFeePct),
       platformFeeFlat: nullableDecNum(row.platformFeeFlat),
@@ -439,6 +443,9 @@ export class AdminRentalService {
           extraMinuteRate: new Prisma.Decimal(body.extraMinuteRate),
           freeWaitingMin: body.freeWaitingMinutes,
           waitingPerMin: new Prisma.Decimal(body.waitingChargePerMinute),
+          waitingEnabled: body.waitingEnabled,
+          maxWaitingCharge:
+            body.maxWaitingCharge != null ? new Prisma.Decimal(body.maxWaitingCharge) : null,
           bookingFee: new Prisma.Decimal(body.bookingFee),
           platformFeePct: new Prisma.Decimal(body.platformFeePct),
           platformFeeFlat:
@@ -524,6 +531,13 @@ export class AdminRentalService {
             : {}),
           ...(body.waitingChargePerMinute !== undefined
             ? { waitingPerMin: new Prisma.Decimal(body.waitingChargePerMinute) }
+            : {}),
+          ...(body.waitingEnabled !== undefined ? { waitingEnabled: body.waitingEnabled } : {}),
+          ...(body.maxWaitingCharge !== undefined
+            ? {
+                maxWaitingCharge:
+                  body.maxWaitingCharge != null ? new Prisma.Decimal(body.maxWaitingCharge) : null,
+              }
             : {}),
           ...(body.bookingFee !== undefined
             ? { bookingFee: new Prisma.Decimal(body.bookingFee) }

@@ -150,7 +150,18 @@ describe('RideRequestService booking profile gate', () => {
       profile: { firstName: 'Rahul', lastName: null },
       customerRatingAggregate: { avgRating: 4.8, totalRatings: 10 },
     });
-    assert.deepEqual(display?.profile, { firstName: 'Rahul', lastName: null });
+    assert.deepEqual(display?.profile, { firstName: 'Rahul', lastName: null, gender: null });
+
+    const displayWithGender = customerDisplayProfile({
+      id: 'cust-2',
+      profile: { firstName: 'Ananya', lastName: null, gender: 'FEMALE' },
+      customerRatingAggregate: { avgRating: 4.9, totalRatings: 14 },
+    });
+    assert.deepEqual(displayWithGender?.profile, {
+      firstName: 'Ananya',
+      lastName: null,
+      gender: 'FEMALE',
+    });
 
     const offer = toClientOfferView(
       {
@@ -165,8 +176,46 @@ describe('RideRequestService booking profile gate', () => {
       ]),
     );
     const offerRequest = offer.request as {
-      customer: { profile: { firstName: string | null; lastName: string | null } };
+      customer: {
+        profile: { firstName: string | null; lastName: string | null; gender: string | null };
+      };
     };
-    assert.deepEqual(offerRequest.customer.profile, { firstName: 'Rahul', lastName: null });
+    assert.deepEqual(offerRequest.customer.profile, {
+      firstName: 'Rahul',
+      lastName: null,
+      gender: null,
+    });
+
+    const femaleOffer = toClientOfferView(
+      {
+        id: 'off-2',
+        requestId: 'req-2',
+        driverId: 'drv-1',
+        response: 'PENDING',
+        request: { id: 'req-2', customerId: 'cust-2', quotedFare: 150, boostAmount: 0 },
+      },
+      new Map([
+        [
+          'cust-2',
+          {
+            firstName: 'Ananya',
+            lastName: null,
+            gender: 'FEMALE',
+            avgRating: 4.9,
+            totalRatings: 14,
+          },
+        ],
+      ]),
+    );
+    const femaleOfferRequest = femaleOffer.request as {
+      customer: {
+        profile: { firstName: string | null; lastName: string | null; gender: string | null };
+      };
+    };
+    assert.deepEqual(femaleOfferRequest.customer.profile, {
+      firstName: 'Ananya',
+      lastName: null,
+      gender: 'FEMALE',
+    });
   });
 });

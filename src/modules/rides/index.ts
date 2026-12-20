@@ -41,6 +41,7 @@ import {
   NotificationEventReconciliationJob,
   RequestExpiryJob,
   ScheduledRideReminderJob,
+  WaitingPaidNotificationJob,
 } from './jobs/index.js';
 import {
   RideRequestedConsumer,
@@ -137,6 +138,9 @@ export function registerRidesModule(container: AwilixContainer): void {
     dispatchTimeoutJob: asClass(DispatchTimeoutJob).singleton(),
     requestExpiryJob: asClass(RequestExpiryJob).singleton(),
     scheduledRideReminderJob: asClass(ScheduledRideReminderJob).singleton(),
+    waitingPaidNotificationJob: asClass(WaitingPaidNotificationJob)
+      .singleton()
+      .inject((c) => ({ redisService: c.resolve('redisService') })),
     notificationEventReconciliationJob: asClass(NotificationEventReconciliationJob).singleton(),
     rideRequestedConsumer: asClass(RideRequestedConsumer).singleton(),
     rideRequestBoostedConsumer: asClass(RideRequestBoostedConsumer).singleton(),

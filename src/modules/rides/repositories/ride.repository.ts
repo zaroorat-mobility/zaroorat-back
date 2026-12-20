@@ -221,6 +221,19 @@ export class RideRepository {
     }) as Promise<Ride | null>;
   }
 
+  async findDriverArrivedWaitingRides(limit = 200, tx?: TransactionClient): Promise<Ride[]> {
+    const client = tx ?? this.db.client;
+    return client.ride.findMany({
+      where: {
+        status: 'DRIVER_ARRIVED',
+        arrivedAt: { not: null },
+      },
+      orderBy: { arrivedAt: 'asc' },
+      take: limit,
+      include: CLIENT_RIDE_INCLUDE,
+    }) as unknown as Promise<Ride[]>;
+  }
+
   /// Durable fallback when live Redis driver location has expired (e.g. driver stationary at pickup).
   async findLatestLocationPoint(
     rideId: string,

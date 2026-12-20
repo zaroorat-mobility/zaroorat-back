@@ -31,7 +31,7 @@ export type MaintenanceResult =
   | NotificationEventReconciliationReport
   | number;
 export interface MaintenanceRunner {
-  run(now: Date): Promise<MaintenanceResult>;
+  run(now: Date, data?: unknown): Promise<MaintenanceResult>;
 }
 export interface JobResolver {
   resolve<T>(registration: string): T;
@@ -48,6 +48,7 @@ export const MAINTENANCE_HANDLERS: Readonly<Record<MaintenanceJobName, string>> 
   [JOB_NAMES.DISPATCH_TIMEOUT]: 'dispatchTimeoutJob',
   [JOB_NAMES.REQUEST_EXPIRY]: 'requestExpiryJob',
   [JOB_NAMES.SCHEDULED_RIDE_REMINDER]: 'scheduledRideReminderJob',
+  [JOB_NAMES.WAITING_PAID_NOTIFICATION]: 'waitingPaidNotificationJob',
   [JOB_NAMES.DRIVER_HEARTBEAT_TIMEOUT]: 'heartbeatTimeoutJob',
   [JOB_NAMES.DRIVER_DOC_EXPIRATION]: 'docExpirationJob',
   [JOB_NAMES.PAYMENT_RECONCILIATION]: 'reconciliationJob',
@@ -67,17 +68,20 @@ export async function runMaintenanceJob(
   name: string,
   resolver: JobResolver = container,
   now: Date = new Date(),
+  data?: unknown,
 ): Promise<MaintenanceResult> {
   const registration = (MAINTENANCE_HANDLERS as Record<string, string | undefined>)[name];
   if (!registration) {
     throw new Error(`No handler registered for job "${name}"`);
   }
-  return resolver.resolve<MaintenanceRunner>(registration).run(now);
+  const runner = resolver.resolve<MaintenanceRunner>(registration);
+  return data !== undefined ? runner.run(now, data) : runner.run(now);
 }
 export function startMaintenanceWorker(name: QueueName): Worker<unknown, MaintenanceResult> {
   const worker = new Worker<unknown, MaintenanceResult>(
     name,
-    (job: Job<unknown, MaintenanceResult>) => runMaintenanceJob(job.name),
+    (job: Job<unknown, MaintenanceResult>) =>
+      runMaintenanceJob(job.name, container, new Date(), job.data),
     { connection: createQueueConnection(), concurrency: 1 },
   );
   worker.on('completed', (job, result) => {

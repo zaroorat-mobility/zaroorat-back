@@ -560,5 +560,85 @@ describe('Driver location streaming', () => {
       assert.equal(seen.tripKm.length, 1);
       assert.ok(seen.tripKm[0]! > 0.2 && seen.tripKm[0]! < 0.25, `got ${seen.tripKm[0]} km`);
     });
+
+    it('updates legType and suppresses active-leg ETA when arrival evaluateFix transitions ride status', async () => {
+      let currentStatus = 'IN_PROGRESS';
+      const activeRideRow = {
+        id: 'ride_auto_drop',
+        driverId: 'drv_1',
+        get status() {
+          return currentStatus;
+        },
+        dropoffLat: 12.9352,
+        dropoffLng: 77.6245,
+        request: {
+          pickupLat: 12.9716,
+          pickupLng: 77.5946,
+          dropLat: 12.9352,
+          dropLng: 77.6245,
+        },
+      };
+      const stream = new LocationStreamService(
+        {
+          async updateLocation(input: Record<string, unknown>) {
+            return input;
+          },
+          async verifyUnstoredFix() {
+            return { mustStore: false };
+          },
+          async evaluateNearbyForActiveRide() {
+            return { isNearby: false, driverNearbyMeters: 250 };
+          },
+        } as never,
+        {
+          async findActiveByDriver() {
+            return activeRideRow;
+          },
+        } as never,
+        {
+          async recordPoint() {
+            return false;
+          },
+        } as never,
+        {
+          async resolveDestinationVersion() {
+            return 1;
+          },
+          async refreshEta() {
+            return {
+              rideId: 'ride_auto_drop',
+              driverId: 'drv_1',
+              legType: 'DROP',
+              destinationType: 'DROP',
+              destinationVersion: 1,
+              remainingDistanceMeters: 80,
+              remainingDurationSeconds: 15,
+              providerName: 'google',
+              stale: false,
+              computedAt: new Date().toISOString(),
+            };
+          },
+          forget() {},
+        } as never,
+        {
+          async evaluateFix() {
+            currentStatus = 'DRIVER_ARRIVED';
+            return { evaluated: true, target: 'pickup', transitioned: true };
+          },
+        } as never,
+      );
+
+      const res = await stream.accept(DRIVER, {
+        ...FRAME,
+        navRemainingMeters: 80,
+        navRemainingSeconds: 15,
+        legType: 'DROP',
+        destinationVersion: 1,
+      });
+
+      assert.equal(res.envelope.data.legType, 'PICKUP');
+      assert.equal(res.etaEnvelope, undefined);
+      assert.equal(res.envelope.data.navRemainingMeters, undefined);
+    });
   });
 });

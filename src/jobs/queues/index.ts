@@ -23,6 +23,7 @@ export const JOB_NAMES = Object.freeze({
   DISPATCH_TIMEOUT: 'dispatch-timeout',
   REQUEST_EXPIRY: 'request-expiry',
   SCHEDULED_RIDE_REMINDER: 'scheduled-ride-reminder',
+  WAITING_PAID_NOTIFICATION: 'waiting-paid-notification',
   DRIVER_HEARTBEAT_TIMEOUT: 'driver-heartbeat-timeout',
   DRIVER_DOC_EXPIRATION: 'driver-doc-expiration',
   PAYMENT_RECONCILIATION: 'payment-reconciliation',
@@ -84,6 +85,9 @@ export function filesMaintenanceQueue(): Queue {
 }
 export function usersMaintenanceQueue(): Queue {
   return maintenanceQueue(QUEUE_NAMES.USERS_MAINTENANCE);
+}
+export function ridesMaintenanceQueue(): Queue {
+  return maintenanceQueue(QUEUE_NAMES.RIDES_MAINTENANCE);
 }
 export function allQueueNames(): QueueName[] {
   return Object.values(QUEUE_NAMES);

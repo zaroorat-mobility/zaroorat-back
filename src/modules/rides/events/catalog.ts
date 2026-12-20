@@ -17,6 +17,7 @@ export const RIDE_EVENT_CATALOG = {
   DRIVER_NEARBY: 'ride.driver_nearby',
   DRIVER_ARRIVING: 'ride.driver_arriving',
   DRIVER_ARRIVED: 'ride.driver_arrived',
+  WAITING_PAID_STARTED: 'ride.waiting.paid_started',
   STARTED: 'ride.started',
   DRIVER_AT_DROPOFF: 'ride.driver_at_dropoff',
   COMPLETED: 'ride.completed',

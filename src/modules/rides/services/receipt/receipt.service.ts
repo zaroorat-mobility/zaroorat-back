@@ -38,6 +38,7 @@ export class ReceiptService {
       driverId: ride.driverId,
       status: ride.status,
       paymentMethod: ride.paymentMethod,
+      waitTimeMin: typeof ride.waitTimeMin === 'number' ? ride.waitTimeMin : null,
       fare: customerFare,
       /// How the ride was paid, in the public vocabulary. Never
       /// `Ride.paymentStatus`: that column says `FAILED` for a standing debt,
