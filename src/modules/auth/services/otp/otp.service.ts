@@ -1,5 +1,4 @@
 import { RedisService } from '@core/cache';
-import { container } from '@core/di';
 import { EventPublisher } from '@core/events';
 import type { PlatformConfigResolver } from '@modules/admin/system-settings/platform/services/platform-config-resolver.service.js';
 import type { OtpPurpose } from '@core/database/types';
@@ -9,7 +8,7 @@ import { logger } from '@shared/logger/index.js';
 import { shouldLogDevOtp } from './dev-otp-log.js';
 import { uuidV7 } from '@shared/crypto';
 import { isUuid } from '@shared/validation/index.js';
-import { NotificationService } from '@modules/notifications';
+import type { NotificationService } from '@modules/notifications';
 import type { OtpDeliveryJobData } from '@/jobs/producers/index.js';
 import { authEvent } from '../../events';
 import {
@@ -77,7 +76,8 @@ export class OtpService {
       resendIntervalSeconds: number;
     } | null = null;
     try {
-      if (container.hasRegistration('platformConfigResolver')) {
+      const { container } = await import('@core/di.js');
+      if (container && container.hasRegistration('platformConfigResolver')) {
         dbOtp = await container
           .resolve<PlatformConfigResolver>('platformConfigResolver')
           .getOtpConfig();

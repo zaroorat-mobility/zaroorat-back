@@ -1,5 +1,4 @@
 import { RedisService, IDEMPOTENCY_OPERATIONS } from '@core/cache';
-import { container } from '@core/di';
 import { logger } from '@shared/logger/index.js';
 import type { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import { EventPublisher } from '@core/events';
@@ -695,7 +694,8 @@ export class AuthService {
     const fallbackMax = this.sessionConfig.privilegedMaxConcurrentSessions;
     const fallbackTtl = this.jwtConfig.refreshTtlSeconds;
     try {
-      if (container.hasRegistration('systemSettingService')) {
+      const { container } = await import('@core/di.js');
+      if (container && container.hasRegistration('systemSettingService')) {
         const raw = await container
           .resolve<SystemSettingService>('systemSettingService')
           .getSettingValue('security.policy');

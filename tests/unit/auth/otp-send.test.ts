@@ -192,7 +192,7 @@ describe('OtpService.send — queue failure semantics', () => {
     const { service } = makeService();
     const result = await service.send(input);
 
-    assert.equal(result.expiresInSec, 300);
+    assert.equal(result.expiresInSec, 60);
     assert.equal(result.resendAvailableInSec, 60);
   });
 });

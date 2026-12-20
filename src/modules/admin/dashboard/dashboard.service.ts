@@ -3,7 +3,7 @@ import { redis } from '@core/cache/client.js';
 import { geoConfig, realtimeConfig } from '@config';
 import { allManagedQueues, resolveQueue } from '../../../jobs/queues/index.js';
 import type { RealtimeGateway } from '@modules/realtime/index.js';
-import { resolveVehicleTypeMapIconUrl } from '@modules/vehicles';
+import { resolveVehicleTypeMapIconUrl } from '@modules/vehicles/utils/vehicle-icon.util.js';
 import { LIVE_RIDE_STATUSES } from '@modules/rides/constants/ride.constants.js';
 import type { Prisma } from '../../../generated/prisma/index.js';
 import {
