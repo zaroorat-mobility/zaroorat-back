@@ -443,7 +443,7 @@ describe('admin audit remediation (integration)', () => {
         `the committed logout is not reported as failed: ${res.payload}`,
       );
       assert.deepEqual(res.json(), {
-        revokedCount: 1,
+        revokedCount: sessions,
         accountsLoggedOut: 1,
         cacheInvalidation: 'PENDING',
         cacheInvalidationPending: [target.userId],

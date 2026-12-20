@@ -477,8 +477,11 @@ describe('refund lifecycle (integration, real HTTP)', () => {
 
       mockGatewayControl.refundMode = 'SUCCEED';
       await refunds().reconcileStale(later());
+      const reconciled = await db().client.refund.findUniqueOrThrow({ where: { id } });
+      assert.equal(reconciled.status, 'SUCCEEDED');
+      assert.equal(reconciled.workflowStatus, 'completed');
       const done = await post(`/api/v1/admin/finance/refunds/${id}/mark-completed`);
-      assert.equal(done.statusCode, 200, done.payload);
+      assert.equal(done.statusCode, 409, 'reconciled refund is already completed');
       assert.equal(await customerBalance(customer.userId), 400);
     });
   });

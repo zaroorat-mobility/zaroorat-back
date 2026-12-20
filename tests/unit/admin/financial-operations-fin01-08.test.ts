@@ -16,6 +16,7 @@ import {
 import { AdminFinanceService } from '../../../src/modules/admin/payment-management/finance.service.js';
 import { InsufficientAvailableBalanceDueToReservationsError } from '../../../src/modules/payments/errors/payment.errors.js';
 import { Decimal } from '../../../src/modules/payments/types/index.js';
+import { PAYMENT_SETTING_KEYS } from '../../../src/modules/admin/system-settings/integrations/constants/integration-settings.constants.js';
 import { PaymentGatewayResolverService } from '../../../src/modules/payments/services/gateway/payment-gateway-resolver.service.js';
 import { parseRazorpayWebhook } from '../../../src/modules/payments/utils/webhook-payload-parser.js';
 import { WebhookService } from '../../../src/modules/payments/services/webhook/webhook.service.js';
@@ -1028,8 +1029,18 @@ describe('FIN-01..FIN-08 Financial Operations Backend Unit Suite', () => {
         false,
       );
 
+      const mockSecretSettings = new Map([
+        [
+          PAYMENT_SETTING_KEYS.RAZORPAY_WEBHOOK_SECRET,
+          { value: MOCK_WEBHOOK_SECRET, isSecret: true, version: 1 },
+        ],
+        [
+          PAYMENT_SETTING_KEYS.STRIPE_WEBHOOK_SECRET,
+          { value: MOCK_WEBHOOK_SECRET, isSecret: true, version: 1 },
+        ],
+      ]);
       const resolver = new PaymentGatewayResolverService({
-        getCategorySettings: async () => new Map(),
+        getCategorySettings: async () => mockSecretSettings,
       } as never);
       assert.equal(await resolver.webhookSecretFor('razorpay'), '');
       assert.deepEqual(await resolver.webhookSecretsFor('razorpay'), []);
