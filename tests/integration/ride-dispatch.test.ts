@@ -726,7 +726,7 @@ describe('ride dispatch, offers and assignment (integration)', () => {
 
       const response = await accept(driver, requestId);
       assert.equal(response.statusCode, 409, response.payload);
-      assert.equal(response.json().error.code, 'DRIVER_NOT_AVAILABLE');
+      assert.equal(response.json().error.code, 'RIDE_OFFER_NOT_ACTIONABLE');
       assert.equal(await db().client.ride.count({ where: { requestId } }), 0);
     });
 

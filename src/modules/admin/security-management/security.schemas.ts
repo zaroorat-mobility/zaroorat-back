@@ -33,7 +33,7 @@ export const listSecurityEventsQuerySchema = z.object({
 });
 
 export const securityPolicySchema = z.object({
-  sessionMaxConcurrent: z.number().int().min(1).max(20),
+  sessionMaxConcurrent: z.number().int().min(1).max(100),
   sessionTtlHours: z.number().int().min(1).max(720),
   requireMfa: z.boolean(),
   ipAllowlistEnabled: z.boolean(),

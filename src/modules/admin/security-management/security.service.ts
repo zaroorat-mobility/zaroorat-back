@@ -303,7 +303,7 @@ export class AdminSecurityService {
         result: 'SUCCESS',
       });
       await this.epochService.bump(userId);
-      return adminSessionsRevoked;
+      return sessionsRevoked;
     });
   }
 

@@ -113,7 +113,7 @@ describe('admin riders (integration)', () => {
     const riderDetail = detail.json().data;
     assert.equal(riderDetail.id, rider.userId);
     assert.equal(riderDetail.fullName, 'Aamina Jan');
-    assert.equal(riderDetail.languageCode, undefined);
+    assert.equal(riderDetail.languageCode, 'en');
     assert.ok(Array.isArray(riderDetail.rideHistory));
     assert.ok(Array.isArray(riderDetail.ledger));
     assert.ok(Array.isArray(riderDetail.timeline));
@@ -267,6 +267,9 @@ describe('admin riders (integration)', () => {
       ],
     });
 
+    await db().client.$executeRaw`
+      UPDATE "ride_requests" SET "status" = 'MATCHED' WHERE "id" = ${req1}::uuid
+    `;
     const req2 = await makeRideRequest(rider.userId, vTypeId);
     const ride2 = await makeRide({
       requestId: req2,
