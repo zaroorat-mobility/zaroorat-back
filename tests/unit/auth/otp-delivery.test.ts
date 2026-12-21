@@ -34,6 +34,7 @@ describe('OtpDeliveryJob', () => {
       } as never,
       metrics as never,
       { publish: async (input: PublishInput) => void published.push(input) } as never,
+      {} as never,
     );
 
     return { job, recorded, published, metricNames };
@@ -43,7 +44,7 @@ describe('OtpDeliveryJob', () => {
     challengeId: 'challenge-1',
     phoneNumber: PHONE,
     code: '123456',
-    purpose: 'LOGIN',
+    purpose: 'PHONE_CHANGE',
   };
 
   it('records a successful delivery and emits auth.otp.sent', async () => {
@@ -95,6 +96,14 @@ describe('OtpDeliveryJob', () => {
     await job.run(data);
 
     assert.ok(!JSON.stringify(published).includes('123456'), 'the code reached an event');
+  });
+
+  it('suppresses pre-isolation login jobs without calling the provider', async () => {
+    const { job, published, recorded } = makeJob({ accepted: true, provider: 'mock' });
+    const result = await job.run({ ...data, purpose: 'LOGIN', userType: 'driver' });
+    assert.deepEqual(result, { delivered: false, provider: 'none' });
+    assert.deepEqual(recorded, []);
+    assert.deepEqual(published, []);
   });
 
   it('marks an exhausted delivery as failed', async () => {

@@ -144,7 +144,7 @@ describe('admin login (integration)', () => {
       },
     });
     assert.equal(adminVerify.statusCode, 401, adminVerify.payload);
-    assert.equal(adminVerify.json().error.code, 'INVALID_CREDENTIALS');
+    assert.equal(adminVerify.json().error.code, 'OTP_INVALID');
     assert.equal((await db().client.userSession.findMany()).length, 0);
   });
 

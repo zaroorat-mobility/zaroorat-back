@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { after, afterEach, before, describe, it, mock } from 'node:test';
 
 import { GoogleMapsProvider } from '../../../src/modules/location/providers/google-maps.provider.js';
@@ -8,7 +10,11 @@ import {
   RoutingProviderUnavailableError,
 } from '../../../src/modules/location/errors/location.errors.js';
 import { AdminMapSettingsService } from '../../../src/modules/admin/system-settings/map/services/admin-map-settings.service.js';
-import { MAP_SETTING_KEYS } from '../../../src/modules/admin/system-settings/map/constants/map-settings.constants.js';
+import {
+  isPlaceholderMapCredential,
+  MAP_SETTING_KEYS,
+  resolveMapCredential,
+} from '../../../src/modules/admin/system-settings/map/constants/map-settings.constants.js';
 import { autocompleteQuerySchema } from '../../../src/modules/location/schemas/maps-api.schemas.js';
 
 const SERVER_KEY = 'unit-test-server-key';
@@ -411,5 +417,48 @@ describe('Map client configuration never exposes the server key', () => {
     assert.ok(!JSON.stringify(refused).includes(SERVER_KEY));
     assert.equal(refused.providers.google.clientSdkKey, undefined);
     assert.equal(served.providers.google.clientSdkKey, 'browser-key');
+  });
+
+  it('filters placeholder credentials and falls through to valid candidates', async () => {
+    for (const placeholder of [
+      'GOOGLE_MAPS_API_KEY_PLACEHOLDER',
+      'REPLACE_WITH_GOOGLE_MAPS_API_KEY',
+      'YOUR_API_KEY',
+      'change_me_key',
+      'dummy_key',
+      '<api-key>',
+      'placeholder',
+    ]) {
+      assert.equal(
+        isPlaceholderMapCredential(placeholder),
+        true,
+        `expected ${placeholder} to be treated as placeholder`,
+      );
+    }
+
+    assert.equal(isPlaceholderMapCredential(SERVER_KEY), false);
+    assert.equal(
+      resolveMapCredential('GOOGLE_MAPS_API_KEY_PLACEHOLDER', 'REPLACE_WITH_KEY', SERVER_KEY),
+      SERVER_KEY,
+    );
+    assert.equal(resolveMapCredential('GOOGLE_MAPS_API_KEY_PLACEHOLDER', 'REPLACE_WITH_KEY'), '');
+
+    const placeholderOnly = serviceWith({
+      [MAP_SETTING_KEYS.PRIMARY_PROVIDER]: 'google',
+      [MAP_SETTING_KEYS.GOOGLE_API_KEY]: 'GOOGLE_MAPS_API_KEY_PLACEHOLDER',
+      [MAP_SETTING_KEYS.GOOGLE_CLIENT_SDK_KEY]: 'GOOGLE_MAPS_SDK_KEY_PLACEHOLDER',
+    });
+    const settings = await placeholderOnly.getMapSettings();
+    assert.equal(settings.providers.google.configured, false);
+    assert.equal(settings.providers.google.clientSdkConfigured, false);
+  });
+
+  it('deploy dev env template keeps offline routing disabled', () => {
+    const devTemplate = fs.readFileSync(
+      path.resolve(process.cwd(), 'deploy/env/.env.dev.example'),
+      'utf8',
+    );
+    assert.match(devTemplate, /^ALLOW_OFFLINE_ROUTING=false$/m);
+    assert.match(devTemplate, /^ENABLE_OFFLINE_ROUTING=false$/m);
   });
 });

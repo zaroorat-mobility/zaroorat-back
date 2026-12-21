@@ -1,4 +1,5 @@
 import { logger } from '@shared/logger/index.js';
+import { incrementCounter } from '@core/metrics';
 import { OutboxRepository, type ClaimedOutboxEvent } from './OutboxRepository';
 import { EventBus } from './EventBus';
 import { OutboxMetrics } from './OutboxMetrics';
@@ -106,15 +107,22 @@ export class OutboxRelay {
     try {
       const { failures } = await this.eventBus.emit(event.payload);
       if (failures.length === 0) return null;
+      if (event.eventType === 'ride.sos.triggered') return this.sosDispatchFailure();
       logger.error(
         { eventId: event.id, type: event.eventType, failures: failures.map(describe) },
         '[outbox] subscriber(s) failed',
       );
       return truncate(`${failures.length} subscriber(s) failed: ${describe(failures[0])}`);
     } catch (err) {
+      if (event.eventType === 'ride.sos.triggered') return this.sosDispatchFailure();
       logger.error({ err, eventId: event.id, type: event.eventType }, '[outbox] dispatch failed');
       return truncate(describe(err));
     }
+  }
+  private sosDispatchFailure(): string {
+    incrementCounter('ride_sos_processing_total', { result: 'outbox_dispatch_failed' });
+    // Subscriber errors may include an emergency payload. Preserve retries without its details.
+    return 'SOS event dispatch failed';
   }
   private async runMaintenance(): Promise<void> {
     const reclaimed = await this.outboxRepository.reclaimStale(

@@ -21,12 +21,23 @@ export const DEFAULT_BASE_URLS = {
   GOOGLE: 'https://maps.googleapis.com/maps/api',
 } as const;
 
-/** Prefer the first non-empty credential, decrypting `enc:` values when present. */
+const PLACEHOLDER_MAP_CREDENTIAL_RE =
+  /^(?:placeholder|replace[_-]?with[_-]|your[_-]|change[_-]?me|todo|dummy|<[^>]+>)/i;
+
+/** Detect template/placeholder credentials so they are never treated as live Google keys. */
+export function isPlaceholderMapCredential(value: string | null | undefined): boolean {
+  const trimmed = value?.trim() ?? '';
+  if (!trimmed) return false;
+  return PLACEHOLDER_MAP_CREDENTIAL_RE.test(trimmed) || /_placeholder$/i.test(trimmed);
+}
+
+/** Prefer the first non-empty, non-placeholder credential, decrypting `enc:` values when present. */
 export function resolveMapCredential(...candidates: Array<string | null | undefined>): string {
   for (const candidate of candidates) {
     if (!candidate?.trim()) continue;
     const resolved = candidate.startsWith('enc:') ? decryptSecret(candidate) : candidate.trim();
-    if (resolved.trim()) return resolved.trim();
+    const trimmed = resolved.trim();
+    if (trimmed && !isPlaceholderMapCredential(trimmed)) return trimmed;
   }
   return '';
 }

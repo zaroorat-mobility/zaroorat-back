@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { DatabaseService } from '@core/database';
+import { incrementCounter } from '@core/metrics';
 import { Prisma } from '../../../../generated/prisma/index.js';
 import { recordAdminAction, type AuditActor } from '../../audit/index.js';
 import type { PrismaTx } from '../operations.types.js';
@@ -412,6 +413,9 @@ export class AdminSafetyService {
       });
     });
 
+    if (inc.type === 'SOS') {
+      incrementCounter('ride_sos_processing_total', { result: 'acknowledged' });
+    }
     return this.getById(inc.id);
   }
 

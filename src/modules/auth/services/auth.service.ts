@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { RedisService, IDEMPOTENCY_OPERATIONS } from '@core/cache';
 import { logger } from '@shared/logger/index.js';
 import type { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
@@ -72,6 +73,8 @@ export interface SendOtpInput {
   userAgent?: string | null;
   deviceFingerprint?: string | null;
   userType?: 'customer' | 'driver' | undefined;
+  platform?: AppPlatform;
+  requestId?: string;
 }
 export interface VerifyOtpInput {
   phoneNumber: string;
@@ -134,7 +137,10 @@ export class AuthService {
     return this.otpService.send({
       phoneNumber: input.phoneNumber,
       purpose: AUTH_OTP_PURPOSE,
-      userType: userType ?? 'customer',
+      loginApp: userType ?? 'customer',
+      ...(input.userType === undefined ? { inferredLoginApp: true } : {}),
+      ...(input.platform ? { platform: input.platform } : {}),
+      ...(input.requestId ? { requestId: input.requestId } : {}),
       ...(input.deviceId != null ? { deviceId: input.deviceId } : {}),
       ...(input.ip != null ? { ip: input.ip } : {}),
       ...(input.userAgent != null ? { userAgent: input.userAgent } : {}),
@@ -154,7 +160,10 @@ export class AuthService {
     return this.otpService.send({
       phoneNumber: input.phoneNumber,
       purpose: AUTH_OTP_PURPOSE,
+      loginApp: 'admin',
+      platform: 'WEB',
       userId: user.id,
+      ...(input.requestId ? { requestId: input.requestId } : {}),
       ...(input.deviceId != null ? { deviceId: input.deviceId } : {}),
       ...(input.ip != null ? { ip: input.ip } : {}),
       ...(input.userAgent != null ? { userAgent: input.userAgent } : {}),
@@ -164,10 +173,12 @@ export class AuthService {
   async verifyAdminOtp(input: VerifyOtpInput, idempotencyKey?: string): Promise<AuthLoginResult> {
     if (!idempotencyKey) return this.runVerifyAdminOtp(input);
     return this.redisService.idempotency.runOnce(
-      IDEMPOTENCY_OPERATIONS.ADMIN_LOGIN,
+      IDEMPOTENCY_OPERATIONS.ADMIN_OTP_VERIFY,
       idempotencyKey,
       OTP_VERIFY_IDEMPOTENCY_TTL_SECONDS,
       () => this.runVerifyAdminOtp(input),
+      undefined,
+      this.otpRequestBinding(input),
     );
   }
   async loginAdminPassword(
@@ -190,12 +201,22 @@ export class AuthService {
       idempotencyKey,
       OTP_VERIFY_IDEMPOTENCY_TTL_SECONDS,
       () => this.runVerifyOtp(input),
+      undefined,
+      this.otpRequestBinding(input),
     );
+  }
+  private otpRequestBinding(input: VerifyOtpInput): string {
+    return createHmac('sha256', this.jwtConfig.refreshSecret)
+      .update(
+        JSON.stringify(['login-otp-idempotency', input.phoneNumber, input.challengeId, input.code]),
+      )
+      .digest('hex');
   }
   private async runVerifyOtp(input: VerifyOtpInput): Promise<AuthLoginResult> {
     await this.otpService.verify({
       phoneNumber: input.phoneNumber,
       purpose: AUTH_OTP_PURPOSE,
+      loginRoute: 'mobile',
       code: input.code,
       ...(input.challengeId ? { challengeId: input.challengeId } : {}),
     });
@@ -653,6 +674,7 @@ export class AuthService {
     await this.otpService.verify({
       phoneNumber: input.phoneNumber,
       purpose: AUTH_OTP_PURPOSE,
+      loginRoute: 'admin',
       code: input.code,
       ...(input.challengeId ? { challengeId: input.challengeId } : {}),
     });

@@ -11,6 +11,7 @@ import { RideChatService } from '../services/chat/ride-chat.service.js';
 import { RideCallService } from '../services/call/ride-call.service.js';
 import { RideSafetyService } from '../services/safety/ride-safety.service.js';
 import { triggerSosSchema } from '../schemas/ride.schemas.js';
+import { SosRateLimitedError } from '../errors/ride.errors.js';
 
 const sendMessageSchema = z.object({
   content: z.string().trim().min(1).max(2000),
@@ -107,13 +108,33 @@ export class RideSafetyController {
   async sos(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = req.params as { id: string };
     const body = triggerSosSchema.parse(req.body ?? {});
-    const data = await this.rideSafetyService.triggerSos(id, callerId(req), {
-      ...(body.latitude !== undefined ? { latitude: body.latitude } : {}),
-      ...(body.longitude !== undefined ? { longitude: body.longitude } : {}),
-      ...(body.locationAddress !== undefined ? { locationAddress: body.locationAddress } : {}),
-      ...(body.description !== undefined ? { description: body.description } : {}),
-    });
-    reply.status(data.alreadyOpen ? 200 : 201).send({ data });
+    const key = z
+      .string()
+      .regex(/^[a-zA-Z0-9_-]{1,128}$/)
+      .optional()
+      .parse(req.headers['idempotency-key']);
+    try {
+      const data = await this.rideSafetyService.triggerSos(
+        id,
+        callerId(req),
+        {
+          ...(body.latitude !== undefined ? { latitude: body.latitude } : {}),
+          ...(body.longitude !== undefined ? { longitude: body.longitude } : {}),
+          ...(body.locationAddress !== undefined ? { locationAddress: body.locationAddress } : {}),
+          ...(body.description !== undefined ? { description: body.description } : {}),
+        },
+        key,
+      );
+      reply
+        .header('Cache-Control', 'no-store')
+        .status(data.replayed ? 200 : 201)
+        .send({ data });
+    } catch (error) {
+      if (error instanceof SosRateLimitedError) {
+        reply.header('Retry-After', String(error.retryAfterSeconds));
+      }
+      throw error;
+    }
   }
 
   async share(req: FastifyRequest, reply: FastifyReply): Promise<void> {

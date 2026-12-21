@@ -66,7 +66,9 @@ export class AuthController {
     try {
       const result = await this.authService.sendOtp({
         phoneNumber: parsed.data.phoneNumber,
+        requestId: request.id,
         ...(parsed.data.userType != null ? { userType: parsed.data.userType } : {}),
+        ...(parsed.data.device?.platform ? { platform: parsed.data.device.platform } : {}),
         ip: request.ip,
         userAgent: request.headers['user-agent'] ?? null,
         ...(parsed.data.device?.deviceId != null ? { deviceId: parsed.data.device.deviceId } : {}),
@@ -89,6 +91,7 @@ export class AuthController {
     try {
       const result = await this.authService.sendAdminOtp({
         phoneNumber: parsed.data.phoneNumber,
+        requestId: request.id,
         ip: request.ip,
         userAgent: request.headers['user-agent'] ?? null,
         ...(parsed.data.device?.deviceId != null ? { deviceId: parsed.data.device.deviceId } : {}),

@@ -49,16 +49,18 @@ export class IdempotencyStore {
     ttlSeconds: number,
     action: () => Promise<T>,
     inFlightTtlSeconds: number = ttlSeconds,
+    requestBinding?: string,
   ): Promise<T> {
     const claimed = await this.putIfAbsent(
       operation,
       key,
-      { state: 'in_flight' },
+      { state: 'in_flight', requestBinding },
       inFlightTtlSeconds,
     );
     if (!claimed) {
       const record = await this.get<IdempotencyRecord<T>>(operation, key);
-      if (record?.state === 'done') return record.result;
+      if (record?.state === 'done' && record.requestBinding === requestBinding)
+        return record.result;
       throw new IdempotencyInFlightError();
     }
     try {
@@ -66,7 +68,7 @@ export class IdempotencyStore {
       await this.put(
         operation,
         key,
-        { state: 'done', result } satisfies IdempotencyRecord<T>,
+        { state: 'done', result, requestBinding } satisfies IdempotencyRecord<T>,
         ttlSeconds,
       );
       return result;
@@ -79,10 +81,12 @@ export class IdempotencyStore {
 export type IdempotencyRecord<T> =
   | {
       state: 'in_flight';
+      requestBinding?: string | undefined;
     }
   | {
       state: 'done';
       result: T;
+      requestBinding?: string | undefined;
     };
 export class IdempotencyInFlightError extends Error {
   readonly code = 'IDEMPOTENCY_IN_PROGRESS';

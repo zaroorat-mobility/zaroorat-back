@@ -27,14 +27,14 @@ export function startOtpWorker(): Worker<OtpDeliveryJobData, OtpDeliveryResult> 
     const attempts = job?.opts.attempts ?? 1;
     const made = job?.attemptsMade ?? 0;
     logger.error(
-      { err, jobId: job?.id, attemptsMade: made, attempts },
+      { errorClass: err.name, jobId: job?.id, attemptsMade: made, attempts },
       '[OTP] delivery job failed',
     );
     if (job && made >= attempts) {
       void resolveJob()
-        .markExhausted(job.data.challengeId, err.message)
-        .catch((recordErr: unknown) => {
-          logger.error({ err: recordErr, jobId: job.id }, '[OTP] failed to record exhaustion');
+        .markExhausted(job.data.challengeId, err.name)
+        .catch(() => {
+          logger.error({ jobId: job.id }, '[OTP] failed to record exhaustion');
         });
     }
   });

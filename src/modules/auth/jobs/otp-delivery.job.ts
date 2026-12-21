@@ -1,4 +1,5 @@
 import { EventPublisher } from '@core/events';
+import { RedisService } from '@core/cache';
 import { logger } from '@shared/logger/index.js';
 import { NotificationService } from '@modules/notifications';
 import type { OtpDeliveryJobData } from '@/jobs/producers/index.js';
@@ -24,15 +25,46 @@ export class OtpDeliveryJob {
     private readonly otpRepository: OtpRepository,
     private readonly otpMetrics: OtpMetrics,
     private readonly eventPublisher: EventPublisher,
+    private readonly redisService: RedisService,
   ) {}
   async run(data: OtpDeliveryJobData): Promise<OtpDeliveryResult> {
     const startedAt = performance.now();
-    const delivery = await this.notificationService.sendOtp(
-      data.phoneNumber,
-      data.code,
-      data.userType != null ? { userType: data.userType } : undefined,
-    );
+    const { login } = data;
+    if (data.purpose === 'LOGIN' && !login) {
+      logger.info({ challengeId: data.challengeId }, '[OTP] skipped pre-isolation login job');
+      return { delivered: false, provider: 'none' };
+    }
+    const delivery = login
+      ? await this.notificationService.sendLoginOtp(
+          data.phoneNumber,
+          data.code,
+          login.template,
+          () =>
+            this.redisService.otp.claimLoginDelivery(login.app, data.phoneNumber, data.challengeId),
+        )
+      : await this.notificationService.sendOtp(
+          data.phoneNumber,
+          data.code,
+          data.userType != null ? { userType: data.userType } : undefined,
+        );
     const latencyMs = Math.round(performance.now() - startedAt);
+    if (login) {
+      logger.info(
+        {
+          challengeId: data.challengeId,
+          requestId: login.requestId,
+          app: login.app,
+          platform: login.platform,
+          templateMode: login.template.mode,
+          outcome: delivery ? (delivery.accepted ? 'accepted' : 'rejected') : 'skipped',
+          provider: delivery?.provider,
+          retryable: delivery?.retryable,
+          latencyMs,
+        },
+        '[OTP] login SMS delivery',
+      );
+    }
+    if (!delivery) return { delivered: false, provider: 'none' };
     if (delivery.accepted) {
       await this.otpRepository.recordDelivery(data.challengeId, 'sent', {
         provider: delivery.provider,
@@ -57,6 +89,8 @@ export class OtpDeliveryJob {
       result: delivery.retryable ? 'retryable' : 'terminal',
     });
     if (delivery.retryable) {
+      if (login)
+        await this.redisService.otp.releaseLoginDelivery(data.phoneNumber, data.challengeId);
       this.otpMetrics.retry({ provider: delivery.provider });
       throw new OtpDeliveryRetryableError(
         delivery.error ?? 'provider rejected the message',
@@ -69,7 +103,7 @@ export class OtpDeliveryJob {
       failureReason: delivery.error ?? 'delivery_rejected',
     });
     logger.warn(
-      { challengeId: data.challengeId, provider: delivery.provider, error: delivery.error },
+      { challengeId: data.challengeId, provider: delivery.provider, retryable: false },
       '[OTP] delivery permanently rejected by provider',
     );
     return { delivered: false, provider: delivery.provider };
@@ -79,6 +113,6 @@ export class OtpDeliveryJob {
       failureReason: `delivery_exhausted: ${reason}`,
     });
     this.otpMetrics.deliveryExhausted();
-    logger.error({ challengeId, reason }, '[OTP] delivery exhausted every attempt');
+    logger.error({ challengeId }, '[OTP] delivery exhausted every attempt');
   }
 }

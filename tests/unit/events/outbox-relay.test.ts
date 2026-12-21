@@ -9,6 +9,7 @@ import type {
   OutboxRepository,
 } from '../../../src/core/events/OutboxRepository.js';
 import type { EventEnvelope } from '../../../src/core/events/types.js';
+import { renderMetrics } from '../../../src/core/metrics/index.js';
 
 const CLAIM_TOKEN = '00000000-0000-0000-0000-0000000000aa';
 
@@ -119,6 +120,24 @@ describe('OutboxRelay.processBatch', () => {
     assert.equal(retried.length, 1);
     assert.equal(retried[0]?.id, '7');
     assert.match(retried[0]?.error ?? '', /consumer down/);
+  });
+
+  it('retries an SOS notification subscriber failure without recording emergency details', async () => {
+    const row = claimed('sos');
+    row.eventType = row.payload.type = 'ride.sos.triggered';
+    const { repo, published, retried } = makeRepo([row]);
+    const result = await relay(
+      repo,
+      busDelivering({
+        delivered: 0,
+        failures: [new Error('private emergency data reported by a fake provider')],
+      }),
+    ).processBatch();
+
+    assert.equal(result.retried, 1);
+    assert.equal(published.length, 0);
+    assert.equal(retried[0]?.error, 'SOS event dispatch failed');
+    assert.match(renderMetrics(), /result="outbox_dispatch_failed"/);
   });
 
   it('backs the next attempt off into the future', async () => {
