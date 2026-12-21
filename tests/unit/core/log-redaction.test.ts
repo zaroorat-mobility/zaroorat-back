@@ -23,6 +23,7 @@ const SECRETS = {
   phone: '+919876543211',
   to: '+919876543212',
   mobiles: '919876543213',
+  recipient: '+919876543214',
   otp: '123456',
   accessToken: 'eyJhbGciOi.header.signature',
   refreshToken: 'refresh-abcdef',
@@ -81,7 +82,6 @@ describe('log redaction (REDACT_PATHS)', () => {
         challengeId: '0199a0b1-0000-7000-8000-000000000001',
         provider: 'airtel',
         requestId: 'req-7',
-        recipient: '+9198765•••10',
         status: 503,
       },
       'test',
@@ -93,6 +93,5 @@ describe('log redaction (REDACT_PATHS)', () => {
     assert.equal(line.provider, 'airtel');
     assert.equal(line.requestId, 'req-7');
     assert.equal(line.status, 503);
-    assert.equal(line.recipient, '+9198765•••10', 'an already-masked number stays legible');
   });
 });
