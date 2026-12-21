@@ -74,7 +74,7 @@ describe('enumeration resistance (integration)', () => {
   describe('the send response', () => {
     it('is shaped identically for a registered and an unknown number', async () => {
       await loginAs(app, KNOWN);
-      await redis.del(RedisKeys.otpChallenge('LOGIN', KNOWN));
+      await redis.del(RedisKeys.loginOtpCooldown('customer', KNOWN));
 
       const known = await send(KNOWN);
       const unknown = await send(UNKNOWN);
@@ -104,7 +104,7 @@ describe('enumeration resistance (integration)', () => {
   describe('the verify failure', () => {
     it('cannot tell "no account" from "wrong code"', async () => {
       await loginAs(app, KNOWN);
-      await redis.del(RedisKeys.otpChallenge('LOGIN', KNOWN));
+      await redis.del(RedisKeys.loginOtpCooldown('customer', KNOWN));
       const knownChallenge = (await send(KNOWN)).json().challengeId as string;
       const unknownChallenge = (await send(UNKNOWN)).json().challengeId as string;
 
@@ -118,7 +118,7 @@ describe('enumeration resistance (integration)', () => {
 
     it('cannot tell a wrong code from a challenge that never existed', async () => {
       await loginAs(app, KNOWN);
-      await redis.del(RedisKeys.otpChallenge('LOGIN', KNOWN));
+      await redis.del(RedisKeys.loginOtpCooldown('customer', KNOWN));
       const challengeId = (await send(KNOWN)).json().challengeId as string;
 
       const wrongCode = await verify(KNOWN, '000000', challengeId);
@@ -142,7 +142,7 @@ describe('enumeration resistance (integration)', () => {
   describe('the miss path does equal work either way', () => {
     it('hashes the presented code the same number of times', async () => {
       await loginAs(app, KNOWN);
-      await redis.del(RedisKeys.otpChallenge('LOGIN', KNOWN));
+      await redis.del(RedisKeys.loginOtpCooldown('customer', KNOWN));
       const knownChallenge = (await send(KNOWN)).json().challengeId as string;
       const unknownChallenge = (await send(UNKNOWN)).json().challengeId as string;
 
@@ -160,7 +160,7 @@ describe('enumeration resistance (integration)', () => {
 
     it('never consults the account table on a failure', async () => {
       await loginAs(app, KNOWN);
-      await redis.del(RedisKeys.otpChallenge('LOGIN', KNOWN));
+      await redis.del(RedisKeys.loginOtpCooldown('customer', KNOWN));
       const challengeId = (await send(KNOWN)).json().challengeId as string;
 
       const users = container.resolve<UserRepository>('userRepository');

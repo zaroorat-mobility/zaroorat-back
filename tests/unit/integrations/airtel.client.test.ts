@@ -186,23 +186,27 @@ describe('AirtelProvider Exhaustive Failure & API Contract Matrix', () => {
     assert.match(result.error ?? '', /HTTP 502/);
   });
 
-  it('scrubs phone numbers and sensitive data from error logs', async () => {
-    globalThis.fetch = async () => {
-      return new Response(JSON.stringify({ description: 'Failed to deliver to 9876543210' }), {
+  it('discards provider error text containing the phone, code and credential', async () => {
+    const sensitive = ['9876543210', '482913', config.apiKey];
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ description: sensitive.join(' ') }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' },
       });
-    };
-
-    const provider = new AirtelProvider(config);
-    const result = await provider.sendSms({
-      to: '+919876543210',
-      body: 'Zaroorat: 123456',
-    });
-
-    assert.equal(result.accepted, false);
-    assert.ok(!result.error?.includes('9876543210'));
-    assert.ok(result.error?.includes('[number]'));
+    const calls: unknown[] = [];
+    mock.method(logger, 'error', (...args: unknown[]) => calls.push(args));
+    try {
+      const result = await new AirtelProvider(config).sendSms({
+        to: '+919876543210',
+        body: 'Zaroorat: 482913',
+      });
+      assert.equal(result.accepted, false);
+      assert.equal(result.error, 'HTTP 400 (Bad Request)');
+      assert.ok(calls.length > 0);
+      for (const value of sensitive) assert.ok(!JSON.stringify(calls).includes(value));
+    } finally {
+      mock.restoreAll();
+    }
   });
 
   // The SMS text IS the OTP. `message` is not a redacted log key, so it must

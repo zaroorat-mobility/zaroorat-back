@@ -72,7 +72,7 @@ export const sendOtpBodySchema = {
     userType: {
       type: 'string',
       enum: ['customer', 'driver'],
-      description: 'Target audience (defaults to customer or detected driver role)',
+      description: 'SMS routing application (defaults to customer or detected driver role)',
     },
     device: deviceBodySchema,
   },
@@ -87,7 +87,8 @@ export const verifyOtpBodySchema = {
     code: { type: 'string', description: 'OTP code (length from OTP_CODE_LENGTH), required' },
     challengeId: {
       type: 'string',
-      description: 'Opaque challenge ID returned by /otp/send. Bound to this phone and purpose.',
+      description:
+        'Challenge ID returned by /otp/send. Bound to this phone, purpose and application.',
     },
     device: deviceBodySchema,
   },

@@ -1,5 +1,4 @@
-import { container } from '@core/di';
-import { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
+import type { SystemSettingService } from '@modules/admin/system-settings/services/system-setting.service.js';
 import {
   SMS_SETTING_KEYS,
   SMS_SETTINGS_CATEGORY,
@@ -8,14 +7,16 @@ import { AirtelProvider } from '../../integrations/airtel/airtel.client.js';
 import type { SmsProvider, SmsSendResult } from './providers/sms.provider';
 import type { PushProvider, PushSendResult } from './providers/push.provider';
 import type { NotificationConfig } from './notification.config';
+import type { LoginOtpApp } from '@core/cache/stores/OtpStore.js';
+import type { AppPlatform } from '@core/database/types';
+import {
+  renderLoginOtp,
+  selectLoginOtpTemplate,
+  type LoginOtpTemplate,
+} from './login-otp-template';
 export interface SendSmsOptions {
   templateId?: string;
   variables?: Record<string, string>;
-}
-export interface SendOtpOptions {
-  userType?: 'customer' | 'driver' | string | undefined;
-  templateId?: string | undefined;
-  message?: string | undefined;
 }
 export interface SendOtpOptions {
   userType?: 'customer' | 'driver' | string | undefined;
@@ -50,6 +51,7 @@ export class NotificationService {
     otpTemplateId?: string | undefined;
   }> {
     try {
+      const { container } = await import('@core/di.js');
       if (container.hasRegistration('systemSettingService')) {
         const s = await container
           .resolve<SystemSettingService>('systemSettingService')
@@ -179,8 +181,8 @@ export class NotificationService {
     const rawTemplate =
       options?.message ||
       (isDriver
-        ? this.notificationConfig.driverOtpMessage
-        : this.notificationConfig.customerOtpMessage);
+        ? this.notificationConfig.driverOtpMessage?.trim()
+        : this.notificationConfig.customerOtpMessage?.trim());
 
     const body = rawTemplate
       ? rawTemplate.replace(/\{otp\}/g, code).replace(/\{#var#\}/g, code)
@@ -191,6 +193,41 @@ export class NotificationService {
       body,
       variables: { otp: code },
       ...(templateId ? { templateId } : {}),
+    });
+  }
+
+  async prepareLoginOtp(
+    app: LoginOtpApp,
+    code: string,
+    platform?: AppPlatform,
+  ): Promise<LoginOtpTemplate> {
+    const { otpTemplateId } = await this.resolveRuntimeSmsProvider();
+    const template = selectLoginOtpTemplate(this.notificationConfig, app, platform, otpTemplateId);
+    renderLoginOtp(template, code);
+    return template;
+  }
+
+  async sendLoginOtp(
+    to: string,
+    code: string,
+    template: LoginOtpTemplate,
+    claimDelivery: () => Promise<boolean>,
+  ): Promise<SmsSendResult | null> {
+    const { provider } = await this.resolveRuntimeSmsProvider();
+    if (template.mode === 'android_retriever' && !this.notificationConfig.smsRetrieverEnabled) {
+      return {
+        accepted: false,
+        provider: provider.name,
+        retryable: false,
+        error: 'RETRIEVER_DISABLED',
+      };
+    }
+    const body = renderLoginOtp(template, code);
+    if (!(await claimDelivery())) return null;
+    return provider.sendSms({
+      to,
+      body,
+      ...(template.templateId ? { templateId: template.templateId } : {}),
     });
   }
 }

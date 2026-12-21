@@ -79,7 +79,7 @@ describe('security properties (integration)', () => {
         assert.notEqual(String(value), FIXED_OTP, `${field} holds the code`);
       }
 
-      const stored = await redis.get(RedisKeys.otp('LOGIN', PHONE));
+      const stored = await redis.get(RedisKeys.otp('LOGIN:customer', PHONE));
       assert.ok(stored && stored !== FIXED_OTP, 'even Redis holds only the digest');
     });
 
@@ -105,7 +105,7 @@ describe('security properties (integration)', () => {
     }
 
     function clearCooldown(phoneNumber: string) {
-      return redis.del(RedisKeys.otpChallenge('LOGIN', phoneNumber));
+      return redis.del(RedisKeys.loginOtpCooldown('customer', phoneNumber));
     }
 
     it('accepts the client-reported device id doc 04 §2.1 documents', async () => {

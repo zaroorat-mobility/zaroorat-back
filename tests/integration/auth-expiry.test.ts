@@ -151,7 +151,7 @@ describe('expiry paths (integration)', () => {
       });
       const challengeId = sent.json().challengeId as string;
 
-      await redis.del(RedisKeys.otp('LOGIN', PHONE));
+      await redis.del(RedisKeys.otp('LOGIN:customer', PHONE));
 
       const response = await atOffset(6 * MINUTE, () =>
         app.inject({
@@ -182,7 +182,7 @@ describe('expiry paths (integration)', () => {
         url: '/api/v1/auth/otp/send',
         payload: { phoneNumber: PHONE },
       });
-      await redis.del(RedisKeys.otp('LOGIN', PHONE));
+      await redis.del(RedisKeys.otp('LOGIN:customer', PHONE));
 
       await atOffset(6 * MINUTE, () =>
         app.inject({

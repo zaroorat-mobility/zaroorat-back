@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 
+import { config } from '../../../src/config/index.js';
+import { logger } from '../../../src/shared/logger/index.js';
 import { OtpService } from '../../../src/modules/auth/services/otp/otp.service.js';
 import { RateLimitedError } from '../../../src/modules/auth/errors/auth.errors.js';
 import type { ClaimChallengeResult } from '../../../src/core/cache/stores/OtpStore.js';
@@ -45,6 +47,8 @@ function makeService(
       store: async (_p: string, _ph: string, hash: string) => {
         calls.storedHashes.push(hash);
       },
+      activateLogin: async () => true,
+      releaseLogin: async () => true,
     },
   };
 
@@ -66,6 +70,10 @@ function makeService(
       },
     } as never,
     {
+      prepareLoginOtp: async () => ({
+        mode: 'standard',
+        bodyTemplate: 'Your OTP is {otp}.',
+      }),
       sendOtp: async () => {
         calls.smsSent += 1;
         return { accepted: true, provider: 'mock' };
@@ -194,5 +202,47 @@ describe('OtpService.send — queue failure semantics', () => {
 
     assert.equal(result.expiresInSec, 60);
     assert.equal(result.resendAvailableInSec, 60);
+  });
+});
+
+describe('OtpService.send — local dev OTP logging', () => {
+  it('emits [OTP] generated for login flows while omitting otp and phone outside local+mock', async () => {
+    const origProvider = process.env.SMS_PROVIDER;
+    const debugMock = mock.method(logger, 'debug', () => {});
+    try {
+      assert.equal(config.app.environment, 'test');
+      process.env.SMS_PROVIDER = 'mock';
+      const { service } = makeService();
+      await service.send({ ...input, loginApp: 'customer' });
+      await service.send({ ...input, loginApp: 'driver' });
+
+      const calls = debugMock.mock.calls.filter((c) => c.arguments[1] === '[OTP] generated');
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[0]?.arguments[0], { purpose: 'LOGIN', app: 'customer' });
+      assert.deepEqual(calls[1]?.arguments[0], { purpose: 'LOGIN', app: 'driver' });
+    } finally {
+      debugMock.mock.restore();
+      if (origProvider === undefined) {
+        delete process.env.SMS_PROVIDER;
+      } else {
+        process.env.SMS_PROVIDER = origProvider;
+      }
+    }
+  });
+
+  it('does not log [OTP] generated when enqueue fails', async () => {
+    const debugMock = mock.method(logger, 'debug', () => {});
+    try {
+      const { service } = makeService({ enqueueFails: true });
+      await assert.rejects(
+        () => service.send({ ...input, loginApp: 'customer' }),
+        /queue unreachable/,
+      );
+
+      const calls = debugMock.mock.calls.filter((c) => c.arguments[1] === '[OTP] generated');
+      assert.equal(calls.length, 0);
+    } finally {
+      debugMock.mock.restore();
+    }
   });
 });

@@ -1,5 +1,5 @@
+import { STATUS_CODES } from 'node:http';
 import { logger } from '@shared/logger/index.js';
-import { maskPhone } from '@shared/validation/index.js';
 import type {
   SmsMessage,
   SmsProvider,
@@ -20,17 +20,10 @@ export interface AirtelConfig {
 interface AirtelSmsResponse {
   statusCode?: number | string;
   status?: string;
-  code?: number | string;
   requestId?: string;
   messageId?: string;
   messageRequestId?: string;
-  message?: string;
-  description?: string;
   accepted?: boolean;
-}
-
-function scrubProviderMessage(message: string): string {
-  return message.replace(/\d{7,}/g, '[number]').slice(0, 200);
 }
 
 function resolveAuthHeader(config: AirtelConfig): string {
@@ -57,12 +50,14 @@ export class AirtelProvider implements SmsProvider {
 
     try {
       recipient = this.normalize(message.to);
-    } catch (err) {
-      const error = scrubProviderMessage(
-        err instanceof Error ? err.message : 'invalid phone number',
-      );
-      logger.error({ recipient: maskPhone(message.to), error }, '[Airtel] invalid phone number');
-      return { accepted: false, provider: this.name, retryable: false, error };
+    } catch {
+      logger.warn('[Airtel] invalid recipient phone number format');
+      return {
+        accepted: false,
+        provider: this.name,
+        retryable: false,
+        error: 'Invalid recipient phone number format',
+      };
     }
 
     const payload: Record<string, unknown> = {
@@ -82,18 +77,7 @@ export class AirtelProvider implements SmsProvider {
       ...(authHeader ? { Authorization: authHeader } : {}),
     };
 
-    logger.info(
-      {
-        recipient,
-        dltTemplateId: payload.dltTemplateId,
-        sourceAddress: payload.sourceAddress,
-        entityId: payload.entityId,
-        // Never the text itself: an OTP SMS body IS the code, and `message` is not a redacted key.
-        messageLength: message.body.length,
-      },
-      '[Airtel] sending SMS payload',
-    );
-
+    const startedAt = performance.now();
     try {
       const res = await fetch(apiUrl, {
         method: 'POST',
@@ -104,15 +88,6 @@ export class AirtelProvider implements SmsProvider {
 
       const raw: unknown = await res.json().catch(() => null);
       const data = raw as AirtelSmsResponse | null;
-
-      logger.info(
-        {
-          recipient,
-          httpStatus: res.status,
-          responseData: raw,
-        },
-        '[Airtel] gateway response',
-      );
 
       const isSuccess =
         res.ok &&
@@ -125,16 +100,16 @@ export class AirtelProvider implements SmsProvider {
           (Boolean(data?.requestId || data?.messageId) && data?.status !== 'FAILED'));
 
       if (!isSuccess) {
-        const rawError = data?.description || data?.message || `HTTP ${res.status}`;
-        const error = scrubProviderMessage(rawError);
+        const statusText = STATUS_CODES[res.status];
+        const httpError = statusText ? `HTTP ${res.status} (${statusText})` : `HTTP ${res.status}`;
+        const error = res.ok ? `Gateway rejected message (${httpError})` : httpError;
         const retryable = res.status === 429 || res.status >= 500;
         logger.error(
           {
-            recipient: maskPhone(message.to),
             status: res.status,
             retryable,
             error,
-            responseData: raw,
+            latencyMs: Math.round(performance.now() - startedAt),
           },
           '[Airtel] send failed',
         );
@@ -142,16 +117,24 @@ export class AirtelProvider implements SmsProvider {
       }
 
       const providerRef = data?.messageRequestId || data?.requestId || data?.messageId;
+      logger.info(
+        { status: res.status, latencyMs: Math.round(performance.now() - startedAt) },
+        '[Airtel] gateway accepted SMS',
+      );
       return {
         accepted: true,
         provider: this.name,
         ...(providerRef ? { providerRef } : {}),
       };
     } catch (err) {
-      const error = scrubProviderMessage(
-        err instanceof Error ? err.message : 'unknown transport error',
+      const error =
+        err instanceof Error && err.name === 'TimeoutError'
+          ? 'Gateway timeout'
+          : 'Gateway transport error';
+      logger.error(
+        { error, latencyMs: Math.round(performance.now() - startedAt) },
+        '[Airtel] request error',
       );
-      logger.error({ recipient: maskPhone(message.to), error }, '[Airtel] request error');
       return { accepted: false, provider: this.name, retryable: true, error };
     }
   }
@@ -165,7 +148,7 @@ export class AirtelProvider implements SmsProvider {
       num = num.slice(1);
     }
     if (!/^[6-9]\d{9}$/.test(num)) {
-      throw new Error(`Invalid recipient phone number format: ${phone}`);
+      throw new Error('Invalid recipient phone number format');
     }
     return num;
   }

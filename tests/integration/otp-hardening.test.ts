@@ -19,8 +19,8 @@ function otpService(): OtpService {
 }
 
 /** Removes only the cooldown, leaving the hourly counter untouched. */
-function clearCooldown(purpose: string, phone: string): Promise<number> {
-  return redis.del(RedisKeys.otpChallenge(purpose, phone));
+function clearCooldown(phone: string): Promise<number> {
+  return redis.del(RedisKeys.loginOtpCooldown('customer', phone));
 }
 
 describe('OTP hardening (integration, real Redis)', () => {
@@ -83,7 +83,7 @@ describe('OTP hardening (integration, real Redis)', () => {
       // Spend the budget down to its last slot, then storm it.
       for (let i = 0; i < limit - 1; i += 1) {
         assert.equal((await send()).statusCode, 200);
-        await clearCooldown('LOGIN', PHONE);
+        await clearCooldown(PHONE);
       }
 
       const responses = await Promise.all(Array.from({ length: 8 }, () => send()));
@@ -94,7 +94,7 @@ describe('OTP hardening (integration, real Redis)', () => {
       assert.equal(counter, limit, `the counter settled at the configured limit (${limit})`);
 
       // The budget is now spent; a fresh attempt outside the cooldown is refused.
-      await clearCooldown('LOGIN', PHONE);
+      await clearCooldown(PHONE);
       const refused = await send();
       assert.equal(refused.statusCode, 429, refused.payload);
       assert.equal(refused.json().error.code, 'RATE_LIMITED');
@@ -121,12 +121,12 @@ describe('OTP hardening (integration, real Redis)', () => {
         assert.equal(failed.statusCode, 500, failed.payload);
 
         assert.equal(
-          await redis.exists(RedisKeys.otpChallenge('LOGIN', PHONE)),
+          await redis.exists(RedisKeys.loginOtpCooldown('customer', PHONE)),
           0,
           'no cooldown may be charged for an SMS that was never handed over',
         );
         assert.equal(
-          await redis.exists(RedisKeys.otp('LOGIN', PHONE)),
+          await redis.exists(RedisKeys.otp('LOGIN:customer', PHONE)),
           0,
           'and the unusable secret is gone',
         );

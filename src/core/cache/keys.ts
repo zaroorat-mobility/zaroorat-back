@@ -1,5 +1,6 @@
 export const IDEMPOTENCY_OPERATIONS = Object.freeze({
   OTP_VERIFY: 'otp-verify',
+  ADMIN_OTP_VERIFY: 'admin-otp-verify',
   ADMIN_LOGIN: 'admin-login',
   TOKEN_REFRESH: 'token-refresh',
   PHONE_CHANGE_VERIFY: 'phone-change-verify',
@@ -15,6 +16,9 @@ export const RedisKeys = {
   otpAttempts: (purpose: string, phone: string): string => `otp:att:${purpose}:${phone}`,
   otpLock: (purpose: string, phone: string): string => `otp:lock:${purpose}:${phone}`,
   otpChallenge: (purpose: string, phone: string): string => `otp:challenge:${purpose}:${phone}`,
+  loginOtpCooldown: (app: string, phone: string): string => `otp:cooldown:LOGIN:${app}:${phone}`,
+  loginOtpBinding: (phone: string, id: string): string => `otp:binding:LOGIN:${phone}:${id}`,
+  loginOtpDelivery: (phone: string, id: string): string => `otp:delivery:LOGIN:${phone}:${id}`,
   epoch: (userId: string): string => `auth:epoch:${userId}`,
   sidRevoked: (sid: string): string => `auth:sid:revoked:${sid}`,
   rateLimit: (scope: string, id: string): string => `ratelimit:${scope}:${id}`,

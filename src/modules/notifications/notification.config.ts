@@ -1,4 +1,5 @@
 import { config } from '@config';
+import { validatedEnv } from '@config/env/validated-env.js';
 import { isDeployed } from '@config/env/environment.js';
 import { MockProvider } from './providers/mock.provider';
 import { AirtelProvider } from '../../integrations/airtel/airtel.client.js';
@@ -34,6 +35,10 @@ export class SmsProviderNotDeliverableError extends Error {
 export interface NotificationConfig {
   smsProvider: SmsProviderName;
   otpTemplateId?: string;
+  otpMessage?: string;
+  smsRetrieverEnabled?: boolean;
+  customerAndroidOtp?: AndroidOtpConfig;
+  driverAndroidOtp?: AndroidOtpConfig;
   customerOtpTemplateId?: string;
   customerOtpMessage?: string;
   driverOtpTemplateId?: string;
@@ -58,6 +63,11 @@ export interface NotificationConfig {
     apiUrl?: string;
     timeoutMs: number;
   } | null;
+}
+interface AndroidOtpConfig {
+  templateId?: string | undefined;
+  message?: string | undefined;
+  appHash?: string | undefined;
 }
 export function resolveSmsProviderName(
   environment: string,
@@ -153,13 +163,11 @@ export function getNotificationConfig(): NotificationConfig {
   };
 
   const defaultOtpTemplateId = cleanEnv(process.env.AIRTEL_OTP_TEMPLATE_ID);
-  const customerOtpTemplateId =
-    cleanEnv(process.env.AIRTEL_CUSTOMER_OTP_TEMPLATE_ID) ?? defaultOtpTemplateId;
-  const customerOtpMessage = cleanEnv(process.env.AIRTEL_CUSTOMER_OTP_MESSAGE);
+  const customerOtpTemplateId = cleanEnv(process.env.AIRTEL_CUSTOMER_OTP_TEMPLATE_ID);
+  const customerOtpMessage = process.env.AIRTEL_CUSTOMER_OTP_MESSAGE;
 
-  const driverOtpTemplateId =
-    cleanEnv(process.env.AIRTEL_DRIVER_OTP_TEMPLATE_ID) ?? defaultOtpTemplateId;
-  const driverOtpMessage = cleanEnv(process.env.AIRTEL_DRIVER_OTP_MESSAGE);
+  const driverOtpTemplateId = cleanEnv(process.env.AIRTEL_DRIVER_OTP_TEMPLATE_ID);
+  const driverOtpMessage = process.env.AIRTEL_DRIVER_OTP_MESSAGE;
 
   const driverDocRejectedTemplateId = cleanEnv(process.env.AIRTEL_DRIVER_DOC_REJECTED_TEMPLATE_ID);
   const driverDocRejectedMessage = cleanEnv(process.env.AIRTEL_DRIVER_DOC_REJECTED_MESSAGE);
@@ -176,6 +184,18 @@ export function getNotificationConfig(): NotificationConfig {
     smsProvider,
     airtel,
     ...(defaultOtpTemplateId ? { otpTemplateId: defaultOtpTemplateId } : {}),
+    ...(validatedEnv.AIRTEL_OTP_MESSAGE ? { otpMessage: validatedEnv.AIRTEL_OTP_MESSAGE } : {}),
+    smsRetrieverEnabled: validatedEnv.SMS_RETRIEVER_ENABLED === 'true',
+    customerAndroidOtp: {
+      templateId: cleanEnv(validatedEnv.AIRTEL_CUSTOMER_ANDROID_OTP_TEMPLATE_ID),
+      message: validatedEnv.AIRTEL_CUSTOMER_ANDROID_OTP_MESSAGE,
+      appHash: validatedEnv.CUSTOMER_ANDROID_SMS_APP_HASH,
+    },
+    driverAndroidOtp: {
+      templateId: cleanEnv(validatedEnv.AIRTEL_DRIVER_ANDROID_OTP_TEMPLATE_ID),
+      message: validatedEnv.AIRTEL_DRIVER_ANDROID_OTP_MESSAGE,
+      appHash: validatedEnv.DRIVER_ANDROID_SMS_APP_HASH,
+    },
     ...(customerOtpTemplateId ? { customerOtpTemplateId } : {}),
     ...(customerOtpMessage ? { customerOtpMessage } : {}),
     ...(driverOtpTemplateId ? { driverOtpTemplateId } : {}),
