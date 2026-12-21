@@ -56,6 +56,37 @@ describe('AirtelProvider Exhaustive Failure & API Contract Matrix', () => {
     assert.equal(result.providerRef, 'req-airtel-100');
   });
 
+  it('sends destinationAddress as a string for Airtel single-SMS /api/v1/send-sms endpoint', async () => {
+    const captured: { url: string; destinationAddress: unknown }[] = [];
+    globalThis.fetch = async (url, options) => {
+      const body = JSON.parse(String(options?.body));
+      captured.push({ url: String(url), destinationAddress: body.destinationAddress });
+      return new Response(JSON.stringify({ messageRequestId: 'msg-req-single-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    for (const apiUrl of [
+      'https://iqsms.airtel.in/api/v1/send-sms',
+      'https://iqsms.airtel.in/api/v1/send-sms?foo=1',
+      'https://iqsms.airtel.in/api/v1/send-sms-bulk',
+    ]) {
+      const provider = new AirtelProvider({ ...config, apiUrl });
+      const result = await provider.sendSms({
+        to: '+919876543210',
+        body: 'Zaroorat: 123456',
+        templateId: 'tpl-1007123',
+      });
+      assert.equal(result.accepted, true);
+      assert.equal(result.providerRef, 'msg-req-single-1');
+    }
+
+    assert.equal(captured[0]?.destinationAddress, '9876543210');
+    assert.equal(captured[1]?.destinationAddress, '9876543210');
+    assert.deepEqual(captured[2]?.destinationAddress, ['9876543210']);
+  });
+
   it('normalizes +919876543210, 919876543210, and 9876543210 to 10 digits and rejects invalid formats', async () => {
     let capturedRecipient = '';
     globalThis.fetch = async (_url, options) => {
