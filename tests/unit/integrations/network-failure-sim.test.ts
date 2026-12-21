@@ -50,7 +50,7 @@ describe('AirtelProvider — Network Failure & Transport Resilience (Phase 4)', 
       const res = await provider.sendSms(sampleMessage);
       assert.equal(res.accepted, false);
       assert.equal(res.retryable, true);
-      assert.match(res.error ?? '', /ECONNREFUSED/i);
+      assert.equal(res.error, 'Gateway transport error');
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -68,7 +68,7 @@ describe('AirtelProvider — Network Failure & Transport Resilience (Phase 4)', 
       const res = await provider.sendSms(sampleMessage);
       assert.equal(res.accepted, false);
       assert.equal(res.retryable, true);
-      assert.match(res.error ?? '', /ENOTFOUND/i);
+      assert.equal(res.error, 'Gateway transport error');
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -86,7 +86,7 @@ describe('AirtelProvider — Network Failure & Transport Resilience (Phase 4)', 
       const res = await provider.sendSms(sampleMessage);
       assert.equal(res.accepted, false);
       assert.equal(res.retryable, true);
-      assert.match(res.error ?? '', /ECONNRESET/i);
+      assert.equal(res.error, 'Gateway transport error');
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -104,7 +104,7 @@ describe('AirtelProvider — Network Failure & Transport Resilience (Phase 4)', 
       const res = await provider.sendSms(sampleMessage);
       assert.equal(res.accepted, false);
       assert.equal(res.retryable, true);
-      assert.match(res.error ?? '', /certificate/i);
+      assert.equal(res.error, 'Gateway transport error');
     } finally {
       globalThis.fetch = originalFetch;
     }
