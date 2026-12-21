@@ -60,9 +60,15 @@ export class AirtelProvider implements SmsProvider {
       };
     }
 
+    // Airtel's single-SMS endpoint (/api/v1/send-sms) rejects JSON arrays with
+    // HTTP 400 ("Failed to read request") and expects a string destinationAddress.
+    const destinationAddress = /\/api\/v1\/send-sms(?:[/?#]|$)/i.test(apiUrl)
+      ? recipient
+      : [recipient];
+
     const payload: Record<string, unknown> = {
       ...(this.config.customerId ? { customerId: this.config.customerId } : {}),
-      destinationAddress: [recipient],
+      destinationAddress,
       ...(message.templateId ? { dltTemplateId: message.templateId } : {}),
       ...(this.config.entityId ? { entityId: this.config.entityId } : {}),
       message: message.body,
