@@ -1,12 +1,21 @@
 export class GeographicAdminError extends Error {
   readonly code: string;
   readonly statusCode: number;
+  readonly details?: unknown;
 
-  constructor(message: string, code = 'GEOGRAPHIC_ADMIN_ERROR', statusCode = 400) {
+  constructor(
+    message: string,
+    code = 'GEOGRAPHIC_ADMIN_ERROR',
+    statusCode = 400,
+    details?: unknown,
+  ) {
     super(message);
     this.name = 'GeographicAdminError';
     this.code = code;
     this.statusCode = statusCode;
+    if (details !== undefined) {
+      this.details = details;
+    }
   }
 }
 
@@ -39,8 +48,8 @@ export class GeographicValidationError extends GeographicAdminError {
 }
 
 export class GeographicConflictError extends GeographicAdminError {
-  constructor(message: string) {
-    super(message, 'GEOGRAPHIC_CONFLICT', 409);
+  constructor(message: string, code = 'GEOGRAPHIC_CONFLICT', details?: unknown) {
+    super(message, code, 409, details);
     this.name = 'GeographicConflictError';
   }
 }

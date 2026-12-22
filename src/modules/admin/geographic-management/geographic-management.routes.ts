@@ -14,7 +14,16 @@ function handleGeographicError(err: unknown, request: FastifyRequest, reply: Fas
     return;
   }
   if (isCodedError(err) && err.statusCode < 500) {
-    reply.status(err.statusCode).send(errorEnvelope(err.code, err.message, request.id));
+    reply
+      .status(err.statusCode)
+      .send(
+        errorEnvelope(
+          err.code,
+          err.message,
+          request.id,
+          err.details !== undefined ? { details: err.details } : undefined,
+        ),
+      );
     return;
   }
   request.log.error({ err }, '[admin-geographic] unhandled error');

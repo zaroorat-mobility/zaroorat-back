@@ -424,7 +424,7 @@ export class VehicleTypeService {
     await this.vehicleTypeRepository.updateOrderings(orderings);
   }
 
-  async deleteVehicleType(id: string): Promise<void> {
+  async deleteVehicleType(id: string): Promise<{ outcome: 'deleted' | 'archived' }> {
     const existing = await this.vehicleTypeRepository.findById(id);
     if (!existing) throw new VehicleTypeNotFoundError(id);
 
@@ -442,12 +442,16 @@ export class VehicleTypeService {
       fileIdsToDelete.push(iconFileId);
     }
 
-    // 2. Delete / decommission vehicle service record in database
-    await this.vehicleTypeRepository.delete(id);
+    // 2. Hard-delete if unreferenced, or atomically deactivate/archive if referenced
+    const outcome = await this.vehicleTypeRepository.delete(id);
 
-    // 3. Delete image files from AWS S3 storage bucket and mark them DELETED
-    for (const fileId of fileIdsToDelete) {
-      await this.deleteStorageFile(fileId);
+    // 3. Only delete S3 files after a permanent hard-delete; archived rows may still be referenced
+    if (outcome === 'deleted') {
+      for (const fileId of fileIdsToDelete) {
+        await this.deleteStorageFile(fileId);
+      }
     }
+
+    return { outcome };
   }
 }

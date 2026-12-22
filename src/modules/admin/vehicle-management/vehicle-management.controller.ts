@@ -153,9 +153,12 @@ export class AdminVehicleManagementController {
 
   async deleteVehicleType(req: FastifyRequest, reply: FastifyReply): Promise<void> {
     const { id } = vehicleIdParamSchema.parse(req.params);
-    await this.vehicleTypeService.deleteVehicleType(id);
-    req.log.info({ vehicleTypeId: id }, '[admin-vehicles] vehicle type deleted');
-    this.emitCatalogChange('deleted', id);
-    reply.status(200).send({ success: true });
+    const result = await this.vehicleTypeService.deleteVehicleType(id);
+    req.log.info(
+      { vehicleTypeId: id, outcome: result.outcome },
+      '[admin-vehicles] vehicle type delete handled',
+    );
+    this.emitCatalogChange(result.outcome, id);
+    reply.status(200).send({ success: true, data: result });
   }
 }

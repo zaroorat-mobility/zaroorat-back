@@ -415,6 +415,330 @@ describe('admin geographic management (integration)', () => {
       );
       assert.equal(row?.coverageMode, 'ZONES_ONLY');
     });
+
+    it('parses activeOnly strictly for cities, states, and service zones', async () => {
+      const headers = await loginAdmin();
+      await ensureCountry();
+      const sgrId = await makeCity('SGR', SGR_BOUNDARY);
+      const jmuId = await makeCity('JMU', box(74.8, 32.6, 75.0, 32.8));
+      await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${jmuId}`,
+        headers,
+        payload: { isActive: false },
+      });
+
+      const defaultCities = await app.inject({ method: 'GET', url: CITIES, headers });
+      assert.equal(defaultCities.statusCode, 200, defaultCities.payload);
+      const defaultCodes = (defaultCities.json().data as Array<{ code: string }>).map(
+        (c) => c.code,
+      );
+      assert.ok(defaultCodes.includes('SGR'));
+      assert.ok(defaultCodes.includes('JMU'));
+
+      const allCities = await app.inject({
+        method: 'GET',
+        url: `${CITIES}?activeOnly=false`,
+        headers,
+      });
+      assert.equal(allCities.statusCode, 200, allCities.payload);
+      const allRows = allCities.json().data as Array<{ code: string; isActive: boolean }>;
+      assert.equal(allRows.find((c) => c.code === 'SGR')?.isActive, true);
+      assert.equal(allRows.find((c) => c.code === 'JMU')?.isActive, false);
+
+      const zeroCities = await app.inject({
+        method: 'GET',
+        url: `${CITIES}?activeOnly=0`,
+        headers,
+      });
+      assert.equal(zeroCities.statusCode, 200, zeroCities.payload);
+      assert.ok((zeroCities.json().data as Array<{ code: string }>).some((c) => c.code === 'JMU'));
+
+      const activeCities = await app.inject({
+        method: 'GET',
+        url: `${CITIES}?activeOnly=true`,
+        headers,
+      });
+      assert.equal(activeCities.statusCode, 200, activeCities.payload);
+      const activeCodes = (activeCities.json().data as Array<{ code: string }>).map((c) => c.code);
+      assert.ok(activeCodes.includes('SGR'));
+      assert.ok(!activeCodes.includes('JMU'));
+
+      const badCities = await app.inject({
+        method: 'GET',
+        url: `${CITIES}?activeOnly=invalid`,
+        headers,
+      });
+      assert.equal(badCities.statusCode, 400, badCities.payload);
+
+      // Same strict query parsing for states
+      const activeState = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/geographic/states',
+        headers,
+        payload: { countryCode: 'IN', code: 'KA', name: 'Karnataka', isActive: true },
+      });
+      assert.equal(activeState.statusCode, 201, activeState.payload);
+      const inactiveState = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/geographic/states',
+        headers,
+        payload: { countryCode: 'IN', code: 'TN', name: 'Tamil Nadu', isActive: false },
+      });
+      assert.equal(inactiveState.statusCode, 201, inactiveState.payload);
+
+      const allStates = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/geographic/states?countryCode=IN&activeOnly=false',
+        headers,
+      });
+      assert.equal(allStates.statusCode, 200, allStates.payload);
+      const stateCodes = (allStates.json().data as Array<{ code: string }>).map((s) => s.code);
+      assert.ok(stateCodes.includes('KA'));
+      assert.ok(stateCodes.includes('TN'));
+
+      const onlyActiveStates = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/geographic/states?countryCode=IN&activeOnly=true',
+        headers,
+      });
+      assert.equal(onlyActiveStates.statusCode, 200, onlyActiveStates.payload);
+      const activeStateCodes = (onlyActiveStates.json().data as Array<{ code: string }>).map(
+        (s) => s.code,
+      );
+      assert.ok(activeStateCodes.includes('KA'));
+      assert.ok(!activeStateCodes.includes('TN'));
+
+      // Same strict query parsing for service zones
+      const activeZone = await makeZone(headers, 'SGR_ON', box(74.8, 34.1, 74.82, 34.12), {
+        isActive: true,
+      });
+      assert.equal(activeZone.statusCode, 201, activeZone.payload);
+      const inactiveZone = await makeZone(headers, 'SGR_OFF', box(74.83, 34.1, 74.85, 34.12), {
+        isActive: false,
+      });
+      assert.equal(inactiveZone.statusCode, 201, inactiveZone.payload);
+
+      const allZonesRes = await app.inject({
+        method: 'GET',
+        url: `${ZONES}?cityCode=SGR&activeOnly=false`,
+        headers,
+      });
+      assert.equal(allZonesRes.statusCode, 200, allZonesRes.payload);
+      const allZoneCodes = (allZonesRes.json().data as Array<{ code: string }>).map((z) => z.code);
+      assert.ok(allZoneCodes.includes('SGR_ON'));
+      assert.ok(allZoneCodes.includes('SGR_OFF'));
+
+      const activeZonesRes = await app.inject({
+        method: 'GET',
+        url: `${ZONES}?cityCode=SGR&activeOnly=true`,
+        headers,
+      });
+      assert.equal(activeZonesRes.statusCode, 200, activeZonesRes.payload);
+      const activeZoneCodes = (activeZonesRes.json().data as Array<{ code: string }>).map(
+        (z) => z.code,
+      );
+      assert.ok(activeZoneCodes.includes('SGR_ON'));
+      assert.ok(!activeZoneCodes.includes('SGR_OFF'));
+
+      // Audit log captures deactivation transition on SGR
+      const deactivated = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${sgrId}`,
+        headers,
+        payload: { isActive: false },
+      });
+      assert.equal(deactivated.statusCode, 200, deactivated.payload);
+      const audit = await db().client.adminActivityLog.findFirst({
+        where: { entityType: 'city', entityId: sgrId },
+        orderBy: { createdAt: 'desc' },
+      });
+      assert.match(audit?.summary ?? '', /Deactivated city SGR/);
+    });
+
+    it('keeps an inactive city inactive on partial PATCH omitting isActive, and clears state text when stateId is null', async () => {
+      const headers = await loginAdmin();
+      await ensureCountry();
+      const stateRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/geographic/states',
+        headers,
+        payload: { countryCode: 'IN', code: 'JK', name: 'Jammu and Kashmir' },
+      });
+      const stateId = stateRes.json().data.id as string;
+      const cityId = await makeCity('JMU', box(74.8, 32.6, 75.0, 32.8));
+
+      const setup = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${cityId}`,
+        headers,
+        payload: { stateId, isActive: false },
+      });
+      assert.equal(setup.statusCode, 200, setup.payload);
+      assert.equal(setup.json().data.state, 'Jammu and Kashmir');
+      assert.equal(setup.json().data.isActive, false);
+
+      const renamed = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${cityId}`,
+        headers,
+        payload: { name: 'Jammu City' },
+      });
+      assert.equal(renamed.statusCode, 200, renamed.payload);
+      assert.equal(renamed.json().data.name, 'Jammu City');
+      assert.equal(renamed.json().data.isActive, false);
+
+      const cleared = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${cityId}`,
+        headers,
+        payload: { stateId: null },
+      });
+      assert.equal(cleared.statusCode, 200, cleared.payload);
+      assert.equal(cleared.json().data.stateId, null);
+      assert.equal(cleared.json().data.state, null);
+      assert.equal(cleared.json().data.isActive, false);
+    });
+
+    it('protects GLOBAL placeholder city from deactivation and boundary attachment', async () => {
+      const headers = await loginAdmin();
+      const globalId = await ensureCity('GLOBAL', 'All cities (global)');
+
+      const deactivate = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${globalId}`,
+        headers,
+        payload: { isActive: false },
+      });
+      assert.equal(deactivate.statusCode, 409, deactivate.payload);
+
+      const attachBoundary = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${globalId}`,
+        headers,
+        payload: { boundary: box(77.5, 12.9, 77.7, 13.1) },
+      });
+      assert.equal(attachBoundary.statusCode, 409, attachBoundary.payload);
+    });
+
+    it('returns 409 with structured details for duplicate city code/name (inactive and active) instead of 500', async () => {
+      const headers = await loginAdmin();
+      await ensureCountry();
+      const jkRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/geographic/states',
+        headers,
+        payload: { countryCode: 'IN', code: 'JK', name: 'Jammu and Kashmir' },
+      });
+      const jkId = jkRes.json().data.id as string;
+      const mhRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/geographic/states',
+        headers,
+        payload: { countryCode: 'IN', code: 'MH', name: 'Maharashtra' },
+      });
+      const mhId = mhRes.json().data.id as string;
+
+      const jmuId = await makeCity('JMU', box(74.8, 32.6, 75.0, 32.8));
+      const setInactive = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${jmuId}`,
+        headers,
+        payload: { name: 'Jammu', stateId: jkId, isActive: false },
+      });
+      assert.equal(setInactive.statusCode, 200, setInactive.payload);
+
+      // Same code (case-insensitive) against inactive city
+      const dupCode = await app.inject({
+        method: 'POST',
+        url: CITIES,
+        headers,
+        payload: {
+          code: 'jmu',
+          name: 'Jammu New',
+          stateId: jkId,
+          boundary: box(74.8, 32.6, 75.0, 32.8),
+        },
+      });
+      assert.equal(dupCode.statusCode, 409, dupCode.payload);
+      assert.equal(dupCode.json().error.code, 'CITY_EXISTS_INACTIVE');
+      assert.deepEqual(dupCode.json().error.details, {
+        existingCityId: jmuId,
+        existingCityCode: 'JMU',
+        existingCityName: 'Jammu',
+        isActive: false,
+        matchBy: 'code',
+      });
+
+      // Same name (case-insensitive) in same state with different code against inactive city
+      const dupName = await app.inject({
+        method: 'POST',
+        url: CITIES,
+        headers,
+        payload: {
+          code: 'JM2',
+          name: 'jammu',
+          stateId: jkId,
+          boundary: box(74.8, 32.6, 75.0, 32.8),
+        },
+      });
+      assert.equal(dupName.statusCode, 409, dupName.payload);
+      assert.equal(dupName.json().error.code, 'CITY_EXISTS_INACTIVE');
+      assert.deepEqual(dupName.json().error.details, {
+        existingCityId: jmuId,
+        existingCityCode: 'JMU',
+        existingCityName: 'Jammu',
+        isActive: false,
+        matchBy: 'name',
+      });
+
+      // Same name in a DIFFERENT state with a different code is allowed
+      const diffState = await app.inject({
+        method: 'POST',
+        url: CITIES,
+        headers,
+        payload: {
+          code: 'JMM',
+          name: 'Jammu',
+          stateId: mhId,
+          boundary: box(72.8, 19.0, 73.0, 19.2),
+        },
+      });
+      assert.equal(diffState.statusCode, 201, diffState.payload);
+
+      // Renaming another city in the same state to an existing inactive city's name is rejected
+      const otherId = await makeCity('OTH', box(75.1, 32.6, 75.3, 32.8));
+      await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${otherId}`,
+        headers,
+        payload: { stateId: jkId },
+      });
+      const dupRename = await app.inject({
+        method: 'PATCH',
+        url: `${CITIES}/${otherId}`,
+        headers,
+        payload: { name: 'JAMMU' },
+      });
+      assert.equal(dupRename.statusCode, 409, dupRename.payload);
+      assert.equal(dupRename.json().error.code, 'CITY_EXISTS_INACTIVE');
+
+      // Duplicate against an active city returns CITY_ALREADY_EXISTS
+      const dupActive = await app.inject({
+        method: 'POST',
+        url: CITIES,
+        headers,
+        payload: {
+          code: 'OTH',
+          name: 'Other Duplicate',
+          stateId: jkId,
+          boundary: box(75.1, 32.6, 75.3, 32.8),
+        },
+      });
+      assert.equal(dupActive.statusCode, 409, dupActive.payload);
+      assert.equal(dupActive.json().error.code, 'CITY_ALREADY_EXISTS');
+      assert.equal(dupActive.json().error.details.isActive, true);
+    });
   });
 
   it('rejects invalid polygon geometry', async () => {

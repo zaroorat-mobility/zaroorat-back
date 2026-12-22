@@ -89,6 +89,10 @@ interface ExtendedPrismaDelegate {
   findMany?: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
   groupBy?: (args: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
   deleteMany?: (args: { where: Record<string, unknown> }) => Promise<unknown>;
+  update?: (args: {
+    where: Record<string, unknown>;
+    data: Record<string, unknown>;
+  }) => Promise<unknown>;
   updateMany?: (args: {
     where: Record<string, unknown>;
     data?: Record<string, unknown>;
@@ -261,62 +265,98 @@ export class VehicleTypeRepository {
     }
   }
 
-  async delete(id: string, tx?: TransactionClient): Promise<void> {
-    const client = tx ?? this.db.client;
-    const extendedClient = client as unknown as ExtendedPrismaClient;
+  async delete(id: string, tx?: TransactionClient): Promise<'deleted' | 'archived'> {
+    const run = async (client: TransactionClient): Promise<'deleted' | 'archived'> => {
+      const extendedClient = client as unknown as ExtendedPrismaClient;
 
-    // Fast indexed dependency checks (<1ms parallel execution, zero loops)
-    const [vehiclesCount, ridesCount, rideRequestsCount] = await Promise.all([
-      extendedClient.vehicle?.count
-        ? extendedClient.vehicle.count({ where: { vehicleTypeId: id } })
-        : 0,
-      extendedClient.ride?.count ? extendedClient.ride.count({ where: { vehicleTypeId: id } }) : 0,
-      extendedClient.rideRequest?.count
-        ? extendedClient.rideRequest.count({ where: { vehicleTypeId: id } })
-        : 0,
-    ]);
+      // Check every non-null RESTRICT foreign key referencing vehicle_types so we never
+      // run a destructive partial cleanup before hitting P2003.
+      const countRefs = async (model: string): Promise<number> => {
+        const delegate = extendedClient[model];
+        if (!delegate?.count) return 0;
+        return delegate.count({ where: { vehicleTypeId: id } });
+      };
 
-    const hasDependencies = vehiclesCount > 0 || ridesCount > 0 || rideRequestsCount > 0;
+      const [
+        vehiclesCount,
+        ridesCount,
+        rideRequestsCount,
+        quoteOptionsCount,
+        rentalFaresCount,
+        outstationPlansCount,
+      ] = await Promise.all([
+        countRefs('vehicle'),
+        countRefs('ride'),
+        countRefs('rideRequest'),
+        countRefs('rideQuoteOption'),
+        countRefs('rentalPackageFare'),
+        countRefs('outstationRatePlan'),
+      ]);
 
-    if (!hasDependencies) {
-      // ───── CASE 1: FULL ATOMIC HARD-DELETE (No dependencies exist) ─────
-      // Safe to purge all related configuration completely
+      const hasDependencies =
+        vehiclesCount > 0 ||
+        ridesCount > 0 ||
+        rideRequestsCount > 0 ||
+        quoteOptionsCount > 0 ||
+        rentalFaresCount > 0 ||
+        outstationPlansCount > 0;
+
+      // Remove this vehicle type from surge windows (both legacy scalar FK and UUID[] list).
       await extendedClient.serviceZoneVehicleType?.deleteMany?.({ where: { vehicleTypeId: id } });
       await extendedClient.surgeWindow?.updateMany?.({
         where: { vehicleTypeId: id },
         data: { vehicleTypeId: null },
       });
+      const surgeWithArray = await extendedClient.surgeWindow?.findMany?.({
+        where: { vehicleTypeIds: { has: id } },
+        select: { id: true, vehicleTypeIds: true },
+      });
+      if (Array.isArray(surgeWithArray) && extendedClient.surgeWindow?.update) {
+        for (const row of surgeWithArray) {
+          const rowId = row.id;
+          const ids = Array.isArray(row.vehicleTypeIds)
+            ? (row.vehicleTypeIds as string[]).filter((vtId) => vtId !== id)
+            : [];
+          if (typeof rowId === 'string') {
+            await extendedClient.surgeWindow.update({
+              where: { id: rowId },
+              data: { vehicleTypeIds: ids },
+            });
+          }
+        }
+      }
       await extendedClient.promotion?.updateMany?.({
         where: { applicableVehicleType: id },
         data: { applicableVehicleType: null },
       });
-      await extendedClient.cancellationPolicy?.updateMany?.({
-        where: { vehicleTypeId: id },
-        data: { vehicleTypeId: null },
-      });
-      await extendedClient.pricingRule?.deleteMany?.({ where: { vehicleTypeId: id } });
 
-      await client.vehicleType.delete({ where: { id } });
-    } else {
+      if (!hasDependencies) {
+        // ───── CASE 1: FULL ATOMIC HARD-DELETE (No RESTRICT dependencies exist) ─────
+        await extendedClient.cancellationPolicy?.updateMany?.({
+          where: { vehicleTypeId: id },
+          data: { vehicleTypeId: null },
+        });
+        await extendedClient.pricingRule?.deleteMany?.({ where: { vehicleTypeId: id } });
+
+        await client.vehicleType.delete({ where: { id } });
+        return 'deleted';
+      }
+
       // ───── CASE 2: SAFE PRODUCTION RETIREMENT / SOFT-DELETE ─────
-      // Historical rides or registered driver vehicles exist.
-      // In production, we cannot violate foreign keys or destroy accounting/ride receipts.
-      // We deactivate, remove from service zones, and archive cleanly:
-      await extendedClient.serviceZoneVehicleType?.deleteMany?.({ where: { vehicleTypeId: id } });
-      await extendedClient.surgeWindow?.updateMany?.({
-        where: { vehicleTypeId: id },
-        data: { vehicleTypeId: null },
-      });
-      await extendedClient.promotion?.updateMany?.({
-        where: { applicableVehicleType: id },
-        data: { applicableVehicleType: null },
-      });
+      // Preserve historical records and deactivate associated active pricing rules.
       await extendedClient.pricingRule?.updateMany?.({
         where: { vehicleTypeId: id },
         data: { isActive: false },
       });
+      await extendedClient.rentalPackageFare?.updateMany?.({
+        where: { vehicleTypeId: id },
+        data: { isActive: false },
+      });
+      await extendedClient.outstationRatePlan?.updateMany?.({
+        where: { vehicleTypeId: id },
+        data: { isActive: false },
+      });
 
-      // Mark the vehicle type as retired and archived (displayOrder: -1)
       await client.vehicleType.update({
         where: { id },
         data: {
@@ -324,7 +364,13 @@ export class VehicleTypeRepository {
           displayOrder: -1,
         },
       });
+      return 'archived';
+    };
+
+    if (tx) {
+      return run(tx);
     }
+    return this.db.transactionManager.execute((innerTx) => run(innerTx));
   }
 
   async findFileById(

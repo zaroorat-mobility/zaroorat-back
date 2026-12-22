@@ -12,16 +12,20 @@ export const stateDivisionTypeSchema = z.enum(['STATE', 'UNION_TERRITORY']);
 export const coverageModeSchema = z.enum(['WHOLE_CITY', 'ZONES_ONLY']);
 const riderMessageSchema = z.string().trim().max(200).nullable();
 
+const booleanQueryParam = z
+  .union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+  .transform((value) => value === true || value === 'true' || value === '1');
+
 export const listStatesQuerySchema = z.object({
   countryCode: z.string().trim().min(1).max(10).optional(),
   divisionType: stateDivisionTypeSchema.optional(),
-  activeOnly: z.coerce.boolean().optional().default(false),
+  activeOnly: booleanQueryParam.optional().default(false),
 });
 
 export const listCitiesQuerySchema = z.object({
   countryCode: z.string().trim().max(10).optional(),
   stateId: z.string().uuid().optional(),
-  activeOnly: z.coerce.boolean().optional().default(false),
+  activeOnly: booleanQueryParam.optional().default(false),
 });
 
 export const cityIdParamSchema = z.object({ id: z.string().uuid() });
@@ -41,9 +45,18 @@ export const createCityBodySchema = z.object({
   coverageMode: coverageModeSchema.optional(),
 });
 
-export const updateCityBodySchema = createCityBodySchema.partial().extend({
+export const updateCityBodySchema = z.object({
   code: z.string().trim().min(2).max(20).optional(),
   name: z.string().trim().min(1).max(120).optional(),
+  stateId: z.string().uuid().optional().nullable(),
+  timezone: z.string().trim().max(60).optional(),
+  currency: z.string().trim().length(3).optional(),
+  launchedAt: z.string().optional(),
+  center: pointSchema.optional(),
+  boundary: polygonCoordinatesSchema.optional(),
+  // Declared explicitly without createCityBodySchema.partial(), which inherits .default(true) in Zod v4.
+  isActive: z.boolean().optional(),
+  coverageMode: coverageModeSchema.optional(),
 });
 
 export const createStateBodySchema = z.object({
@@ -81,7 +94,7 @@ export const reconcileApplyBodySchema = z.object({
 export const listServiceZonesQuerySchema = z.object({
   cityCode: z.string().trim().min(1).max(20).optional(),
   zoneType: serviceZoneTypeSchema.optional(),
-  activeOnly: z.coerce.boolean().optional().default(false),
+  activeOnly: booleanQueryParam.optional().default(false),
 });
 
 export const createServiceZoneBodySchema = z.object({
