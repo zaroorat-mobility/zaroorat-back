@@ -61,6 +61,38 @@ function isUniqueViolation(err: unknown): boolean {
   return cause?.kind === 'UniqueConstraintViolation';
 }
 
+interface DuplicateCityCandidate {
+  id: string;
+  code: string;
+  name: string;
+  isActive: boolean;
+}
+
+function buildDuplicateCityError(
+  existing: DuplicateCityCandidate,
+  matchBy: 'code' | 'name',
+): GeographicConflictError {
+  const details = {
+    existingCityId: existing.id,
+    existingCityCode: existing.code,
+    existingCityName: existing.name,
+    isActive: existing.isActive,
+    matchBy,
+  };
+  if (!existing.isActive) {
+    return new GeographicConflictError(
+      `City "${existing.name}" (${existing.code}) already exists and is currently Inactive. Edit or reactivate the existing city instead of creating a duplicate.`,
+      'CITY_EXISTS_INACTIVE',
+      details,
+    );
+  }
+  return new GeographicConflictError(
+    `City "${existing.name}" (${existing.code}) already exists and is currently Active.`,
+    'CITY_ALREADY_EXISTS',
+    details,
+  );
+}
+
 /// A restricted zone exists to block, and one that blocks nothing looks enforced
 /// while doing nothing.
 function assertRestrictedBlocksSomething(
@@ -736,10 +768,17 @@ export class AdminGeographicService {
       orderBy: { name: 'asc' },
     });
 
+    if (rows.length === 0) {
+      return { data: [] };
+    }
+
+    const idParams = rows.map((r) => Prisma.sql`${r.id}::uuid`);
     const boundaryFlags = await this.databaseService.client.$queryRaw<
       Array<{ id: string; has_boundary: boolean }>
     >`
-      SELECT id, boundary IS NOT NULL AS has_boundary FROM cities
+      SELECT id, boundary IS NOT NULL AS has_boundary
+      FROM cities
+      WHERE id IN (${Prisma.join(idParams)})
     `;
     const hasBoundaryById = new Map(boundaryFlags.map((r) => [r.id, r.has_boundary]));
 
@@ -834,7 +873,16 @@ export class AdminGeographicService {
   /// boundary is exactly the state FR-030 exists to prevent, reached by a path
   /// FR-030 does not guard.
   async createCity(body: CreateCityBody, actorId?: string): Promise<CityDetailDto> {
-    if (body.isActive && body.code !== 'GLOBAL' && !body.boundary) {
+    const normalizedCode = body.code.trim().toUpperCase();
+    const normalizedName = body.name.trim();
+
+    await this.assertNoDuplicateCity({
+      code: normalizedCode,
+      name: normalizedName,
+      stateId: body.stateId ?? null,
+    });
+
+    if (body.isActive && normalizedCode !== 'GLOBAL' && !body.boundary) {
       throw new GeographicValidationError('Active cities require a boundary polygon');
     }
     if (body.boundary) {
@@ -850,55 +898,109 @@ export class AdminGeographicService {
       ? await this.databaseService.client.state.findUnique({ where: { id: body.stateId } })
       : null;
 
-    const createdId = await this.databaseService.transactionManager.execute(async (tx) => {
-      const created = await tx.city.create({
-        data: {
-          code: body.code.toUpperCase(),
-          name: body.name,
-          ...(body.stateId ? { stateId: body.stateId } : {}),
-          state: state?.name ?? null,
-          timezone: body.timezone ?? 'Asia/Kolkata',
-          currency: body.currency ?? 'INR',
-          isActive: body.isActive ?? true,
-          ...(body.launchedAt ? { launchedAt: new Date(body.launchedAt) } : {}),
-          ...(body.coverageMode ? { coverageMode: body.coverageMode } : {}),
-        },
+    let createdId: string;
+    try {
+      createdId = await this.databaseService.transactionManager.execute(async (tx) => {
+        const created = await tx.city.create({
+          data: {
+            code: normalizedCode,
+            name: normalizedName,
+            ...(body.stateId ? { stateId: body.stateId } : {}),
+            state: state?.name ?? null,
+            timezone: body.timezone ?? 'Asia/Kolkata',
+            currency: body.currency ?? 'INR',
+            isActive: body.isActive ?? true,
+            ...(body.launchedAt ? { launchedAt: new Date(body.launchedAt) } : {}),
+            ...(body.coverageMode ? { coverageMode: body.coverageMode } : {}),
+          },
+        });
+
+        if (body.center) {
+          const centerJson = pointGeoJson(body.center.lng, body.center.lat);
+          await tx.$executeRaw`
+            UPDATE cities SET center = ST_GeomFromGeoJSON(${centerJson}) WHERE id = ${created.id}::uuid
+          `;
+        }
+        if (body.boundary) {
+          const boundaryJson = polygonGeoJson(body.boundary);
+          await tx.$executeRaw`
+            UPDATE cities SET boundary = ST_GeomFromGeoJSON(${boundaryJson}) WHERE id = ${created.id}::uuid
+          `;
+        }
+
+        await recordAdminAction(tx, {
+          actorId,
+          action: 'CREATE',
+          entityType: 'city',
+          entityId: created.id,
+          summary: `Created city ${created.code}`,
+          after: {
+            code: created.code,
+            name: created.name,
+            isActive: created.isActive,
+            timezone: created.timezone,
+            currency: created.currency,
+            stateId: created.stateId,
+            hasBoundary: Boolean(body.boundary),
+          },
+        });
+
+        return created.id;
       });
-
-      if (body.center) {
-        const centerJson = pointGeoJson(body.center.lng, body.center.lat);
-        await tx.$executeRaw`
-          UPDATE cities SET center = ST_GeomFromGeoJSON(${centerJson}) WHERE id = ${created.id}::uuid
-        `;
+    } catch (err) {
+      if (
+        (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') ||
+        isUniqueViolation(err)
+      ) {
+        const existing = await this.databaseService.client.city.findFirst({
+          where: { code: { equals: normalizedCode, mode: 'insensitive' } },
+          select: { id: true, code: true, name: true, isActive: true },
+        });
+        if (existing) {
+          throw buildDuplicateCityError(existing, 'code');
+        }
+        throw new GeographicConflictError(
+          `A city with code ${normalizedCode} already exists.`,
+          'CITY_ALREADY_EXISTS',
+        );
       }
-      if (body.boundary) {
-        const boundaryJson = polygonGeoJson(body.boundary);
-        await tx.$executeRaw`
-          UPDATE cities SET boundary = ST_GeomFromGeoJSON(${boundaryJson}) WHERE id = ${created.id}::uuid
-        `;
-      }
-
-      await recordAdminAction(tx, {
-        actorId,
-        action: 'CREATE',
-        entityType: 'city',
-        entityId: created.id,
-        summary: `Created city ${created.code}`,
-        after: {
-          code: created.code,
-          name: created.name,
-          isActive: created.isActive,
-          timezone: created.timezone,
-          currency: created.currency,
-          stateId: created.stateId,
-          hasBoundary: Boolean(body.boundary),
-        },
-      });
-
-      return created.id;
-    });
+      throw err;
+    }
 
     return this.getCityById(createdId);
+  }
+
+  private async assertNoDuplicateCity(params: {
+    code?: string;
+    name: string;
+    stateId: string | null;
+    excludeCityId?: string;
+  }): Promise<void> {
+    const exclude = params.excludeCityId ? { id: { not: params.excludeCityId } } : {};
+    if (params.code) {
+      const byCode = await this.databaseService.client.city.findFirst({
+        where: {
+          ...exclude,
+          code: { equals: params.code, mode: 'insensitive' },
+        },
+        select: { id: true, code: true, name: true, isActive: true },
+      });
+      if (byCode) {
+        throw buildDuplicateCityError(byCode, 'code');
+      }
+    }
+
+    const byName = await this.databaseService.client.city.findFirst({
+      where: {
+        ...exclude,
+        name: { equals: params.name, mode: 'insensitive' },
+        ...(params.stateId ? { stateId: params.stateId } : { stateId: null }),
+      },
+      select: { id: true, code: true, name: true, isActive: true },
+    });
+    if (byName) {
+      throw buildDuplicateCityError(byName, 'name');
+    }
   }
 
   async updateCity(id: string, body: UpdateCityBody, actorId?: string): Promise<CityDetailDto> {
@@ -920,6 +1022,28 @@ export class AdminGeographicService {
       throw new GeographicConflictError(
         `City code cannot be changed: ${existing.code} is referenced by fare rules, promotions and surge zones`,
       );
+    }
+
+    if (existing.code === 'GLOBAL' && body.isActive === false) {
+      throw new GeographicConflictError(
+        'The GLOBAL placeholder city cannot be deactivated because global pricing and catalog rules depend on it.',
+      );
+    }
+
+    if (existing.code === 'GLOBAL' && body.boundary) {
+      throw new GeographicConflictError(
+        'The GLOBAL placeholder city cannot have a boundary polygon.',
+      );
+    }
+
+    if (body.name !== undefined || body.stateId !== undefined) {
+      const nextName = (body.name ?? existing.name).trim();
+      const nextStateId = body.stateId !== undefined ? body.stateId : existing.stateId;
+      await this.assertNoDuplicateCity({
+        name: nextName,
+        stateId: nextStateId,
+        excludeCityId: id,
+      });
     }
 
     /// FR-030. This guard used to be unreachable. The outer condition required
@@ -982,7 +1106,7 @@ export class AdminGeographicService {
         data: {
           ...(body.name !== undefined ? { name: body.name } : {}),
           ...(body.stateId !== undefined ? { stateId: body.stateId } : {}),
-          ...(state ? { state: state.name } : {}),
+          ...(body.stateId === null ? { state: null } : state ? { state: state.name } : {}),
           ...(body.timezone !== undefined ? { timezone: body.timezone } : {}),
           ...(body.currency !== undefined ? { currency: body.currency } : {}),
           ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
@@ -1006,12 +1130,15 @@ export class AdminGeographicService {
         `;
       }
 
+      const statusChanged = body.isActive !== undefined && body.isActive !== existing.isActive;
       await recordAdminAction(tx, {
         actorId,
         action: 'UPDATE',
         entityType: 'city',
         entityId: id,
-        summary: `Updated city ${existing.code}`,
+        summary: statusChanged
+          ? `${updated.isActive ? 'Activated' : 'Deactivated'} city ${existing.code}`
+          : `Updated city ${existing.code}`,
         before: {
           name: existing.name,
           isActive: existing.isActive,

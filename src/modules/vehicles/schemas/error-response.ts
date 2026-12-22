@@ -48,6 +48,18 @@ export function handleVehicleError(
       );
     return;
   }
+  if (errRecord?.code === 'P2003') {
+    reply
+      .status(409)
+      .send(
+        errorEnvelope(
+          'CONFLICT',
+          'This vehicle service is still referenced by existing records and cannot be permanently deleted. Deactivate it instead.',
+          request.id,
+        ),
+      );
+    return;
+  }
   request.log.error({ err }, '[vehicles] unhandled error');
   const message =
     process.env.NODE_ENV === 'production'
